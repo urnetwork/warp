@@ -39,7 +39,7 @@ func TestArinDbServedBuildStaleRuleShape(t *testing.T) {
 		t.Errorf("freshness rule threshold = %s %v, want gt 864000 (10 days)", evaluator.Type, evaluator.Params)
 	}
 	summary := rule.Annotations["summary"]
-	for _, want := range []string{"10 days", "{{ $labels.service }}", "manifest.json", "ip-databases", "connect and mcp keep their pair until restarted"} {
+	for _, want := range []string{"10 days", "{{ $labels.service }}", "manifest.json", "ip-databases", "every process keeps its pair until it restarts"} {
 		if !strings.Contains(summary, want) {
 			t.Errorf("freshness summary does not name %s: %q", want, summary)
 		}
