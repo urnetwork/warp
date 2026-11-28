@@ -1,0 +1,75 @@
+# ARIN database freshness (server ip.go, arindbctl/ARINDB.md "Runtime loading
+# and connection facts"). every api, connect, mcp and taskworker process opens
+# its ARIN database pair once, at its first lookup, and exports the latest
+# database's build time as urnetwork_arin_database_build_epoch_seconds (0
+# until it opens one; gossip and proxy never do). a process reads a newer
+# build only after a restart onto the config that carries it, and connect,
+# which writes every provider's ARIN facts, gates what the score export and
+# the canary see. the evidence in a build (Tor exits, VPN and relay lists,
+# routes, registry objects) is pinned for 48 hours at build time and nothing
+# bounds its age afterwards, so the served build's age is the age of every
+# Quality, risk and hosting decision.
+#
+# ArinDbServedBuildStale (2026-11-28) warns, per env and service, while any
+# process of the service serves a latest database built more than 10 days
+# ago: a daily refresh and the weekly connect roll keep the served build
+# within about 8 days. the newest config all/arindb/<version>/manifest.json
+# says which side is behind: when its built_at is old too, the scheduled IP
+# database refresh is not publishing (xops builder ip-databases job, its
+# release message); when it is newer, the service's processes need a restart
+# onto that config (connect and mcp keep their pair until restarted). it is
+# quiet on missing data: a process without a database exports 0, which the
+# rule skips.
+#
+# only rules are provisioned here. contact points and the notification-policy
+# tree are reconciled in code by `bringyourctl grafana reconcile-alerting`
+# (server grafana/alert_routing.go); this warn reaches the default slack
+# receiver. file provisioned rules are read only in the ui; edit this file and
+# redeploy.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: arindb-freshness
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      - uid: arindb-served-build-stale
+        title: ArinDbServedBuildStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env, service) (
+                  time() - (urnetwork_arin_database_build_epoch_seconds{env="main"} > 0)
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [864000], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {severity: warn}
+        annotations:
+          summary: '{{ $labels.service }} processes in {{ $labels.env }} serve an ARIN database built {{ $values.A }} s ago, more than 10 days. Compare built_at in the newest config all/arindb/<version>/manifest.json: if it is old too, the scheduled IP database refresh is not publishing (xops builder ip-databases job); if it is newer, restart the service onto that config at its next roll (connect and mcp keep their pair until restarted). The providers dashboard''s ARIN database canary row ("each process''s database ages") shows each process.'
+        isPaused: false
