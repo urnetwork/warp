@@ -1,0 +1,204 @@
+# ECH rules (server nginx/ech.go, connect/ECH.md), file provisioned into
+# grafana unified alerting (written to <runDir>/provisioning/alerting by
+# main.go at container start).
+#
+# connect's lb_alt fronts serve tls encrypted client hello (ECH) from the
+# vault's ech/ech.yml: every key decrypts, and the keys marked retry are
+# advertised, as a rejection's retry configs and in the config list header of
+# the api names' responses. Each front process exports:
+#   - urnetwork_front_ech_handshakes_total{transport, result}: completed
+#     handshakes with ECH accepted, or rejected under a public name (a client
+#     whose config no key opens, which dials again with the retry configs);
+#   - urnetwork_front_ech_keys{retry}: the keys it loaded, advertised or
+#     accepted only;
+#   - urnetwork_front_ech_newest_key_timestamp_seconds: the newest key's
+#     created time, absent without keys;
+#   - urnetwork_front_ech_certificate_expiry_timestamp_seconds: the earliest
+#     NotAfter of the public names' certificates, absent without ech.yml.
+#
+# EchRejectionsHigh warns when over a fifth of the ECH handshakes of the last
+# 30 minutes were rejected, with at least 20 of them: each costs its client a
+# second handshake, and a lasting share means the advertised key is missing on
+# some block or clients hold a config no block accepts (a key retired before
+# its overlap ended). echctl status in the vault checkout and the lb_alt
+# dashboard's ECH panels show which.
+#
+# EchKeyRotationOverdue warns when the newest key a front loaded is over 45
+# days old: keys rotate monthly (echctl generate, publish, retire), and a
+# leaked key exposes the names of every recorded hello under it.
+#
+# EchCertificateExpiring warns 21 days before a public name's certificate
+# lapses, as the other certificates' signal does: clients check every
+# rejection against it, so a lapsed one fails the ECH dials of every client
+# holding a config until each judges ECH blocked and dials without it.
+#
+# EchKeysUneven warns when the fronts have disagreed on their key counts for
+# three hours: a key change rolls through the connect blocks with a deploy,
+# and fronts that stay apart serve keys the others don't, which is what makes
+# rejections and retries.
+#
+# all four are quiet on missing data: a front without ech.yml exports no
+# handshakes, no key time and no certificate expiry, and its key counts are 0
+# on every block alike.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: ech
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: ech-rejections-high
+        title: EchRejectionsHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(sum by (env) (rate(urnetwork_front_ech_handshakes_total{result="rejected"}[30m])) / sum by (env) (rate(urnetwork_front_ech_handshakes_total[30m]))) and on (env) (sum by (env) (increase(urnetwork_front_ech_handshakes_total[30m])) > 20)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: ech, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: {{ $values.A }} of the ECH handshakes of the last 30 minutes were rejected. Each rejected client dials again with the retry configs; a lasting share means a block lacks the advertised key or clients hold a retired one. Compare echctl status with the lb_alt dashboard's ECH keys panel."
+        isPaused: false
+
+      - uid: ech-key-rotation-overdue
+        title: EchKeyRotationOverdue
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(time() - min by (env) (urnetwork_front_ech_newest_key_timestamp_seconds)) / 86400'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [45], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: ech, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the newest ECH key a front loaded is {{ $values.A }} days old. Rotate it: echctl generate, deploy connect, publish, deploy, and retire the old key after the overlap (connect/ECH.md)."
+        isPaused: false
+
+      - uid: ech-certificate-expiring
+        title: EchCertificateExpiring
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(min by (env) (urnetwork_front_ech_certificate_expiry_timestamp_seconds) - time()) / 86400'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [21], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: ech, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: an ECH public name certificate lapses in {{ $values.A }} days. Renew it into the vault's ech/<name>.pem and .key and deploy connect; never with warpctl certs issue, which reissues every certificate (connect/ECH.md)."
+        isPaused: false
+
+      - uid: ech-keys-uneven
+        title: EchKeysUneven
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env, retry) (urnetwork_front_ech_keys) - min by (env, retry) (urnetwork_front_ech_keys)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 3h
+        labels: {service: ech, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the lb_alt fronts have disagreed on their ECH keys (retry={{ $labels.retry }}) for three hours, so some blocks serve keys others don't. Finish the connect deploy that carries the key change, or roll it back (connect/ECH.md)."
+        isPaused: false
