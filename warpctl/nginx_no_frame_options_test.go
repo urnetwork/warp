@@ -19,8 +19,9 @@ import (
 	"github.com/urnetwork/warp/services"
 )
 
-// The lb's X-Frame-Options, as addSecurityHeaders writes it.
-const nginxFrameOptionsDirective = "add_header X-Frame-Options 'SAMEORIGIN' always;"
+// The lb's X-Frame-Options, as addSecurityHeaders writes it: SAMEORIGIN unless the upstream's own CSP
+// lets other origins frame the response (addFrameOptions).
+const nginxFrameOptionsDirective = "add_header X-Frame-Options $warp_x_frame_options always;"
 
 // The security headers addSecurityHeaders writes beside it, each once wherever it writes them.
 var nginxOtherSecurityDirectives = []string{
@@ -197,11 +198,11 @@ func TestNginxConfigSendsTheKeyOriginNoFrameOptions(t *testing.T) {
 		t.Fatal("test services fixture lacks svc-a")
 	}
 	baseYaml = strings.Replace(baseYaml, svcA, keyOriginMmmServiceYaml+svcA, 1)
-	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", keyOriginFragment(t))
+	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", "test", keyOriginFragment(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	servicesConfig, err := services.ParseServicesConfig(result.Text, "services.yml")
+	servicesConfig, err := services.ParseServicesConfig(result.Text, "services.yml", "test")
 	if err != nil {
 		t.Fatal(err)
 	}

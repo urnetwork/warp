@@ -9,7 +9,8 @@ package main
 //   /metrics/job/... -> stats push receiver (see push.go), push role
 //   /api/v1/push    -> mimir remote write, push role
 //   /prometheus/... -> mimir query api, query role
-//   /stats          -> public dashboards directory (html, no auth)
+//   /stats          -> public dashboards directory (html, no auth), less
+//                      the dashboards tagged unlisted (see publicIndex)
 //   /stats.json     -> public stats feed (json, no auth): the network
 //                      operator stats contract fields derived from mimir
 //                      (see stats.go) plus the public dashboards directory
@@ -33,7 +34,9 @@ package main
 //
 // grafana state lives in the env postgres (see vault grafana.yml).
 // loki instances on the service hosts form a ring over the host lan
-// (settings.yml routes) and store chunks in minio (s3).
+// (settings.yml routes) and store chunks in minio (s3). mimir's ring and the
+// grafana alertmanagers' cluster form there too. The front owns their fixed
+// ports on the route net and forwards allowlisted ring peers to the children.
 //
 // The parent and all children run as the image's fixed unprivileged identity.
 // Ordinary settings come from config; grafana.yml and Main's carto.yml are
@@ -58,6 +61,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -103,17 +107,41 @@ const mimirServicePort = 3201
 // logs here, and services on the host publish logs and stats to grafana here
 const defaultLocalPort = 3100
 
-// loki/mimir ring ports the front binds on the route net. They MUST stay below
-// the ephemeral range (net.ipv4.ip_local_port_range = "20000 60999", see xops
-// main/ansible/playbook-edges.yml) and outside warp's 7000-20000 allocation;
-// otherwise the co-located connect service grabs them as ephemeral SOURCE ports
-// and the front's LISTEN bind loses the race ("address already in use"). 6490-
-// 6493 is the free gap between redis (6379) and warp (7000): grpc=6490/6491,
-// gossip=6492/6493.
+// The ring ports and the alertmanager gossip port the front binds on the route
+// net. They MUST stay outside warp's 7000-20000 allocation and outside every
+// host's local (ephemeral) port range: below the edges' "20000 60999", and in
+// ip_local_reserved_ports on the proxy hosts, whose range is "1024 65535" (xops
+// main/ansible/inventory.yml and playbook-edges.yml). Otherwise a co-located
+// service grabs one as an ephemeral SOURCE port and the front's LISTEN bind
+// loses the race ("address already in use"). Between redis (6379) and warp
+// (7000): ring grpc=6490/6491, ring gossip=6492/6493, alertmanager gossip=6495.
 const defaultGrpcPort = 6490
 const defaultMimirGrpcPort = 6491
 const defaultGossipPort = 6492
 const defaultMimirGossipPort = 6493
+const defaultAlertmanagerGossipPort = 6495
+
+// The grafana alertmanager's own gossip listener, which the front forwards
+// defaultAlertmanagerGossipPort to, takes the first of these that is free on
+// the route address (pickAlertmanagerGossipListenPort): during a redeploy the
+// old container's alertmanager holds one and the new container takes the
+// other, as warp hands a new container the first free internal port.
+//
+// They are not warp ports, unlike the loki and mimir child listeners. warpctl's
+// run worker DNATs every block's external and internal ports for every LOCAL
+// destination except loopback (initBlockRedirect: nat PREROUTING and OUTPUT,
+// --dst-type LOCAL ! -d 127.0.0.0/8) to the docker network ip. The loki and
+// mimir children listen on loopback, which that skips. The alertmanager's
+// listener cannot: memberlist sends its udp from its listening socket, and a
+// packet with a loopback source cannot leave the host. So it binds the route
+// address, and on a warp port the front's dial to it was DNATed to the docker
+// network ip, where nothing listens. Every peer's join then read a reset, and
+// the alertmanagers never clustered (2026-11-17 to 11-20: six copies of every
+// notification). The same rules as the ring ports apply: outside warp's
+// 7000-20000, below the edges' local port range, and reserved on the proxy
+// hosts (xops inventory.yml ip_local_reserved_ports) before a deploy binds them.
+var alertmanagerGossipListenPorts = []int{6496, 6497}
+
 const defaultMinioPort = 23900
 const defaultReplicationFactor = 3
 const defaultRetention = "744h"
@@ -542,9 +570,15 @@ func main() {
 	ringHosts := requireRingHosts()
 	warp.Err.Printf("Ring hosts for grafana: %v\n", ringHosts)
 
+	alertmanagerListenPort, err := pickAlertmanagerGossipListenPort(lanIp, alertmanagerGossipListenPorts)
+	if err != nil {
+		panic(err)
+	}
+	warp.Err.Printf("Alertmanager gossip listener for grafana: %s\n", alertmanagerGossipListenAddr(lanIp, alertmanagerListenPort))
+
 	lokiConfigPath, lokiRing := renderLokiConfig(host, lanIp, lokiHttpPort, hostSettings, ringHosts, &grafanaConfig)
 	mimirConfigPath, mimirRing := renderMimirConfig(host, lanIp, mimirHttpPort, hostSettings, ringHosts, &grafanaConfig)
-	grafanaIniPath := renderGrafanaConfig(env, domain, grafanaHttpPort, localPort, hostSettings, &grafanaConfig, cartoAPIKey)
+	grafanaIniPath := renderGrafanaConfig(env, domain, lanIp, grafanaHttpPort, alertmanagerListenPort, localPort, hostSettings, ringHosts, &grafanaConfig, cartoAPIKey)
 
 	frontEvent := warp.NewEvent()
 	eventClose := frontEvent.SetOnSignals(syscall.SIGQUIT, syscall.SIGTERM)
@@ -600,7 +634,7 @@ func main() {
 	}()
 
 	err = serveBeforeStoppingChildren(frontEvent, childEvent, func() error {
-		return serve(frontEvent, env, lanIp, publishIps, ringHosts, hostSettings, &grafanaConfig, readyChecks, lokiHttpPort, grafanaHttpPort, mimirHttpPort, localPort, lokiRing, mimirRing)
+		return serve(frontEvent, env, lanIp, publishIps, ringHosts, hostSettings, &grafanaConfig, readyChecks, lokiHttpPort, grafanaHttpPort, mimirHttpPort, alertmanagerListenPort, localPort, lokiRing, mimirRing)
 	})
 
 	// Wait for the children after every accepting front has drained. Loki and
@@ -684,12 +718,14 @@ func resolveMinioEndpoint(hostSettings *HostSettings, grafanaConfig *GrafanaConf
 	return minioIp, minioPort
 }
 
-// ringJoinMembers seeds the Loki/Mimir memberlist with only the hosts in the
-// placement supplied by warpctl, resolved to their route-network addresses.
-// Seeding every routed host instead pulls in pg/minio/subtensor/offline hosts,
-// which run no gossip listener: memberlist tolerates the dead seeds but retries
-// them every rejoin_interval, producing a steady "Push/Pull with <ip> failed:
-// connection refused" drip. A host with no route entry is skipped.
+// ringJoinMembers seeds a memberlist (the Loki and Mimir rings, the grafana
+// alertmanagers' cluster) with only the hosts in the placement supplied by
+// warpctl, resolved to their route-network addresses, as host:port with an
+// IPv6 address bracketed. Seeding every routed host instead pulls in
+// pg/minio/subtensor/offline hosts, which run no gossip listener: memberlist
+// tolerates the dead seeds but retries them every rejoin_interval, producing a
+// steady "Push/Pull with <ip> failed: connection refused" drip. A host with no
+// route entry is skipped.
 func ringJoinMembers(hostSettings *HostSettings, ringHosts []string, gossipPort int) []string {
 	joinMembers := []string{}
 	for _, host := range ringHosts {
@@ -701,7 +737,7 @@ func ringJoinMembers(hostSettings *HostSettings, ringHosts []string, gossipPort 
 			peerIp, ok = hostSettings.Routes[shortHost]
 		}
 		if ok {
-			joinMembers = append(joinMembers, fmt.Sprintf("%s:%d", peerIp, gossipPort))
+			joinMembers = append(joinMembers, net.JoinHostPort(peerIp, strconv.Itoa(gossipPort)))
 		}
 	}
 	if len(joinMembers) == 0 {
@@ -710,7 +746,7 @@ func ringJoinMembers(hostSettings *HostSettings, ringHosts []string, gossipPort 
 		// tolerates dead seeds, so degrade to every routed host instead.
 		warp.Err.Printf("Ring join members resolved empty; falling back to all routed hosts\n")
 		for _, peerIp := range hostSettings.Routes {
-			joinMembers = append(joinMembers, fmt.Sprintf("%s:%d", peerIp, gossipPort))
+			joinMembers = append(joinMembers, net.JoinHostPort(peerIp, strconv.Itoa(gossipPort)))
 		}
 	}
 	slices.Sort(joinMembers)
@@ -740,10 +776,11 @@ func ringAllowedIps(hostSettings *HostSettings, ringHosts []string) (map[netip.A
 }
 
 // startRingReusePortProxy binds only the exact route address and forwards only
-// allowlisted ring peers to the unique child port on loopback.
-func startRingReusePortProxy(event *warp.Event, lanIp string, allowedIps map[netip.Addr]bool, externalPort int, internalPort int, gossip bool) {
+// allowlisted ring peers to the child's listener unique to this container:
+// on loopback for loki and mimir, on the route address for the grafana
+// alertmanager (renderUnifiedAlertingSection).
+func startRingReusePortProxy(event *warp.Event, lanIp string, allowedIps map[netip.Addr]bool, externalPort int, backendAddr string, gossip bool) {
 	listenAddr := net.JoinHostPort(lanIp, fmt.Sprintf("%d", externalPort))
-	backendAddr := fmt.Sprintf("127.0.0.1:%d", internalPort)
 	go serveRingTcpProxy(event, listenAddr, backendAddr, allowedIps)
 	if gossip {
 		go serveRingUdpProxy(event, listenAddr, backendAddr, allowedIps)
@@ -1145,7 +1182,7 @@ func lokiChildConfig(host string, lanIp string, lokiHttpPort int, grpcListenPort
 		// default). internal ports are local-only -- firewalled cross-host -- so a
 		// remote querier can't reach a frontend/scheduler advertised on the
 		// internal port; the healthcheck times out and that host reads only its
-		// local ingester (empty on the no-lb hosts crisp/fireside, which run no
+		// local ingester (empty on the no-lb proxy hosts, which run no
 		// log-producing services). 6490 is reachable from every host via the front
 		// SO_REUSEPORT proxy, exactly like the ingester ring above.
 		"frontend": map[string]any{
@@ -1667,7 +1704,78 @@ func renderCartoGeomapSection(apiKey string) (string, error) {
 	return "[geomap]\ndefault_baselayer_config = " + string(encoded), nil
 }
 
-func renderGrafanaConfig(env string, domain string, grafanaHttpPort int, localPort int, hostSettings *HostSettings, grafanaConfig *GrafanaConfig, cartoAPIKey string) string {
+// renderUnifiedAlertingSection clusters the grafana alertmanagers of the ring
+// hosts (grafana's alerting high availability), so a notification goes out
+// once instead of once from every host. Every grafana still evaluates every
+// rule and hands its alerts to its own alertmanager. The clustered
+// alertmanagers gossip their notification logs and silences, and each waits
+// its position in the cluster times ha_peer_timeout before it sends, so the
+// first send dedupes the rest. Without ha_peers each one ran alone.
+//
+// Each alertmanager advertises the stable defaultAlertmanagerGossipPort, which
+// the front owns on the route net like the ring ports and forwards from
+// allowlisted ring peers to this container's listener (serve). Unlike the
+// other child listeners that one binds the route address, not loopback:
+// memberlist sends its udp packets from its listening socket, and Linux does
+// not route a packet with a loopback source off the host. Its port is one of
+// alertmanagerGossipListenPorts, never a warp port: warp DNATs its ports for
+// every local address but loopback (see alertmanagerGossipListenPorts).
+// Memberlist does not authenticate: ha_label only keeps other clusters'
+// gossip out, and the route net is trusted as it is for the rings.
+func renderUnifiedAlertingSection(env string, lanIp string, alertmanagerListenPort int, hostSettings *HostSettings, ringHosts []string) string {
+	return strings.Join([]string{
+		"[unified_alerting]",
+		fmt.Sprintf("ha_listen_address = %s", alertmanagerGossipListenAddr(lanIp, alertmanagerListenPort)),
+		fmt.Sprintf("ha_advertise_address = %s", net.JoinHostPort(lanIp, strconv.Itoa(defaultAlertmanagerGossipPort))),
+		fmt.Sprintf("ha_peers = %s", strings.Join(ringJoinMembers(hostSettings, ringHosts, defaultAlertmanagerGossipPort), ",")),
+		fmt.Sprintf("ha_label = %s-grafana-alertmanager", env),
+	}, "\n")
+}
+
+// The grafana alertmanager's own gossip listener, which grafana.ini's
+// ha_listen_address names and the front's defaultAlertmanagerGossipPort
+// forwards to.
+func alertmanagerGossipListenAddr(lanIp string, alertmanagerListenPort int) string {
+	return net.JoinHostPort(lanIp, strconv.Itoa(alertmanagerListenPort))
+}
+
+// pickAlertmanagerGossipListenPort returns the first of ports free for both tcp
+// and udp on the route address, as warp gives a new container the first free
+// internal port. During a redeploy the old container's alertmanager holds one
+// and the new container takes the other. Grafana binds it moments later; the
+// ports are reserved from every host's ephemeral range, so only another grafana
+// container could take it in between, and warp starts one candidate at a time.
+// With none free the front stops, so the deploy poll fails and the running
+// container stays, rather than grafana restarting on a port it cannot bind.
+func pickAlertmanagerGossipListenPort(lanIp string, ports []int) (int, error) {
+	bindErrs := []error{}
+	for _, port := range ports {
+		listenAddr := net.JoinHostPort(lanIp, strconv.Itoa(port))
+		if err := probeTcpAndUdpBind(listenAddr); err != nil {
+			bindErrs = append(bindErrs, err)
+			continue
+		}
+		return port, nil
+	}
+	return 0, fmt.Errorf("no alertmanager gossip listen port %v is free on %s: %w", ports, lanIp, errors.Join(bindErrs...))
+}
+
+// probeTcpAndUdpBind binds and releases the address for tcp and udp, as
+// memberlist binds both on one port.
+func probeTcpAndUdpBind(listenAddr string) error {
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	packetConn, err := net.ListenPacket("udp", listenAddr)
+	if err != nil {
+		return err
+	}
+	return packetConn.Close()
+}
+
+func renderGrafanaConfig(env string, domain string, lanIp string, grafanaHttpPort int, alertmanagerListenPort int, localPort int, hostSettings *HostSettings, ringHosts []string, grafanaConfig *GrafanaConfig, cartoAPIKey string) string {
 	if grafanaConfig.Grafana == nil || grafanaConfig.Grafana.AdminPassword == "" {
 		panic(errors.New("grafana.yml must have grafana.admin_password."))
 	}
@@ -1712,6 +1820,7 @@ func renderGrafanaConfig(env string, domain string, grafanaHttpPort int, localPo
 	}
 
 	remoteCacheSection := renderRemoteCacheSection(grafanaConfig)
+	unifiedAlertingSection := renderUnifiedAlertingSection(env, lanIp, alertmanagerListenPort, hostSettings, ringHosts)
 	geomapSection, err := renderCartoGeomapSection(cartoAPIKey)
 	if err != nil {
 		panic(err)
@@ -1719,7 +1828,7 @@ func renderGrafanaConfig(env string, domain string, grafanaHttpPort int, localPo
 
 	grafanaHostname := fmt.Sprintf("%s-grafana.%s", env, domain)
 
-	grafanaIni := renderGrafanaIni(grafanaHttpPort, grafanaHostname, databaseSection, remoteCacheSection, grafanaConfig.Grafana.AdminPassword, geomapSection)
+	grafanaIni := renderGrafanaIni(grafanaHttpPort, grafanaHostname, databaseSection, remoteCacheSection, unifiedAlertingSection, grafanaConfig.Grafana.AdminPassword, geomapSection)
 	grafanaIniPath := filepath.Join(runDir, "grafana.ini")
 	writeFile(grafanaIniPath, grafanaIni, 0640)
 
@@ -1765,11 +1874,11 @@ func renderGrafanaConfig(env string, domain string, grafanaHttpPort int, localPo
 // derives.
 //
 // The login session cookie is hardened as Grafana's security hardening guide
-// documents. Extender hosts are getting names under bringyour.com
-// (<id>.extender.bringyour.com, mmm lag.dev/PLAN.md N1, C3), and each runs
+// documents. Extender hosts are getting names under example.com
+// (<id>.extender.example.com, mmm lag.dev/PLAN.md N1, C3), and each runs
 // software its volunteer controls. Until that zone is on the Public Suffix
-// List, a page on such a host is same-site with grafana.bringyour.com and can
-// set a cookie for all of bringyour.com. The __Host- prefix makes browsers
+// List, a page on such a host is same-site with grafana.example.com and can
+// set a cookie for all of example.com. The __Host- prefix makes browsers
 // accept the session cookie only from this host, Secure, with Path=/ and no
 // Domain, so no sibling host can set, overwrite or receive it; it relies on
 // root_url having no subpath. SameSite=Strict keeps the cookie off every
@@ -1777,7 +1886,7 @@ func renderGrafanaConfig(env string, domain string, grafanaHttpPort int, localPo
 // link into Grafana from another site, such as an alert notification, first
 // lands on the login page. Grafana's login is its own form (no OAuth or SAML,
 // which would need lax).
-func renderGrafanaIni(grafanaHttpPort int, grafanaHostname string, databaseSection string, remoteCacheSection string, adminPassword string, geomapSection string) string {
+func renderGrafanaIni(grafanaHttpPort int, grafanaHostname string, databaseSection string, remoteCacheSection string, unifiedAlertingSection string, adminPassword string, geomapSection string) string {
 	return fmt.Sprintf(`
 [server]
 protocol = http
@@ -1786,6 +1895,8 @@ http_addr = 127.0.0.1
 http_port = %d
 domain = %s
 root_url = https://%s/
+
+%s
 
 %s
 
@@ -1827,6 +1938,7 @@ provisioning = %s/provisioning
 		grafanaHostname,
 		databaseSection,
 		remoteCacheSection,
+		unifiedAlertingSection,
 		adminPassword,
 		geomapSection,
 		runDir,
@@ -2451,7 +2563,7 @@ func activatePublishListeners(publishListeners []publishListener, serveErrors ch
 	return nil
 }
 
-func serve(event *warp.Event, env string, lanIp string, publishIps []string, ringHosts []string, hostSettings *HostSettings, grafanaConfig *GrafanaConfig, readyChecks []childReadyCheck, lokiHttpPort int, grafanaHttpPort int, mimirHttpPort int, localPort int, lokiRing ringProxyPorts, mimirRing ringProxyPorts) error {
+func serve(event *warp.Event, env string, lanIp string, publishIps []string, ringHosts []string, hostSettings *HostSettings, grafanaConfig *GrafanaConfig, readyChecks []childReadyCheck, lokiHttpPort int, grafanaHttpPort int, mimirHttpPort int, alertmanagerListenPort int, localPort int, lokiRing ringProxyPorts, mimirRing ringProxyPorts) error {
 	lokiUrl, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", lokiHttpPort))
 	if err != nil {
 		return err
@@ -2587,9 +2699,10 @@ func serve(event *warp.Event, env string, lanIp string, publishIps []string, rin
 		return err
 	}
 	for _, r := range []ringProxyPorts{lokiRing, mimirRing} {
-		startRingReusePortProxy(event, lanIp, allowedRingIps, r.grpcExternal, r.grpcInternal, false)
-		startRingReusePortProxy(event, lanIp, allowedRingIps, r.gossipExternal, r.gossipInternal, true)
+		startRingReusePortProxy(event, lanIp, allowedRingIps, r.grpcExternal, net.JoinHostPort(childListenAddress, strconv.Itoa(r.grpcInternal)), false)
+		startRingReusePortProxy(event, lanIp, allowedRingIps, r.gossipExternal, net.JoinHostPort(childListenAddress, strconv.Itoa(r.gossipInternal)), true)
 	}
+	startRingReusePortProxy(event, lanIp, allowedRingIps, defaultAlertmanagerGossipPort, alertmanagerGossipListenAddr(lanIp, alertmanagerListenPort), true)
 
 	publishersActive, startupErr := activatePublishersWhenReady(
 		event,
@@ -2684,8 +2797,51 @@ func requireRole(users []*ServiceUser, role string, next http.Handler) http.Hand
 // from grafana's public dashboards api with the admin credentials and cached
 // briefly. these are the exact paths /stats and /stats.json; grafana's own
 // assets under /public/ and its /public-dashboards/<token> views stay on "/"
+//
+// a public dashboard also tagged "unlisted" (server repo grafana.UnlistedTag)
+// is left out of the directory. it is still published, and its
+// /public-dashboards/<token> view works for whoever is given the link. the
+// unlisted dashboards are read from grafana's search api with each refresh,
+// and the directory fails closed: a refresh lists nothing unless the search
+// answered, so no failure lists a dashboard the search would have left out
 
-const publicIndexTtl = 30 * time.Second
+// the tag that leaves a public dashboard out of the directory
+const publicIndexUnlistedTag = "unlisted"
+
+// tunes the public dashboards directory
+type publicIndexSettings struct {
+	// how long a fetched directory is served before grafana is read again,
+	// 30 s so a newly published dashboard appears soon without reading grafana
+	// on every request. a failed refresh serves the last fetched directory,
+	// however old. zero reads grafana on every request
+	CacheTtl time.Duration
+	// the bound on each grafana api request, 10 s so a hung grafana fails the
+	// directory rather than hold the request. zero waits without bound
+	RequestTimeout time.Duration
+	// the most bytes read of one grafana api response, 4 MiB, far above a page
+	// of either api. a longer response does not parse, which fails the fetch
+	ResponseByteLimit int64
+	// public dashboards per page of grafana's public dashboards list. positive
+	ListPageSize int
+	// dashboards per page of grafana's search for the unlisted tag, grafana's
+	// default search limit. positive
+	SearchPageSize int
+	// the most pages read of the list and of the search. a search that has
+	// more fails the fetch, so no unlisted dashboard is left on an unread
+	// page; a longer list is cut short, which only lists fewer. positive
+	MaxPages int
+}
+
+func defaultPublicIndexSettings() *publicIndexSettings {
+	return &publicIndexSettings{
+		CacheTtl:          30 * time.Second,
+		RequestTimeout:    10 * time.Second,
+		ResponseByteLimit: 4 * 1024 * 1024,
+		ListPageSize:      100,
+		SearchPageSize:    1000,
+		MaxPages:          1000,
+	}
+}
 
 type publicDashboard struct {
 	AccessToken  string `json:"accessToken"`
@@ -2697,6 +2853,7 @@ type publicDashboard struct {
 type publicIndex struct {
 	grafanaUrl    *url.URL
 	adminPassword string
+	settings      *publicIndexSettings
 	httpClient    *http.Client
 
 	mu         sync.Mutex
@@ -2706,18 +2863,25 @@ type publicIndex struct {
 }
 
 func newPublicIndex(grafanaUrl *url.URL, adminPassword string) *publicIndex {
+	return newPublicIndexWithSettings(grafanaUrl, adminPassword, defaultPublicIndexSettings())
+}
+
+func newPublicIndexWithSettings(grafanaUrl *url.URL, adminPassword string, settings *publicIndexSettings) *publicIndex {
 	return &publicIndex{
 		grafanaUrl:    grafanaUrl,
 		adminPassword: adminPassword,
-		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		settings:      settings,
+		httpClient:    &http.Client{Timeout: settings.RequestTimeout},
 	}
 }
 
-// list returns the enabled public dashboards sorted by title, cached for
-// publicIndexTtl. on a fetch error a stale cache is served if present
+// list returns the listed public dashboards, enabled and not unlisted, sorted
+// by title and cached for the settings' CacheTtl. on a fetch error the cache
+// is served if present: it holds only a complete fetch, unlisted dashboards
+// left out, so a failure never lists a dashboard that fetch left out
 func (self *publicIndex) list() ([]publicDashboard, error) {
 	self.mu.Lock()
-	if self.haveCached && time.Since(self.cachedAt) < publicIndexTtl {
+	if self.haveCached && time.Since(self.cachedAt) < self.settings.CacheTtl {
 		cached := self.cached
 		self.mu.Unlock()
 		return cached, nil
@@ -2742,13 +2906,17 @@ func (self *publicIndex) list() ([]publicDashboard, error) {
 	return dashboards, nil
 }
 
-// fetch reads all enabled public dashboards from the grafana api
+// fetch reads the enabled public dashboards from grafana's public dashboards
+// api, then the uids of the dashboards tagged unlisted from its search api,
+// and returns the public dashboards that are not unlisted.
+//
+// the search reads after the list: load-defaults saves a dashboard, tags
+// included, before it publishes the dashboard, so a share the list returns
+// already has its tags saved when the search reads them. a failed or
+// unreadable response from either fails the whole fetch
 func (self *publicIndex) fetch() ([]publicDashboard, error) {
-	enabled := []publicDashboard{}
-	// page through the list
-	for page := 1; page <= 1000; page += 1 {
-		listUrl := fmt.Sprintf("%s/api/dashboards/public-dashboards?page=%d&perpage=100", self.grafanaUrl.String(), page)
-		request, err := http.NewRequest(http.MethodGet, listUrl, nil)
+	get := func(requestUrl string, what string) ([]byte, error) {
+		request, err := http.NewRequest(http.MethodGet, requestUrl, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -2757,13 +2925,24 @@ func (self *publicIndex) fetch() ([]publicDashboard, error) {
 		if err != nil {
 			return nil, err
 		}
-		body, err := io.ReadAll(io.LimitReader(response.Body, 4*1024*1024))
+		body, err := io.ReadAll(io.LimitReader(response.Body, self.settings.ResponseByteLimit))
 		response.Body.Close()
 		if err != nil {
 			return nil, err
 		}
 		if response.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("list public dashboards (%d)", response.StatusCode)
+			return nil, fmt.Errorf("%s (%d)", what, response.StatusCode)
+		}
+		return body, nil
+	}
+
+	enabled := []publicDashboard{}
+	// page through the list
+	for page := 1; page <= self.settings.MaxPages; page += 1 {
+		listUrl := fmt.Sprintf("%s/api/dashboards/public-dashboards?page=%d&perpage=%d", self.grafanaUrl.String(), page, self.settings.ListPageSize)
+		body, err := get(listUrl, "list public dashboards")
+		if err != nil {
+			return nil, err
 		}
 		var list struct {
 			PublicDashboards []publicDashboard `json:"publicDashboards"`
@@ -2776,14 +2955,59 @@ func (self *publicIndex) fetch() ([]publicDashboard, error) {
 				enabled = append(enabled, d)
 			}
 		}
-		if len(list.PublicDashboards) < 100 {
+		if len(list.PublicDashboards) < self.settings.ListPageSize {
 			break
 		}
 	}
-	slices.SortFunc(enabled, func(a publicDashboard, b publicDashboard) int {
+
+	// every hit of the tag search counts as unlisted, whatever tags it
+	// reports, so a search that ignored the tag would hide too much rather
+	// than too little
+	unlistedDashboardUids := map[string]bool{}
+	for page := 1; ; page += 1 {
+		if self.settings.MaxPages < page {
+			return nil, fmt.Errorf("search unlisted dashboards: more than %d pages", self.settings.MaxPages)
+		}
+		query := url.Values{}
+		query.Set("type", "dash-db")
+		query.Set("tag", publicIndexUnlistedTag)
+		query.Set("limit", strconv.Itoa(self.settings.SearchPageSize))
+		query.Set("page", strconv.Itoa(page))
+		body, err := get(fmt.Sprintf("%s/api/search?%s", self.grafanaUrl.String(), query.Encode()), "search unlisted dashboards")
+		if err != nil {
+			return nil, err
+		}
+		var hits []struct {
+			Uid string `json:"uid"`
+		}
+		if err := json.Unmarshal(body, &hits); err != nil {
+			return nil, err
+		}
+		// a json null leaves hits nil where an empty result is []
+		if hits == nil {
+			return nil, errors.New("search unlisted dashboards: no result list")
+		}
+		for _, hit := range hits {
+			if hit.Uid == "" {
+				return nil, errors.New("search unlisted dashboards: a hit has no uid")
+			}
+			unlistedDashboardUids[hit.Uid] = true
+		}
+		if len(hits) < self.settings.SearchPageSize {
+			break
+		}
+	}
+
+	listed := []publicDashboard{}
+	for _, d := range enabled {
+		if !unlistedDashboardUids[d.DashboardUid] {
+			listed = append(listed, d)
+		}
+	}
+	slices.SortFunc(listed, func(a publicDashboard, b publicDashboard) int {
 		return strings.Compare(a.Title, b.Title)
 	})
-	return enabled, nil
+	return listed, nil
 }
 
 func (self *publicIndex) serveHtml(w http.ResponseWriter, r *http.Request) {

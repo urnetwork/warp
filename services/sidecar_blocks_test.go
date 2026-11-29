@@ -169,15 +169,15 @@ func applySidecarBlockFragments(t *testing.T) (*ServicesConfig, []string) {
 		}
 		ordered = append(ordered, fragments[name])
 	}
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", ordered...)
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", ordered...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	servicesConfig, err := ParseServicesConfig(result.Text, "services.yml")
+	servicesConfig, err := ParseServicesConfig(result.Text, "services.yml", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := ParseServicesConfig([]byte(fragmentBaseYaml), "services.yml")
+	base, err := ParseServicesConfig([]byte(fragmentBaseYaml), "services.yml", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,7 +690,7 @@ func TestFragmentsWithPlaceholdersAreRefusedUnfilled(t *testing.T) {
 			continue
 		}
 		holding = append(holding, filepath.Base(path))
-		result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", fragment)
+		result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", fragment)
 		wantMessage := fmt.Sprintf("line %d holds the placeholder %s", placeholder.Line, placeholder.Value)
 		if err == nil || result != nil || !strings.Contains(err.Error(), wantMessage) {
 			t.Errorf("%s applied unfilled: %v, want %q", path, err, wantMessage)
@@ -744,7 +744,7 @@ func TestEvsAndGkmBlocksCarryTheirRows(t *testing.T) {
 // jobs (DESIGN-COMPUTE §14.5; CSRV-M12-05); api's log keeps paths only (W8).
 func TestApiAndTaskworkerBlocksAddTheirClusters(t *testing.T) {
 	servicesConfig, _ := applySidecarBlockFragments(t)
-	base, err := ParseServicesConfig([]byte(fragmentBaseYaml), "services.yml")
+	base, err := ParseServicesConfig([]byte(fragmentBaseYaml), "services.yml", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1165,7 +1165,7 @@ func TestMmmFragmentWaitsForItsRegistrar(t *testing.T) {
 	if !slices.Equal(placeholders, []string{"recurd.dev"}) {
 		t.Errorf("mmm.yml leaves %q for the owner, want recurd.dev alone", placeholders)
 	}
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", fragment)
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", fragment)
 	if err == nil || !strings.Contains(err.Error(), "domains.recurd.dev's registrar") || result != nil {
 		t.Errorf("an unfilled registrar: %v", err)
 	}
@@ -1500,7 +1500,7 @@ func TestAltFragmentAddsGkmsUrlAlone(t *testing.T) {
 		{base: fragmentBaseYaml, wantChanges: []string{"services.alt.env_vars"}},
 		{base: withVariable, wantChanges: []string{"services.alt.env_vars." + sidecarBlockGkmUrlEnvName}},
 	} {
-		result, err := ApplyServicesFragments([]byte(c.base), "services.yml", fragment)
+		result, err := ApplyServicesFragments([]byte(c.base), "services.yml", "test", fragment)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1537,7 +1537,7 @@ func TestAltFragmentAddsGkmsUrlAlone(t *testing.T) {
 			t.Fatal("the base without alt still runs alt")
 		}
 	}
-	result, err := ApplyServicesFragments([]byte(noAlt), "services.yml", fragment)
+	result, err := ApplyServicesFragments([]byte(noAlt), "services.yml", "test", fragment)
 	if err != nil {
 		t.Fatal(err)
 	}

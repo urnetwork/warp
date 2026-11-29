@@ -30,6 +30,7 @@ func TestLokiCompilerSupportsCurrentModule(t *testing.T) {
 		want           bool
 	}{
 		{"previous_minor", "1.26.4", false},
+		// go1.27.3 has GO-2026-6859 (net/http HTTP/1 server crash).
 		{"previous_patch", "1.27.3", false},
 		{"current_patch", "1.27.4", true},
 	} {

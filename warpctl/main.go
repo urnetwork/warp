@@ -49,8 +49,7 @@ func init() {
 //
 //	cannot co-exist. Adding a repeated option changes all usage to a slice.
 //	See https://github.com/docopt/docopt.go/issues/83
-func main() {
-	usage := `Warp control. Fluid iteration and zero downtime continuous release.
+const usage = `Warp control. Fluid iteration and zero downtime continuous release.
 
 Usage:
     warpctl init
@@ -96,6 +95,10 @@ Usage:
         [--reservedudpports=<reservedudpports>]
         [--externaltcpports=<externaltcpports>]
         [--reservedtcpports=<reservedtcpports>]
+        [--lbalt=<lbalt>]
+        [--lbaltblocks=<lbaltblocks>]
+        [--lbaltporthash=<lbaltporthash>]
+        [--lbaltnets=<lbaltnets> --lbalthost=<lbalthost>]
         --services_dockernet=<services_dockernet>
         [--mount_vault=<mount_vault_mode>]
         [--mount_config=<mount_config_mode>]
@@ -133,13 +136,13 @@ Usage:
     warpctl vyos compare-config <router>
         --desired=<desired_dir> --in=<indir>
     warpctl dns plan <env>
-        [--envalias=<envalias>] [--domain=<domain>]
+        [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
         [--cloudflare-token-file=<path>]
     warpctl dns sync <env>
-        [--envalias=<envalias>] [--domain=<domain>]
+        [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
         [--cloudflare-token-file=<path>]
     warpctl logs <env> <service> [<blocks>...]
-    	[--query=<query>] [--since=<since>] [--limit=<n>] [-f]
+        [--query=<query>] [--since=<since>] [--until=<until>] [--limit=<n>] [-f]
     	[--source=<source>] [--utc]
     warpctl certs issue <env>
     warpctl oauth keygen <env> [--set=<set>]
@@ -169,6 +172,11 @@ Options:
     --reservedudpports=<reservedudpports>  Public udp ports owned by another block on this host, which the lb must not publish.
     --externaltcpports=<externaltcpports>  Public tcp ports this host-pinned block publishes on the routed interface.
     --reservedtcpports=<reservedtcpports>  Public tcp ports owned by another block on this host, which the lb must not publish.
+    --lbalt=<lbalt>            One of: true, false. On an lb block, true means connect fronts the interface (lb_alt): the unit keeps only its routing and the split across --lbaltblocks.
+    --lbaltblocks=<lbaltblocks>  With --lbalt=true, the lb_alt service's blocks and weights, block:weight separated by semicolons.
+    --lbaltporthash=<lbaltporthash>  With --lbalt=true, the source prefixes whose new tcp flows the split hashes by source address and port, separated by semicolons. Their udp flows, and every other source's flows, hash by source address alone.
+    --lbaltnets=<lbaltnets>    On a block of the lb_alt service, every lb interface of the host and its docker network, interface:docker_network separated by semicolons.
+    --lbalthost=<lbalthost>    With --lbaltnets, the host's key in services.yml, which names its lb interfaces there.
     --rttable=<rttable>
     --dockernet=<dockernet>
     --transparent=<transparent>
@@ -202,6 +210,7 @@ Options:
     --query=<query>            Log query.
     --set=<set>                The oauth signer key set: mcp (today's mcp and id tokens, no kid prefix), adm (admin tokens), svc (service tokens) or id (edge login), each kid prefixed by its set but mcp [default: mcp].
    	--since=<since>            Lookback duration (5m, 2h30m) or start timestamp. A timestamp carrying an offset or Z is read at that offset; one without is read in local time, or utc with --utc. A time with no date is today. Accepted: 2006-01-02T15:04:05.999-07:00, 2006-01-02T15:04:05.999, 2006-01-02 15:04, 2006-01-02, 15:04:05, 15:04
+        --until=<until>            Exclusive RFC3339 source timestamp for a bounded Grafana search. A duration given to --since is relative to this end.
    	--limit=<n>                Lookback record count.
    	-f                         Tail the logs.
    	--source=<source>          Log source to read, one of: grafana, cloudwatch [default: grafana]
@@ -212,6 +221,7 @@ Options:
    	--core-limit=<cores>       Core limit for the service. If not set, not core limit will be used.
    	--limit-exclude-subnets=<subnets> Subnets to exclude from rate limits, semicolon separated.`
 
+func main() {
 	opts, err := docopt.ParseArgs(usage, os.Args[1:], Version)
 	if err != nil {
 		panic(err)
@@ -1327,6 +1337,8 @@ func serviceRun(opts docopt.Opts) {
 		panic(errors.New("External tcp ports require a routed interface (--rttable)."))
 	}
 
+	lbAlt, lbAltHost, lbAltInterfaces, lbAltBlocks, lbAltPortHashSources := parseLbAltWorkerFlags(opts, service, routingTable, getNetworkInterfaces)
+
 	domain, _ := opts.String("--domain")
 
 	var memoryLimit ByteCount
@@ -1505,6 +1517,13 @@ func serviceRun(opts docopt.Opts) {
 		hostNetworking:        hostNetworking,
 		staggerHostDrain:      os.Getenv("WARPCTL_STAGGER_HOST_DRAIN") != "0",
 		envVars:               envVars,
+		lbAlt:                 lbAlt,
+		lbAltHost:             lbAltHost,
+		lbAltInterfaces:       lbAltInterfaces,
+		lbAltBlocks:           lbAltBlocks,
+		lbAltPortHashSources:  lbAltPortHashSources,
+		lbAltSettings:         defaultLbAltWorkerSettings(),
+		lbAltOps:              defaultLbAltWorkerOps(),
 	}
 	runWorker.Run()
 }
@@ -1649,10 +1668,8 @@ func createUnits(opts docopt.Opts) {
 	}
 }
 
-// a log client reads and follows logs for an env-service
-// implemented by cloudwatchlogs.Client and loki.Client
-type logClient interface {
-	Search(ctx context.Context, env string, service string, blocks []string, query string, start time.Time, limit int) error
+// Both log sources can follow the stream after an ordinary search.
+type logTailClient interface {
 	LiveTail(ctx context.Context, env string, service string, blocks []string, query string) error
 }
 
@@ -1717,6 +1734,37 @@ func parseSince(sinceStr string, location *time.Location, now time.Time) (time.T
 	)
 }
 
+// Resolve an optional, exclusive Loki endpoint before opening a log backend.
+// With a fixed end, durations and omitted starts are relative to that endpoint.
+func logSearchWindow(opts docopt.Opts, location *time.Location, now time.Time, source string, follow bool) (time.Time, time.Time, error) {
+	reference := now
+	var end time.Time
+	if value, err := opts.String("--until"); err == nil {
+		if source != LOG_SOURCE_GRAFANA || follow {
+			return time.Time{}, time.Time{}, errors.New("--until requires a bounded Grafana log search")
+		}
+		end, err = time.Parse(time.RFC3339Nano, value)
+		if err != nil || end.IsZero() || end.After(now) {
+			return time.Time{}, time.Time{}, errors.New("--until must be an RFC3339 timestamp at or before now")
+		}
+		reference = end
+	}
+	start := reference.Add(-5 * time.Minute)
+	if value, err := opts.String("--since"); err == nil {
+		start, err = parseSince(value, location, reference)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+	}
+	if !end.IsZero() && !start.Before(end) {
+		return time.Time{}, time.Time{}, errors.New("--since must precede --until")
+	}
+	if start.After(now) {
+		return time.Time{}, time.Time{}, fmt.Errorf("--since is in the future: %s", start.In(location).Format(time.RFC3339))
+	}
+	return start, end, nil
+}
+
 func logs(opts docopt.Opts) {
 	ctx := context.Background()
 
@@ -1728,21 +1776,6 @@ func logs(opts docopt.Opts) {
 	location := time.Local
 	if utc, _ := opts.Bool("--utc"); utc {
 		location = time.UTC
-	}
-
-	now := time.Now()
-	start := now.Add(-5 * time.Minute)
-	if sinceStr, err := opts.String("--since"); err == nil {
-		start, err = parseSince(sinceStr, location, now)
-		if err != nil {
-			panic(err)
-		}
-	}
-	if now.Before(start) {
-		panic(fmt.Errorf(
-			"--since is in the future: %s",
-			start.In(location).Format(time.RFC3339),
-		))
 	}
 
 	limit := 10000
@@ -1758,7 +1791,13 @@ func logs(opts docopt.Opts) {
 		source = sourceStr
 	}
 
-	var lc logClient
+	follow, _ := opts.Bool("-f")
+	start, end, err := logSearchWindow(opts, location, time.Now(), source, follow)
+	if err != nil {
+		panic(err)
+	}
+	var lc logTailClient
+	var searchErr error
 	switch source {
 	case LOG_SOURCE_GRAFANA:
 		// connect through the lb with a config-authorized query identity whose
@@ -1770,24 +1809,30 @@ func logs(opts docopt.Opts) {
 		}
 		servicesConfig := getServicesConfig(env)
 		grafanaUrl := fmt.Sprintf("https://%s-grafana.%s", env, servicesConfig.DomainNames()[0])
-		lc = loki.NewClient(grafanaUrl, queryUser.Name, queryUser.Password, location, Out, Err)
+		client := loki.NewClient(grafanaUrl, queryUser.Name, queryUser.Password, location, Out, Err)
+		lc = client
+		if end.IsZero() {
+			searchErr = client.Search(ctx, env, service, blocks, query, start, limit)
+		} else {
+			searchErr = client.SearchRange(ctx, env, service, blocks, query, start, end, limit)
+		}
 	case LOG_SOURCE_CLOUDWATCH:
 		cloudwatchClient, err := cloudwatchlogs.NewClient(Out, Err)
 		if err != nil {
 			panic(err)
 		}
 		lc = cloudwatchClient
+		searchErr = cloudwatchClient.Search(ctx, env, service, blocks, query, start, limit)
 	default:
 		panic(errors.New(fmt.Sprintf("Log source must be one of: %s, %s", LOG_SOURCE_GRAFANA, LOG_SOURCE_CLOUDWATCH)))
 	}
 
-	err := lc.Search(ctx, env, service, blocks, query, start, limit)
-	if err != nil {
-		loki.WriteRetryAfterDiagnostic(Err.Writer(), err)
-		panic(err)
+	if searchErr != nil {
+		loki.WriteRetryAfterDiagnostic(Err.Writer(), searchErr)
+		panic(searchErr)
 	}
 
-	if follow, _ := opts.Bool("-f"); follow {
+	if follow {
 		err = lc.LiveTail(ctx, env, service, blocks, query)
 		if err != nil {
 			loki.WriteRetryAfterDiagnostic(Err.Writer(), err)

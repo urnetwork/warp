@@ -17,12 +17,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
 	"github.com/aws/aws-sdk-go-v2/service/route53/types"
+	"github.com/go-playground/assert/v2"
 
 	"github.com/urnetwork/warp/services"
 )
 
 // the derivation on the vyos fixture: three lb hosts behind routers, one
-// transparent proxy host, a legacy host, the alt service on fireside
+// transparent proxy host, a legacy host, the alt service on fern
 func newDnsTestInput(t *testing.T, mutate func(string) string) dnsPlanInput {
 	t.Helper()
 	servicesYaml, err := os.ReadFile(filepath.Join("testdata", "services-vyos.yml"))
@@ -36,7 +37,7 @@ func newDnsTestInput(t *testing.T, mutate func(string) string) dnsPlanInput {
 func dnsFixtureWithDns(servicesYaml string) string {
 	// alt dns names, a service alias per family, a wildcard, an unmanaged apex
 	servicesYaml = strings.Replace(servicesYaml, "domain: example.com\ndomains:\n    example.com: route53\n",
-		"domain: example.com\ndomains:\n    example.com: route53\n    example.net: cloudflare\nexpose_aliases:\n    - fireside.example.com\n    - \"*.fireside.example.com\"\n    - \"*.fireside.example.net\"\n    - cosmic.example.com\nlb_hidden_prefixes:\n    - wrong-birdie-whicker-pompeii\ndns:\n    ttl: 120\n    unmanaged:\n        - example.com\n        - www.example.com\n    other_domain_services:\n        - web\n", 1)
+		"domain: example.com\ndomains:\n    example.com: route53\n    example.net: cloudflare\nexpose_aliases:\n    - fern.example.com\n    - \"*.fern.example.com\"\n    - \"*.fern.example.net\"\n    - cosmic.example.com\nlb_hidden_prefixes:\n    - synthetic-lb-hidden-prefix\ndns:\n    ttl: 120\n    unmanaged:\n        - example.com\n        - www.example.com\n    other_domain_services:\n        - web\n", 1)
 	servicesYaml = strings.Replace(servicesYaml, "        web:\n            ports:\n                - 80\n            blocks:\n                - g1: 1\n        svc-c:\n",
 		"        web:\n            expose_aliases:\n                - example.com\n                - www.example.com\n                - api.example.com\n                - api-v4.example.com\n                - api-v6.example.com\n                - \"*.connect.example.com\"\n                - api.example.org\n                - example.net\n                - www.example.net\n                - www-v6.example.net\n            ports:\n                - 80\n            blocks:\n                - g1: 1\n        svc-c:\n", 1)
 	servicesYaml = strings.Replace(servicesYaml, "            external_udp_forward_ports:\n                53: 4053\n            blocks:\n                - g1: 1\n        proxy:\n",
@@ -76,17 +77,17 @@ func TestDnsDerivesTheRecordsOfADomain(t *testing.T) {
 	env := input.Env
 
 	// interface records for every lb interface, the legacy host included
-	edge3 := findDnsName(t, com, "edge-3-eno1np0.example.com")
-	if edge3.Kind != dnsAddresses || !reflect.DeepEqual(edge3.Ipv4, []string{"203.0.113.84"}) || !reflect.DeepEqual(edge3.Ipv6, []string{"2001:db8:99:5880:e643:4bff:fe94:e380"}) {
-		t.Fatalf("edge-3 eno1np0 = %+v", edge3)
+	edge3 := findDnsName(t, com, "edge-3-ens1np0.example.com")
+	if edge3.Kind != dnsAddresses || !reflect.DeepEqual(edge3.Ipv4, []string{"203.0.113.84"}) || !reflect.DeepEqual(edge3.Ipv6, []string{"2001:db8:a0:5880:200:5eff:fe00:5320"}) {
+		t.Fatalf("edge-3 ens1np0 = %+v", edge3)
 	}
-	legacy := findDnsName(t, com, "legacy-0-eno2.example.com")
+	legacy := findDnsName(t, com, "legacy-0-ens2.example.com")
 	if legacy.Kind != dnsAddresses || !reflect.DeepEqual(legacy.Ipv4, []string{"198.51.100.62"}) {
-		t.Fatalf("legacy-0 eno2 = %+v", legacy)
+		t.Fatalf("legacy-0 ens2 = %+v", legacy)
 	}
-	fireside := findDnsName(t, com, "fireside-eno1np0.example.com")
-	if !reflect.DeepEqual(fireside.Ipv4, []string{"203.0.113.92"}) {
-		t.Fatalf("fireside eno1np0 = %+v", fireside)
+	fern := findDnsName(t, com, "fern-ens1np0.example.com")
+	if !reflect.DeepEqual(fern.Ipv4, []string{"203.0.113.92"}) {
+		t.Fatalf("fern ens1np0 = %+v", fern)
 	}
 
 	// the lb set: every interface with a front, weighted, the transparent
@@ -96,11 +97,11 @@ func TestDnsDerivesTheRecordsOfADomain(t *testing.T) {
 		t.Fatalf("lb = %+v", lb)
 	}
 	wantMembers := []dnsMember{
-		{Id: "edge-0-eno2", Ipv4: "198.51.100.42", Ipv6: "2001:db8:173:5200:e643:4bff:fe23:a341", Weight: 10},
-		{Id: "edge-3-eno1np0", Ipv4: "203.0.113.84", Ipv6: "2001:db8:99:5880:e643:4bff:fe94:e380", Weight: 100},
-		{Id: "edge-3-eno2np1", Ipv4: "203.0.113.85", Ipv6: "2001:db8:99:5860:e643:4bff:fe94:e381", Weight: 100},
-		{Id: "edge-5-enp33s0f1np1", Ipv4: "203.0.113.91", Ipv6: "2001:db8:99:5930:9a03:9bff:fe56:593", Weight: 100},
-		{Id: "legacy-0-eno2", Ipv4: "198.51.100.62", Ipv6: "2001:db8:173:52:e643:4bff:fe23:a341", Weight: 100},
+		{Id: "edge-0-ens2", Ipv4: "198.51.100.42", Ipv6: "2001:db8:a1:5200:200:5eff:fe00:531a", Weight: 10},
+		{Id: "edge-3-ens1np0", Ipv4: "203.0.113.84", Ipv6: "2001:db8:a0:5880:200:5eff:fe00:5320", Weight: 100},
+		{Id: "edge-3-ens2np1", Ipv4: "203.0.113.85", Ipv6: "2001:db8:a0:5860:200:5eff:fe00:5321", Weight: 100},
+		{Id: "edge-5-enp10s0f1np1", Ipv4: "203.0.113.91", Ipv6: "2001:db8:a0:5930:200:5eff:fe00:5317", Weight: 100},
+		{Id: "legacy-0-ens2", Ipv4: "198.51.100.62", Ipv6: "2001:db8:a1:52:200:5eff:fe00:531a", Weight: 100},
 	}
 	if !reflect.DeepEqual(lb.Members, wantMembers) {
 		t.Fatalf("lb members = %+v", lb.Members)
@@ -123,7 +124,7 @@ func TestDnsDerivesTheRecordsOfADomain(t *testing.T) {
 		"api-v4.example.com":       {true, false},
 		"api-v6.example.com":       {false, true},
 		"*.connect.example.com":    {true, true},
-		"*.fireside.example.com":   {true, true},
+		"*.fern.example.com":       {true, true},
 	} {
 		derived := findDnsName(t, com, name)
 		if derived.Kind != dnsAliasTo || derived.HasIpv4 != families[0] || derived.HasIpv6 != families[1] {
@@ -133,21 +134,21 @@ func TestDnsDerivesTheRecordsOfADomain(t *testing.T) {
 	if got := findDnsName(t, com, "api.example.com").Target; got != env+"-lb.example.com" {
 		t.Errorf("api target = %s", got)
 	}
-	if got := findDnsName(t, com, "*.fireside.example.com").Target; got != "fireside.example.com" {
+	if got := findDnsName(t, com, "*.fern.example.com").Target; got != "fern.example.com" {
 		t.Errorf("wildcard target = %s", got)
 	}
 	// the transparent host: its own addresses
-	firesideHost := findDnsName(t, com, "fireside.example.com")
-	if firesideHost.Kind != dnsAddresses || !reflect.DeepEqual(firesideHost.Ipv4, []string{"203.0.113.92"}) || !reflect.DeepEqual(firesideHost.Ipv6, []string{"2001:db8:99:5960:3a05:25ff:fe32:e5ab"}) {
-		t.Errorf("fireside = %+v", firesideHost)
+	fernHost := findDnsName(t, com, "fern.example.com")
+	if fernHost.Kind != dnsAddresses || !reflect.DeepEqual(fernHost.Ipv4, []string{"203.0.113.92"}) || !reflect.DeepEqual(fernHost.Ipv6, []string{"2001:db8:a0:5960:200:5eff:fe00:5311"}) {
+		t.Errorf("fern = %+v", fernHost)
 	}
 	// alt runs with no lb in front: direct records and its dns aliases
 	alt := findDnsName(t, com, env+"-alt.example.com")
-	if alt.Kind != dnsAddresses || !reflect.DeepEqual(alt.Ipv4, []string{"203.0.113.92"}) || !reflect.DeepEqual(alt.Ipv6, []string{"2001:db8:99:5960:3a05:25ff:fe32:e5ab"}) {
+	if alt.Kind != dnsAddresses || !reflect.DeepEqual(alt.Ipv4, []string{"203.0.113.92"}) || !reflect.DeepEqual(alt.Ipv6, []string{"2001:db8:a0:5960:200:5eff:fe00:5311"}) {
 		t.Errorf("alt = %+v", alt)
 	}
 	altV6 := findDnsName(t, com, "alt-v6.example.com")
-	if altV6.HasIpv4 || !altV6.HasIpv6 || len(altV6.Ipv4) != 0 || !reflect.DeepEqual(altV6.Ipv6, []string{"2001:db8:99:5960:3a05:25ff:fe32:e5ab"}) {
+	if altV6.HasIpv4 || !altV6.HasIpv6 || len(altV6.Ipv4) != 0 || !reflect.DeepEqual(altV6.Ipv6, []string{"2001:db8:a0:5960:200:5eff:fe00:5311"}) {
 		t.Errorf("alt-v6 = %+v", altV6)
 	}
 	if !findDnsName(t, com, env+"-alt-v4.example.com").HasIpv4 {
@@ -204,7 +205,7 @@ func TestDnsDerivesTheRecordsOfADomain(t *testing.T) {
 		t.Errorf("www-v6.example.net = %+v", wwwV6)
 	}
 	// the primary domain's derivation notes what the other domains leave alone
-	if !strings.Contains(notes, "*.fireside.example.net: not under the primary domain, left alone") {
+	if !strings.Contains(notes, "*.fern.example.net: not under the primary domain, left alone") {
 		t.Errorf("notes lack the expose alias note:\n%s", notes)
 	}
 	if len(net.Notes) != 0 {
@@ -272,7 +273,7 @@ func TestDnsDerivesDirectRecordsForATcpOnlyHostPinnedService(t *testing.T) {
 	}
 	com := domains[0]
 	dnsedge := findDnsName(t, com, input.Env+"-dnsedge.example.com")
-	if dnsedge.Kind != dnsAddresses || !reflect.DeepEqual(dnsedge.Ipv4, []string{"203.0.113.93"}) || !reflect.DeepEqual(dnsedge.Ipv6, []string{"2001:db8:99:5940::53"}) {
+	if dnsedge.Kind != dnsAddresses || !reflect.DeepEqual(dnsedge.Ipv4, []string{"203.0.113.93"}) || !reflect.DeepEqual(dnsedge.Ipv6, []string{"2001:db8:a0:5940::53"}) {
 		t.Errorf("dnsedge = %+v", dnsedge)
 	}
 	if dnsedgeV4 := findDnsName(t, com, input.Env+"-dnsedge-v4.example.com"); !dnsedgeV4.HasIpv4 || dnsedgeV4.HasIpv6 {
@@ -315,7 +316,7 @@ func TestDnsFamilySuffix(t *testing.T) {
 			t.Errorf("%s = %v %v, want %v", name, hasIpv4, hasIpv6, want)
 		}
 	}
-	if got := dnsShortHost("fireside.example.com", "example.com"); got != "fireside" {
+	if got := dnsShortHost("fern.example.com", "example.com"); got != "fern" {
 		t.Errorf("short host = %s", got)
 	}
 	if got := dnsShortHost("edge.other.net", "example.com"); got != "edge-other-net" {
@@ -340,17 +341,17 @@ func TestDnsRoute53Desired(t *testing.T) {
 		byKey[rrset.key()] = rrset
 	}
 	env := input.Env
-	lbA := byKey[env+"-lb.example.com|A|edge-3-eno1np0"]
+	lbA := byKey[env+"-lb.example.com|A|edge-3-ens1np0"]
 	if lbA == nil || lbA.Weight != 100 || lbA.Ttl != 120 || !reflect.DeepEqual(lbA.Values, []string{"203.0.113.84"}) || lbA.HealthCheck == nil {
 		t.Fatalf("lb member = %+v", lbA)
 	}
 	// HTTPS with SNI on 443, so a check crosses the lb's SNI split (§19 W7)
 	if lbA.HealthCheck.Type != types.HealthCheckTypeHttps || !lbA.HealthCheck.EnableSni ||
-		lbA.HealthCheck.Address != "203.0.113.84" || lbA.HealthCheck.Port != 443 || lbA.HealthCheck.Path != "/wrong-birdie-whicker-pompeii/status" || lbA.HealthCheck.Host != env+"-lb.example.com" || lbA.HealthCheck.Name != "A-edge-3-eno1np0" {
+		lbA.HealthCheck.Address != "203.0.113.84" || lbA.HealthCheck.Port != 443 || lbA.HealthCheck.Path != "/synthetic-lb-hidden-prefix/status" || lbA.HealthCheck.Host != env+"-lb.example.com" || lbA.HealthCheck.Name != "A-edge-3-ens1np0" {
 		t.Fatalf("health check = %+v", lbA.HealthCheck)
 	}
-	lbAAAA := byKey[env+"-lb.example.com|AAAA|edge-0-eno2"]
-	if lbAAAA == nil || lbAAAA.Weight != 10 || lbAAAA.HealthCheck.Name != "AAAA-edge-0-eno2" {
+	lbAAAA := byKey[env+"-lb.example.com|AAAA|edge-0-ens2"]
+	if lbAAAA == nil || lbAAAA.Weight != 10 || lbAAAA.HealthCheck.Name != "AAAA-edge-0-ens2" {
 		t.Fatalf("lb ipv6 member = %+v", lbAAAA)
 	}
 	if byKey["api.example.com|A|"] == nil || byKey["api.example.com|A|"].AliasTarget != env+"-lb.example.com" || byKey["api.example.com|AAAA|"] == nil {
@@ -366,7 +367,7 @@ func TestDnsRoute53Desired(t *testing.T) {
 	if byKey["alt-v6.example.com|A|"] != nil || byKey["alt-v6.example.com|AAAA|"] == nil {
 		t.Fatal("alt-v6 must carry AAAA only")
 	}
-	if byKey["fireside-eno1np0.example.com|A|"] == nil {
+	if byKey["fern-ens1np0.example.com|A|"] == nil {
 		t.Fatal("interface record missing")
 	}
 }
@@ -492,20 +493,12 @@ func route53HttpsHealthCheckFixture(id string, address string, path string, host
 	}}
 }
 
-// The reconciliation against an account in the state the manual setup left:
-// a weighted alias set with a legacy member name and a string-match health
-// check, a service alias as a weighted set, a stale health check, and a
-// record at an unrelated name that must survive.
-func TestDnsRoute53Reconciles(t *testing.T) {
-	input := newDnsTestInput(t, dnsFixtureWithDns)
-	domains, err := dnsDerive(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := input.Env
-	statusPath := "/wrong-birdie-whicker-pompeii/status"
-	lbHost := env + "-lb.example.com"
-	fake := &fakeRoute53{
+// newFakeRoute53InManualState is an account in the state the manual setup
+// left: a weighted alias set with a legacy member name and a string-match
+// health check, a service alias as a weighted set, a stale health check, and
+// a record at an unrelated name that must survive.
+func newFakeRoute53InManualState(statusPath string, lbHost string) *fakeRoute53 {
+	return &fakeRoute53{
 		zone:  "Z1",
 		inUse: "hc-legacy",
 		rrsets: []types.ResourceRecordSet{
@@ -513,13 +506,13 @@ func TestDnsRoute53Reconciles(t *testing.T) {
 			{Name: aws.String(lbHost + "."), Type: types.RRTypeA, SetIdentifier: aws.String("r-us-tst-5-8-edge-3"), Weight: aws.Int64(100), HealthCheckId: aws.String("hc-legacy"),
 				AliasTarget: &types.AliasTarget{DNSName: aws.String("r-us-tst-5-8-edge-3.example.com."), HostedZoneId: aws.String("Z1")}},
 			// a member that already matches, once its health check is reused
-			{Name: aws.String(lbHost + "."), Type: types.RRTypeA, SetIdentifier: aws.String("edge-3-eno2np1"), Weight: aws.Int64(100), TTL: aws.Int64(120), HealthCheckId: aws.String("hc-keep"),
+			{Name: aws.String(lbHost + "."), Type: types.RRTypeA, SetIdentifier: aws.String("edge-3-ens2np1"), Weight: aws.Int64(100), TTL: aws.Int64(120), HealthCheckId: aws.String("hc-keep"),
 				ResourceRecords: []types.ResourceRecord{{Value: aws.String("203.0.113.85")}}},
 			// the service alias as a single member weighted set
 			{Name: aws.String("api.example.com."), Type: types.RRTypeA, SetIdentifier: aws.String("main-lb"), Weight: aws.Int64(100),
 				AliasTarget: &types.AliasTarget{DNSName: aws.String(lbHost + "."), HostedZoneId: aws.String("Z1")}},
 			// an interface record with the wrong ttl
-			{Name: aws.String("edge-3-eno1np0.example.com."), Type: types.RRTypeA, TTL: aws.Int64(300), ResourceRecords: []types.ResourceRecord{{Value: aws.String("203.0.113.84")}}},
+			{Name: aws.String("edge-3-ens1np0.example.com."), Type: types.RRTypeA, TTL: aws.Int64(300), ResourceRecords: []types.ResourceRecord{{Value: aws.String("203.0.113.84")}}},
 			// the wildcard, escaped as route53 returns it, already right
 			{Name: aws.String(`\052.connect.example.com.`), Type: types.RRTypeA, AliasTarget: &types.AliasTarget{DNSName: aws.String(lbHost + "."), HostedZoneId: aws.String("Z1")}},
 			// an unmanaged apex and an unrelated name must survive
@@ -533,6 +526,19 @@ func TestDnsRoute53Reconciles(t *testing.T) {
 			route53HealthCheckFixture("hc-other", types.HealthCheckTypeHttp, "203.0.113.99", "/status", "other.example.net"),
 		},
 	}
+}
+
+// The reconciliation against the account the manual setup left.
+func TestDnsRoute53Reconciles(t *testing.T) {
+	input := newDnsTestInput(t, dnsFixtureWithDns)
+	domains, err := dnsDerive(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := input.Env
+	statusPath := "/synthetic-lb-hidden-prefix/status"
+	lbHost := env + "-lb.example.com"
+	fake := newFakeRoute53InManualState(statusPath, lbHost)
 	provider := &route53Provider{api: fake, ctx: context.Background()}
 
 	planned, err := provider.Plan(domains[0], input)
@@ -548,9 +554,9 @@ func TestDnsRoute53Reconciles(t *testing.T) {
 	}
 	planText := strings.Join(plan, "\n")
 	for _, want := range []string{
-		"+ health check A-edge-3-eno1np0 https://[203.0.113.84]:443" + statusPath,
+		"+ health check A-edge-3-ens1np0 https://[203.0.113.84]:443" + statusPath,
 		"- A " + lbHost + " -> r-us-tst-5-8-edge-3.example.com set=r-us-tst-5-8-edge-3 weight=100",
-		"~ A edge-3-eno1np0.example.com 203.0.113.84 ttl=120 (was A edge-3-eno1np0.example.com 203.0.113.84 ttl=300)",
+		"~ A edge-3-ens1np0.example.com 203.0.113.84 ttl=120 (was A edge-3-ens1np0.example.com 203.0.113.84 ttl=300)",
 		"- A api.example.com -> " + lbHost + " set=main-lb weight=100",
 		"+ A api.example.com -> " + lbHost,
 		"- health check hc-stale http://[203.0.113.99]:80" + statusPath,
@@ -560,7 +566,7 @@ func TestDnsRoute53Reconciles(t *testing.T) {
 			t.Errorf("plan lacks %q:\n%s", want, planText)
 		}
 	}
-	for _, absent := range []string{"vpn-0.example.com", "d1.cloudfront.net", "hc-other", "+ A *.connect.example.com", "~ A *.connect.example.com", "- A *.connect.example.com", "edge-3-eno2np1 weight=100 (was"} {
+	for _, absent := range []string{"vpn-0.example.com", "d1.cloudfront.net", "hc-other", "+ A *.connect.example.com", "~ A *.connect.example.com", "- A *.connect.example.com", "edge-3-ens2np1 weight=100 (was"} {
 		if strings.Contains(planText, absent) {
 			t.Errorf("plan must not touch %q:\n%s", absent, planText)
 		}
@@ -608,7 +614,7 @@ func TestDnsRoute53Reconciles(t *testing.T) {
 			if set.SetIdentifier != nil && set.HealthCheckId == nil && aws.ToString(set.Name) == lbHost+"." {
 				t.Errorf("lb member %s has no health check", aws.ToString(set.SetIdentifier))
 			}
-			if aws.ToString(set.SetIdentifier) == "edge-3-eno2np1" && set.Type == types.RRTypeA {
+			if aws.ToString(set.SetIdentifier) == "edge-3-ens2np1" && set.Type == types.RRTypeA {
 				t.Error("the matching member must not be rewritten")
 			}
 			if set.AliasTarget != nil && set.AliasTarget.HostedZoneId == nil {
@@ -626,6 +632,74 @@ func TestDnsRoute53Reconciles(t *testing.T) {
 	if notes := strings.Join(domains[0].Notes, "\n"); !strings.Contains(notes, "hc-legacy is still referenced") {
 		t.Fatalf("notes = %s", notes)
 	}
+}
+
+// --host publishes one new host while the rest of the plan waits for review:
+// only the host's interface records, lb set members and their new health
+// checks change, nothing is deleted, and a note counts what was held back.
+func TestDnsRoute53ReconcilesOneHost(t *testing.T) {
+	input := newDnsTestInput(t, dnsFixtureWithDns)
+	statusPath := "/synthetic-lb-hidden-prefix/status"
+	lbHost := input.Env + "-lb.example.com"
+
+	// the whole plan, to count what --host holds back
+	allDomains, err := dnsDerive(input)
+	assert.Equal(t, err, nil)
+	allProvider := &route53Provider{api: newFakeRoute53InManualState(statusPath, lbHost), ctx: context.Background()}
+	all, err := allProvider.Plan(allDomains[0], input)
+	assert.Equal(t, err, nil)
+
+	input.OnlyHost = "edge-3"
+	domains, err := dnsDerive(input)
+	assert.Equal(t, err, nil)
+	fake := newFakeRoute53InManualState(statusPath, lbHost)
+	provider := &route53Provider{api: fake, ctx: context.Background()}
+	planned, err := provider.Plan(domains[0], input)
+	assert.Equal(t, err, nil)
+
+	plan := []string{}
+	for _, change := range planned {
+		plan = append(plan, change.String())
+		assert.NotEqual(t, change.Op, "-")
+		if !strings.Contains(change.What, "edge-3-") {
+			t.Errorf("--host=edge-3 changes another host's record: %s", change)
+		}
+	}
+	planText := strings.Join(plan, "\n")
+	for _, want := range []string{
+		// the sync's checks are HTTPS with SNI on 443 (§19 W7)
+		"+ health check A-edge-3-ens1np0 https://[203.0.113.84]:443" + statusPath,
+		"~ A edge-3-ens1np0.example.com 203.0.113.84 ttl=120 (was A edge-3-ens1np0.example.com 203.0.113.84 ttl=300)",
+	} {
+		if !strings.Contains(planText, want) {
+			t.Errorf("plan lacks %q:\n%s", want, planText)
+		}
+	}
+	held := len(all) - len(planned)
+	assert.Equal(t, held > 0, true)
+	notes := strings.Join(domains[0].Notes, "\n")
+	assert.Equal(t, strings.Contains(notes, fmt.Sprintf("--host=edge-3: %d other changes held back", held)), true)
+
+	applied, err := provider.Apply(domains[0], input)
+	assert.Equal(t, err, nil)
+	assert.Equal(t, len(applied), len(planned))
+	assert.Equal(t, len(fake.deleted), 0)
+	for _, change := range fake.changes {
+		assert.Equal(t, change.Action, types.ChangeActionUpsert)
+		name := aws.ToString(change.ResourceRecordSet.Name)
+		setId := aws.ToString(change.ResourceRecordSet.SetIdentifier)
+		if !strings.HasPrefix(name, "edge-3-") && !strings.HasPrefix(setId, "edge-3-") {
+			t.Errorf("--host=edge-3 wrote %s set=%s", name, setId)
+		}
+	}
+	created := map[string]bool{}
+	for _, config := range fake.created {
+		created[aws.ToString(config.IPAddress)] = true
+	}
+	// the new member's check, and none for the member whose check is reused
+	assert.Equal(t, created["203.0.113.84"], true)
+	assert.Equal(t, created["203.0.113.85"], false)
+	assert.Equal(t, len(fake.created), strings.Count(planText, "+ health check "))
 }
 
 // The cloudflare rendering and reconciliation through the v4 api: one record
@@ -650,11 +724,11 @@ func TestDnsCloudflareReconciles(t *testing.T) {
 	if byKey["CNAME|www.example.net|"+env+"-lb.example.net"] == nil || byKey["CNAME|example.net|"+env+"-lb.example.net"] == nil {
 		t.Fatal("the web alias cnames are missing")
 	}
-	if byKey["AAAA|www-v6.example.net|2001:db8:99:5880:e643:4bff:fe94:e380"] == nil || byKey["CNAME|www-v6.example.net|"+env+"-lb.example.net"] != nil {
+	if byKey["AAAA|www-v6.example.net|2001:db8:a0:5880:200:5eff:fe00:5320"] == nil || byKey["CNAME|www-v6.example.net|"+env+"-lb.example.net"] != nil {
 		t.Fatal("a single family alias must carry addresses, not a cname")
 	}
 	for _, record := range records {
-		if strings.HasPrefix(record.Name, env+"-web") || strings.Contains(record.Name, "fireside") {
+		if strings.HasPrefix(record.Name, env+"-web") || strings.Contains(record.Name, "fern") {
 			t.Fatalf("the other domain must carry only the lb set and the web aliases: %+v", record)
 		}
 		if record.Proxied || record.Ttl != 120 || record.Comment != "warpctl dns "+env {
@@ -833,7 +907,7 @@ func TestDnsRoute53MovesHttpChecksToHttps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	statusPath := "/wrong-birdie-whicker-pompeii/status"
+	statusPath := "/synthetic-lb-hidden-prefix/status"
 	lbHost := input.Env + "-lb.example.com"
 	desired, err := route53Desired(domains[0], input)
 	if err != nil {
@@ -943,7 +1017,7 @@ func TestDnsRoute53MovesHttpChecksToHttps(t *testing.T) {
 // split's gate and probes reach it by (W1).
 func TestDnsDrainedInterfaceLeavesTheLbSets(t *testing.T) {
 	input := newDnsTestInput(t, dnsFixtureWithDns)
-	input.Drained = []string{"edge-3-eno1np0"}
+	input.Drained = []string{"edge-3-ens1np0"}
 	domains, err := dnsDerive(input)
 	if err != nil {
 		t.Fatal(err)
@@ -951,15 +1025,15 @@ func TestDnsDrainedInterfaceLeavesTheLbSets(t *testing.T) {
 	for _, domain := range domains {
 		lbSet := findDnsName(t, domain, input.Env+"-lb."+domain.Domain)
 		for _, member := range lbSet.Members {
-			if member.Id == "edge-3-eno1np0" {
+			if member.Id == "edge-3-ens1np0" {
 				t.Errorf("%s: the drained interface is still a member", domain.Domain)
 			}
 		}
-		if len(lbSet.DrainedMembers) != 1 || lbSet.DrainedMembers[0].Id != "edge-3-eno1np0" {
+		if len(lbSet.DrainedMembers) != 1 || lbSet.DrainedMembers[0].Id != "edge-3-ens1np0" {
 			t.Errorf("%s: drained members %+v", domain.Domain, lbSet.DrainedMembers)
 		}
 		for _, address := range append(append([]string{}, lbSet.Ipv4...), lbSet.Ipv6...) {
-			if address == "203.0.113.84" || address == "2001:db8:99:5880:e643:4bff:fe94:e380" {
+			if address == "203.0.113.84" || address == "2001:db8:a0:5880:200:5eff:fe00:5320" {
 				t.Errorf("%s: the set resolves to the drained address %s", domain.Domain, address)
 			}
 		}
@@ -968,19 +1042,19 @@ func TestDnsDrainedInterfaceLeavesTheLbSets(t *testing.T) {
 	for _, alias := range []string{input.Env + "-lb-v4.example.com", input.Env + "-lb-v6.example.com", "api.example.com"} {
 		name := findDnsName(t, primary, alias)
 		for _, address := range append(append([]string{}, name.Ipv4...), name.Ipv6...) {
-			if address == "203.0.113.84" || address == "2001:db8:99:5880:e643:4bff:fe94:e380" {
+			if address == "203.0.113.84" || address == "2001:db8:a0:5880:200:5eff:fe00:5320" {
 				t.Errorf("%s resolves to the drained interface", alias)
 			}
 		}
 	}
-	interfaceRecord := findDnsName(t, primary, "edge-3-eno1np0.example.com")
+	interfaceRecord := findDnsName(t, primary, "edge-3-ens1np0.example.com")
 	if !reflect.DeepEqual(interfaceRecord.Ipv4, []string{"203.0.113.84"}) {
 		t.Errorf("the drained interface's own record is %v", interfaceRecord.Ipv4)
 	}
 
 	// cloudflare carries the set as plain records, the drained address absent
 	for _, record := range cloudflareDesired(domains[1], input) {
-		if record.Content == "203.0.113.84" || record.Content == "2001:db8:99:5880:e643:4bff:fe94:e380" {
+		if record.Content == "203.0.113.84" || record.Content == "2001:db8:a0:5880:200:5eff:fe00:5320" {
 			t.Errorf("cloudflare record %s %s holds the drained address", record.Type, record.Name)
 		}
 	}
@@ -996,7 +1070,7 @@ func TestDnsDrainRefusesAnUnknownNameOrEveryInterface(t *testing.T) {
 		t.Errorf("an unknown drain: %v", err)
 	}
 	// the transparent interface is no member, so it cannot be drained either
-	input.Drained = []string{"fireside-eno1np0"}
+	input.Drained = []string{"fern-ens1np0"}
 	if _, err := dnsDerive(input); err == nil {
 		t.Error("a transparent interface drained")
 	}
@@ -1030,7 +1104,7 @@ func TestDnsRoute53DrainKeepsTheHealthCheck(t *testing.T) {
 	}
 	checkIdOf := map[string]string{}
 	for _, set := range fake.rrsets {
-		if aws.ToString(set.SetIdentifier) == "edge-3-eno1np0" {
+		if aws.ToString(set.SetIdentifier) == "edge-3-ens1np0" {
 			checkIdOf[string(set.Type)] = aws.ToString(set.HealthCheckId)
 		}
 	}
@@ -1039,7 +1113,7 @@ func TestDnsRoute53DrainKeepsTheHealthCheck(t *testing.T) {
 	}
 	createdBefore := len(fake.created)
 
-	input.Drained = []string{"edge-3-eno1np0"}
+	input.Drained = []string{"edge-3-ens1np0"}
 	drainedDomains, err := dnsDerive(input)
 	if err != nil {
 		t.Fatal(err)
@@ -1054,7 +1128,7 @@ func TestDnsRoute53DrainKeepsTheHealthCheck(t *testing.T) {
 	}
 	planText := strings.Join(plan, "\n")
 	for _, want := range []string{"- A " + input.Env + "-lb.example.com", "- AAAA " + input.Env + "-lb.example.com"} {
-		if !strings.Contains(planText, want) || !strings.Contains(planText, "set=edge-3-eno1np0") {
+		if !strings.Contains(planText, want) || !strings.Contains(planText, "set=edge-3-ens1np0") {
 			t.Errorf("the drain plans no %q:\n%s", want, planText)
 		}
 	}
@@ -1072,7 +1146,7 @@ func TestDnsRoute53DrainKeepsTheHealthCheck(t *testing.T) {
 		t.Errorf("the drain deleted a health check: %v", fake.deleted)
 	}
 	for _, set := range fake.rrsets {
-		if aws.ToString(set.SetIdentifier) == "edge-3-eno1np0" {
+		if aws.ToString(set.SetIdentifier) == "edge-3-ens1np0" {
 			t.Errorf("a drained member set is left: %s %s", set.Type, aws.ToString(set.Name))
 		}
 	}
@@ -1089,7 +1163,7 @@ func TestDnsRoute53DrainKeepsTheHealthCheck(t *testing.T) {
 		t.Errorf("the rejoin created %d checks", len(fake.created)-createdBefore)
 	}
 	for _, set := range fake.rrsets {
-		if aws.ToString(set.SetIdentifier) == "edge-3-eno1np0" && aws.ToString(set.HealthCheckId) != checkIdOf[string(set.Type)] {
+		if aws.ToString(set.SetIdentifier) == "edge-3-ens1np0" && aws.ToString(set.HealthCheckId) != checkIdOf[string(set.Type)] {
 			t.Errorf("the rejoined %s set references %s, not its kept check", set.Type, aws.ToString(set.HealthCheckId))
 		}
 	}
@@ -1108,9 +1182,9 @@ func dnsFixtureWithRecords(servicesYaml string) string {
 			"        -   name: rpt.example.com\n"+
 			"            interfaces:\n"+
 			"                -   host: edge-3.example.com\n"+
-			"                    interface: eno1np0\n"+
+			"                    interface: ens1np0\n"+
 			"                -   host: edge-3.example.com\n"+
-			"                    interface: eno2np1\n"+
+			"                    interface: ens2np1\n"+
 			"            mx:\n"+
 			"                - 10 rpt.example.com\n"+
 			"        -   name: \"*._report._dmarc.rpt.example.com\"\n"+
@@ -1119,7 +1193,7 @@ func dnsFixtureWithRecords(servicesYaml string) string {
 			"        -   name: send-1.example.com\n"+
 			"            interfaces:\n"+
 			"                -   host: edge-0.example.com\n"+
-			"                    interface: eno2\n", 1)
+			"                    interface: ens2\n", 1)
 }
 
 func TestDnsDerivesDeclaredRecords(t *testing.T) {
@@ -1131,7 +1205,7 @@ func TestDnsDerivesDeclaredRecords(t *testing.T) {
 	com := domains[0]
 	rpt := findDnsName(t, com, "rpt.example.com")
 	if rpt.Kind != dnsRecordSet || !reflect.DeepEqual(rpt.Ipv4, []string{"203.0.113.84", "203.0.113.85"}) ||
-		!reflect.DeepEqual(rpt.Ipv6, []string{"2001:db8:99:5880:e643:4bff:fe94:e380", "2001:db8:99:5860:e643:4bff:fe94:e381"}) ||
+		!reflect.DeepEqual(rpt.Ipv6, []string{"2001:db8:a0:5880:200:5eff:fe00:5320", "2001:db8:a0:5860:200:5eff:fe00:5321"}) ||
 		!reflect.DeepEqual(rpt.Mx, []string{"10 rpt.example.com"}) || len(rpt.Txt) != 0 {
 		t.Fatalf("rpt = %+v", rpt)
 	}
@@ -1174,8 +1248,8 @@ func TestDnsRoute53RendersDeclaredRecords(t *testing.T) {
 		"rpt.example.com MX":                   {"10 rpt.example.com"},
 		"*._report._dmarc.rpt.example.com TXT": {`"v=DMARC1"`},
 		"send-1.example.com A":                 {"198.51.100.42"},
-		"send-1.example.com AAAA":              {"2001:db8:173:5200:e643:4bff:fe23:a341"},
-		"rpt.example.com AAAA":                 {"2001:db8:99:5860:e643:4bff:fe94:e381", "2001:db8:99:5880:e643:4bff:fe94:e380"},
+		"send-1.example.com AAAA":              {"2001:db8:a1:5200:200:5eff:fe00:531a"},
+		"rpt.example.com AAAA":                 {"2001:db8:a0:5860:200:5eff:fe00:5321", "2001:db8:a0:5880:200:5eff:fe00:5320"},
 	} {
 		rrset := byKey[key]
 		if rrset == nil || !reflect.DeepEqual(rrset.Values, want) || rrset.Ttl != 120 || rrset.AliasTarget != "" || rrset.SetId != "" {
@@ -1205,7 +1279,7 @@ func TestDnsRoute53SyncsDeclaredRecordsAndRerunsToNothing(t *testing.T) {
 			{Name: aws.String(`\052._report._dmarc.rpt.example.com.`), Type: types.RRTypeTxt, TTL: aws.Int64(120), ResourceRecords: []types.ResourceRecord{{Value: aws.String(`"v=DMARC1"`)}}},
 			{Name: aws.String("rpt.example.com."), Type: types.RRTypeMx, TTL: aws.Int64(120), ResourceRecords: []types.ResourceRecord{{Value: aws.String("10 RPT.example.com.")}}},
 			// a derived name's own TXT and MX, which no record declares
-			{Name: aws.String("edge-3-eno1np0.example.com."), Type: types.RRTypeTxt, TTL: aws.Int64(300), ResourceRecords: []types.ResourceRecord{{Value: aws.String(`"site-verification=synthetic"`)}}},
+			{Name: aws.String("edge-3-ens1np0.example.com."), Type: types.RRTypeTxt, TTL: aws.Int64(300), ResourceRecords: []types.ResourceRecord{{Value: aws.String(`"site-verification=synthetic"`)}}},
 			{Name: aws.String("send-1.example.com."), Type: types.RRTypeMx, TTL: aws.Int64(300), ResourceRecords: []types.ResourceRecord{{Value: aws.String("20 mx.example.org.")}}},
 			// a TXT that differs, at a name whose record declares TXT
 			{Name: aws.String("rpt.example.com."), Type: types.RRTypeTxt, TTL: aws.Int64(300), ResourceRecords: []types.ResourceRecord{{Value: aws.String(`"stale"`)}}},
@@ -1222,7 +1296,7 @@ func TestDnsRoute53SyncsDeclaredRecordsAndRerunsToNothing(t *testing.T) {
 	}
 	for _, want := range []string{
 		"+ A rpt.example.com 203.0.113.84,203.0.113.85 ttl=120",
-		"+ AAAA rpt.example.com 2001:db8:99:5860:e643:4bff:fe94:e381,2001:db8:99:5880:e643:4bff:fe94:e380 ttl=120",
+		"+ AAAA rpt.example.com 2001:db8:a0:5860:200:5eff:fe00:5321,2001:db8:a0:5880:200:5eff:fe00:5320 ttl=120",
 		"+ A send-1.example.com 198.51.100.42 ttl=120",
 	} {
 		if !strings.Contains(planText, want) {
@@ -1708,7 +1782,7 @@ func TestDnsRoute53SyncsTheHeloNamesAndRerunsToNothing(t *testing.T) {
 			// a stale address at one HELO name
 			{Name: aws.String("o2.out.example.com."), Type: types.RRTypeA, TTL: aws.Int64(120), ResourceRecords: []types.ResourceRecord{{Value: aws.String("203.0.113.85")}}},
 			// an AAAA at the other, which a PTR name of an ipv4 address must not hold
-			{Name: aws.String("o1.out.example.com."), Type: types.RRTypeAaaa, TTL: aws.Int64(120), ResourceRecords: []types.ResourceRecord{{Value: aws.String("2001:db8:99:5880:e643:4bff:fe94:e380")}}},
+			{Name: aws.String("o1.out.example.com."), Type: types.RRTypeAaaa, TTL: aws.Int64(120), ResourceRecords: []types.ResourceRecord{{Value: aws.String("2001:db8:a0:5880:200:5eff:fe00:5320")}}},
 		},
 	}
 	provider := &route53Provider{api: fake, ctx: context.Background()}

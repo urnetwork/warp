@@ -32,6 +32,11 @@ type PortBlock struct {
 	Version int
 }
 
+// The lb type of the lb_alt service's tcp 443 port block (server/LBALT-IMPL.md
+// §2.3). It is neither "http" nor "stream", so the nginx http and stream
+// generators leave the port alone.
+const LbAltWorkerTcpLbType = "tcp"
+
 // Whether this is the given block's port.
 func (self *PortBlock) eq(service string, block string, port int) bool {
 	return self.Service == service && self.Block == block && self.Port == port
@@ -39,10 +44,10 @@ func (self *PortBlock) eq(service string, block string, port int) bool {
 
 // Assigns every block's ports by replaying the versions oldest first, so a port once assigned to a
 // service block keeps it (README.md's RULES): host -> service -> block -> port -> block, where a
-// service's blocks are under host "". Each assignment is logged through logf. The lb blocks' stream
-// port services take their lb's defaults, which changes servicesConfig's lb blocks as warpctl always
-// has. A config the rules cannot place, such as an exhausted range or two blocks on one port, is an
-// error.
+// service's blocks are under host "". Each assignment is logged through logf. The config is only
+// read: an lb interface's stream port services are merged with the lb's in a copy
+// (EffectivePortServices), so a caller may share it. A config the rules cannot place, such as an
+// exhausted range or two blocks on one port, is an error.
 func AllocatePortBlocks(
 	servicesConfig *ServicesConfig,
 	logf func(format string, a ...any),
@@ -246,6 +251,8 @@ func AllocatePortBlocks(
 		//  panic("The external port type of a port block cannot change.")
 		// }
 
+		// load refuses a file that would change one, in one version or
+		// across them (validatePortBlockLbTypes)
 		if portBlock.LbTypes[externalPortType] != "" && portBlock.LbTypes[externalPortType] != lbType {
 			panic("The lb type of a port block cannot change.")
 		}
@@ -391,6 +398,11 @@ func AllocatePortBlocks(
 		// when iterating map keys always sort the keys and iterate the sorted keys
 
 		lbConfig := serviceConfigVersion.Lb
+		// every lb interface allocates here, transparent ones included. A
+		// transparent interface is not an lb block, but its routing table is
+		// what its routing unit and the services behind it use (rule 3), and
+		// its port allocation is kept so no later allocation moves (rules 1,
+		// 2 and 4).
 		// process forced external ports first
 		for _, includeForcedExternalPorts := range []bool{true, false} {
 			orderedHosts := maps.Keys(lbConfig.Interfaces)
@@ -401,9 +413,6 @@ func AllocatePortBlocks(
 				sort.Strings(orderedInterfaceNames)
 				for _, interfaceName := range orderedInterfaceNames {
 					lbBlock := lbBlocks[interfaceName]
-
-					// merge the port services from the lb config to the lb block
-					lbBlock.SetDefaultStreamPortServices(&lbConfig.StreamPortServiceConfig)
 
 					hasForcedExternalPorts := 0 < len(lbBlock.ExternalPorts)
 					if hasForcedExternalPorts != includeForcedExternalPorts {
@@ -420,9 +429,10 @@ func AllocatePortBlocks(
 
 					lbTypeAllPorts := map[string]map[string][]int{}
 					lbTypeAllPorts["http"] = lbConfig.AllHttpPorts()
-					// merge the ports and service ports
+					// merge the ports and service ports, the lb block's own
+					// port services with the lb config's
 					mergedStreamPorts := lbConfig.AllStreamPorts()
-					for portType, portServices := range lbBlock.AllPortServices() {
+					for portType, portServices := range EffectivePortServices(lbConfig, lbBlock) {
 						for port, _ := range portServices {
 							if !slices.Contains(mergedStreamPorts[portType], port) {
 								mergedStreamPorts[portType] = append(mergedStreamPorts[portType], port)
@@ -596,6 +606,38 @@ func AllocatePortBlocks(
 								version,
 							)
 						}
+					}
+
+					// the lb_alt service's public tcp 443 (server/LBALT-IMPL.md
+					// §2.3): the front's tls socket listens on service port
+					// 443's internal port, beside quic on udp, so it shares
+					// that port block and changes no port. Its own lb type
+					// keeps it out of the nginx http and stream generators.
+					// A port block keeps its lb type across versions, so load
+					// refuses 443 as the service's http or tcp stream port in
+					// every version once one declares lb_alt
+					// (validateLbAltTlsServicePort).
+					if lbAltService, ok := LbAltService(serviceConfigVersion); ok && lbAltService == service {
+						assignExternalPort(
+							"",
+							service,
+							block,
+							LbAltHttpsServicePort,
+							externalPorts,
+							map[int]int{},
+							"tcp",
+							LbAltWorkerTcpLbType,
+							version,
+						)
+						assignInternalPorts(
+							"",
+							service,
+							block,
+							LbAltHttpsServicePort,
+							internalPorts,
+							serviceConfigVersion.ParallelBlockCount,
+							version,
+						)
 					}
 				}
 			}

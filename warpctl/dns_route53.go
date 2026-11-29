@@ -296,9 +296,10 @@ func (self *route53Provider) zoneId(domain string) (string, error) {
 	return "", fmt.Errorf("route53 has no public hosted zone for %s", domain)
 }
 
-// observed lists the record sets of the zone at the managed names, of the
-// types the sync manages there: name -> type.
-func (self *route53Provider) observed(zoneId string, managed map[string]map[string]bool) ([]*route53Rrset, error) {
+// observed lists the record sets of the zone that include accepts by name and
+// type: at the managed names, the types the sync manages there, and at the
+// stale names, their address and alias records.
+func (self *route53Provider) observed(zoneId string, include func(name string, recordType string) bool) ([]*route53Rrset, error) {
 	rrsets := []*route53Rrset{}
 	params := &route53.ListResourceRecordSetsInput{HostedZoneId: aws.String(zoneId)}
 	for {
@@ -309,7 +310,7 @@ func (self *route53Provider) observed(zoneId string, managed map[string]map[stri
 		for _, set := range out.ResourceRecordSets {
 			name := route53Name(aws.ToString(set.Name))
 			recordType := string(set.Type)
-			if !managed[name][recordType] {
+			if !include(name, recordType) {
 				continue
 			}
 			rrset := &route53Rrset{Name: name, Type: recordType, SetId: aws.ToString(set.SetIdentifier), HealthCheckId: aws.ToString(set.HealthCheckId)}
@@ -436,9 +437,29 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		}
 		managed[rrset.Name][rrset.Type] = true
 	}
-	observed, err := self.observed(zoneId, managed)
+	// a record at a name the derivation would own but no longer produces is
+	// stale (the <env>-alt names once the alt service is gone): reported for
+	// explicit removal, and never deleted, since only managed names are
+	stale := func(name string) bool {
+		return managed[name] == nil && domain.isStaleCandidate(name) && !input.ServicesConfig.IsDnsUnmanaged(name)
+	}
+	observedAndStale, err := self.observed(zoneId, func(name string, recordType string) bool {
+		if stale(name) {
+			// the address and alias records the derivation once wrote there
+			return recordType == "A" || recordType == "AAAA" || recordType == "CNAME"
+		}
+		return managed[name][recordType]
+	})
 	if err != nil {
 		return nil, err
+	}
+	observed := []*route53Rrset{}
+	for _, rrset := range observedAndStale {
+		if stale(rrset.Name) {
+			domain.Notes = append(domain.Notes, fmt.Sprintf("stale %s: the derivation no longer produces this record; remove it explicitly, or list the name in dns unmanaged", rrset))
+			continue
+		}
+		observed = append(observed, rrset)
 	}
 	statusPath, err := dnsStatusPath(input.ServicesConfig)
 	if err != nil {
@@ -456,8 +477,11 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 	}
 
 	reconciliation := &route53Reconciliation{zoneId: zoneId, reuseChecks: map[string]string{}}
+	// with --host, the changes the run neither shows nor applies
+	held := 0
 	neededChecks := map[string]bool{}
 	seenCreate := map[string]bool{}
+	seenHeld := map[string]bool{}
 	for _, rrset := range desired {
 		if rrset.HealthCheck == nil {
 			continue
@@ -468,10 +492,23 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 			reconciliation.reuseChecks[key] = existing.Id
 			continue
 		}
+		if !input.selectsRoute53(rrset) {
+			if !seenHeld[key] {
+				seenHeld[key] = true
+				held++
+			}
+			continue
+		}
 		if !seenCreate[key] {
 			seenCreate[key] = true
 			reconciliation.createChecks = append(reconciliation.createChecks, *rrset.HealthCheck)
 			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: rrset.HealthCheck.String()})
+		}
+	}
+	for key := range seenCreate {
+		if seenHeld[key] {
+			// a check a selected set needs too is created, so not held
+			held--
 		}
 	}
 
@@ -490,6 +527,10 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		if ok && route53Same(existing, rrset, reconciliation.reuseChecks) {
 			continue
 		}
+		if !input.selectsRoute53(rrset) {
+			held++
+			continue
+		}
 		reconciliation.upserts = append(reconciliation.upserts, rrset)
 		if ok {
 			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: rrset.String() + " (was " + existing.String() + ")"})
@@ -501,14 +542,25 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		if _, ok := desiredByKey[rrset.key()]; ok {
 			continue
 		}
+		if input.OnlyHost != "" {
+			held++
+			continue
+		}
 		reconciliation.deletes = append(reconciliation.deletes, rrset)
 		reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "-", What: rrset.String()})
 	}
 	for _, check := range checks {
 		if check.Ours && !(check.Reusable && neededChecks[check.Config.key()]) {
+			if input.OnlyHost != "" {
+				held++
+				continue
+			}
 			reconciliation.deleteChecks = append(reconciliation.deleteChecks, check)
 			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "-", What: fmt.Sprintf("health check %s %s://[%s]:%d%s", check.Id, check.Config.scheme(), check.Config.Address, check.Config.Port, check.Config.Path)})
 		}
+	}
+	if input.OnlyHost != "" {
+		domain.Notes = append(domain.Notes, fmt.Sprintf("--host=%s: %d other changes held back, neither shown nor applied", input.OnlyHost, held))
 	}
 	return reconciliation, nil
 }

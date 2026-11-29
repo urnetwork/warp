@@ -81,9 +81,9 @@ func (self *ServiceConfig) IsInternalRoutePath(path string) bool {
 // prefix, each a path beginning and ending with /, with no dot segment, listed
 // once; each allowed source a cidr block with no host bits, listed once; a
 // service the lb has http server blocks for, since on any other the routes
-// would quietly be refused nowhere; and no exact route_rate_limits route under
-// a prefix, whose exact location nginx would take before the prefix's, letting
-// every source through.
+// would quietly be refused nowhere; and no exact route_rate_limits or
+// route_request_bodies route under a prefix, whose exact location nginx would
+// take before the prefix's, letting every source through.
 func ValidateInternalRoutes(serviceConfig *ServiceConfig) error {
 	internalRoutes := serviceConfig.InternalRoutes
 	if internalRoutes == nil {
@@ -124,6 +124,11 @@ func ValidateInternalRoutes(serviceConfig *ServiceConfig) error {
 	for _, routeRateLimit := range serviceConfig.RouteRateLimits {
 		if routeRateLimit != nil && serviceConfig.IsInternalRoutePath(routeRateLimit.Path) {
 			return fmt.Errorf("route rate limit path %q is under an internal route prefix, and its exact location would let every source through", routeRateLimit.Path)
+		}
+	}
+	for _, routeRequestBody := range serviceConfig.RouteRequestBodies {
+		if routeRequestBody != nil && serviceConfig.IsInternalRoutePath(routeRequestBody.Path) {
+			return fmt.Errorf("route request body path %q is under an internal route prefix, and its exact location would let every source through", routeRequestBody.Path)
 		}
 	}
 	return nil

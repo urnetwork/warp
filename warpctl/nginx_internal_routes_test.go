@@ -346,11 +346,11 @@ func TestNginxConfigKeepsTheSidecarInternalRoutesToTheSite(t *testing.T) {
 		t.Fatal("the fixture's dns block moved")
 	}
 	baseYaml = strings.Replace(baseYaml, dnsBlock, "", 1)
-	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", sidecarBlockFragmentFilled(t, "api.yml"), sidecarBlockFragmentFilled(t, "dns.yml"))
+	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", "test", sidecarBlockFragmentFilled(t, "api.yml"), sidecarBlockFragmentFilled(t, "dns.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	merged, err := services.ParseServicesConfig(result.Text, "services.yml")
+	merged, err := services.ParseServicesConfig(result.Text, "services.yml", "test")
 	if err != nil {
 		t.Fatal(err)
 	}

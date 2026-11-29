@@ -334,7 +334,7 @@ func TestTaskworkerUnitMountsTheMailBreakersCredentials(t *testing.T) {
 	if baseYaml == sidecarServiceBlocksYaml {
 		t.Fatal("the fixture's services moved")
 	}
-	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", fragment)
+	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", "test", fragment)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestApiAndTaskworkerUnitsMountTheNoticePagersFile(t *testing.T) {
 	if baseYaml == sidecarServiceBlocksYaml {
 		t.Fatal("the fixture's services moved")
 	}
-	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", fragments...)
+	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", "test", fragments...)
 	if err != nil {
 		t.Fatal(err)
 	}

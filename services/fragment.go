@@ -276,9 +276,10 @@ func (self *ServicesFragmentResult) Changed() bool {
 	return 0 < len(self.Changes)
 }
 
-// The fragments, in order, applied to a services.yml's text as one new top version. servicesConfigPath names the text in errors.
-func ApplyServicesFragments(servicesYaml []byte, servicesConfigPath string, fragments ...*ServicesFragment) (*ServicesFragmentResult, error) {
-	before, err := ParseServicesConfig(servicesYaml, servicesConfigPath)
+// The fragments, in order, applied to a services.yml's text as one new top version. servicesConfigPath names the text in errors,
+// and env is the env the text is for (ParseServicesConfig).
+func ApplyServicesFragments(servicesYaml []byte, servicesConfigPath string, env string, fragments ...*ServicesFragment) (*ServicesFragmentResult, error) {
+	before, err := ParseServicesConfig(servicesYaml, servicesConfigPath, env)
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +358,7 @@ func ApplyServicesFragments(servicesYaml []byte, servicesConfigPath string, frag
 	}
 	text := spliceServicesFragmentLines(lines, insertions)
 
-	after, err := ParseServicesConfig(text, servicesConfigPath)
+	after, err := ParseServicesConfig(text, servicesConfigPath, env)
 	if err != nil {
 		return nil, fmt.Errorf("%w: the merged file: %v", ErrServicesFragment, err)
 	}

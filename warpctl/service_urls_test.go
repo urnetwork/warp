@@ -70,7 +70,7 @@ func TestSidecarBlockUnitsCarryTheirServiceUrls(t *testing.T) {
 	for _, name := range []string{"evs.yml", "tlsedge.yml"} {
 		fragments = append(fragments, sidecarBlockFragmentFilled(t, name))
 	}
-	result, err := services.ApplyServicesFragments([]byte(serviceUrlsBaseYaml), "services.yml", fragments...)
+	result, err := services.ApplyServicesFragments([]byte(serviceUrlsBaseYaml), "services.yml", "test", fragments...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestApiAndAltUnitsCarryGkmsUrl(t *testing.T) {
 	for _, name := range []string{"api.yml", "alt.yml"} {
 		fragments = append(fragments, sidecarBlockFragmentFilled(t, name))
 	}
-	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", fragments...)
+	result, err := services.ApplyServicesFragments([]byte(baseYaml), "services.yml", "test", fragments...)
 	if err != nil {
 		t.Fatal(err)
 	}

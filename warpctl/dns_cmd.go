@@ -13,10 +13,15 @@ import (
 	"github.com/urnetwork/warp/services"
 )
 
-// warpctl dns plan <env> [--envalias=<envalias>] [--domain=<domain>] [--cloudflare-token-file=<path>]
-// warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--cloudflare-token-file=<path>]
+// warpctl dns plan <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--cloudflare-token-file=<path>]
+// warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--cloudflare-token-file=<path>]
 //
 // plan prints the records each registrar would change; sync applies them.
+// --host limits both to one host's records in the route53 zones (its
+// interface records, its lb set members and their health checks), so a new
+// edge can be published while other changes wait for review. It deletes
+// nothing and skips the cloudflare zones, whose round robin sets carry no
+// member names. A plan's note counts the changes it held back.
 func dnsPlan(opts docopt.Opts) {
 	if err := dnsRun(opts, false); err != nil {
 		panic(err)
@@ -50,6 +55,7 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 		envAliases = append(envAliases, envAlias)
 	}
 	onlyDomain, _ := opts.String("--domain")
+	onlyHost, _ := opts.String("--host")
 	tokenFile, _ := opts.String("--cloudflare-token-file")
 	if tokenFile == "" {
 		tokenFile = defaultCloudflareTokenFile()
@@ -64,7 +70,7 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 	if err != nil {
 		return err
 	}
-	input := dnsPlanInput{Env: env, EnvAliases: envAliases, ServicesConfig: servicesConfig, Drained: drained, SmtpEdgeSending: smtpEdgeSending}
+	input := dnsPlanInput{Env: env, EnvAliases: envAliases, ServicesConfig: servicesConfig, Drained: drained, SmtpEdgeSending: smtpEdgeSending, OnlyHost: onlyHost}
 	domains, err := dnsDerive(input)
 	if err != nil {
 		return err
@@ -135,6 +141,10 @@ func dnsReconcile(domains []*dnsDomain, input dnsPlanInput, provider func(regist
 			role = "primary domain"
 		}
 		Out.Printf("== %s (%s, %s) %s\n", domain.Domain, domain.Registrar, role, verb)
+		if input.OnlyHost != "" && domain.Registrar != "route53" {
+			Out.Printf("   skipped: --host=%s changes route53 zones only\n", input.OnlyHost)
+			continue
+		}
 		registrar, err := provider(domain.Registrar)
 		if err != nil {
 			Out.Printf("!! %s\n", err)

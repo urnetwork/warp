@@ -142,7 +142,7 @@ const fragmentGkmYaml = `version:
 // The port blocks of a services.yml's text, through the loader and the allocator.
 func fragmentPortBlocks(t *testing.T, text []byte) map[string]map[string]map[string]map[int]*PortBlock {
 	t.Helper()
-	servicesConfig, err := ParseServicesConfig(text, "services.yml")
+	servicesConfig, err := ParseServicesConfig(text, "services.yml", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func fragmentPortBlocks(t *testing.T, text []byte) map[string]map[string]map[str
 // A new version above the top keeps every port block the file had exactly where it was, and gives the
 // new services ports of their own.
 func TestApplyFragmentKeepsEveryPriorPort(t *testing.T) {
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml",
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test",
 		testServicesFragment(t, "evs.yml", fragmentEvsYaml),
 		testServicesFragment(t, "gkm.yml", fragmentGkmYaml),
 	)
@@ -208,7 +208,7 @@ func TestMergingIntoTheTopVersionWouldMovePorts(t *testing.T) {
 // The loader's config of a services.yml's text, failing the test on an error.
 func mustParseServicesConfig(t *testing.T, text string) *ServicesConfig {
 	t.Helper()
-	servicesConfig, err := ParseServicesConfig([]byte(text), "services.yml")
+	servicesConfig, err := ParseServicesConfig([]byte(text), "services.yml", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func mustParseServicesConfig(t *testing.T, text string) *ServicesConfig {
 
 // The file outside the new version stays byte for byte: its comments, anchors and older versions.
 func TestApplyFragmentKeepsTheRestOfTheFile(t *testing.T) {
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", testServicesFragment(t, "evs.yml", fragmentEvsYaml))
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", testServicesFragment(t, "evs.yml", fragmentEvsYaml))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func indentServicesFragmentTestItem(versionText []byte) []byte {
 // A merge key and aliases in the top version are expanded into the new one, so a fragment that extends a
 // service built from a merge keeps everything the merge brought.
 func TestApplyFragmentExpandsMergeKeysAndAliases(t *testing.T) {
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", testServicesFragment(t, "app.yml", `version:
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", testServicesFragment(t, "app.yml", `version:
     services:
         app:
             secret_files:
@@ -277,7 +277,7 @@ func TestApplyFragmentExpandsMergeKeysAndAliases(t *testing.T) {
 
 // A list the fragment extends gains its entries, sorted for secret_files; the rest of the block stays.
 func TestApplyFragmentExtendsAnExistingService(t *testing.T) {
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", testServicesFragment(t, "api.yml", `version:
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", testServicesFragment(t, "api.yml", `version:
     services:
         api:
             secret_files:
@@ -302,11 +302,11 @@ func TestApplyFragmentExtendsAnExistingService(t *testing.T) {
 // A fragment applied to a file that already holds it adds nothing, and the file stays as it was.
 func TestApplyFragmentTwiceAddsNothing(t *testing.T) {
 	evs := testServicesFragment(t, "evs.yml", fragmentEvsYaml)
-	first, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", evs)
+	first, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", evs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := ApplyServicesFragments(first.Text, "services.yml", evs)
+	second, err := ApplyServicesFragments(first.Text, "services.yml", "test", evs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func servicesFragmentLinesKept(original string, text string) bool {
 // for arrives in a block of its own above versions; every other line stays, and the aliases go in the
 // new version as any list does.
 func TestApplyFragmentAddsDomainsAndUnproxiedNames(t *testing.T) {
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", testServicesFragment(t, "mmm.yml", fragmentDomainsYaml))
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", testServicesFragment(t, "mmm.yml", fragmentDomainsYaml))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,7 @@ func TestApplyFragmentAddsDomainsAndUnproxiedNames(t *testing.T) {
 // domain as one line and no version.
 func TestApplyFragmentOutsideTheVersionsAddsNoVersion(t *testing.T) {
 	fragment := testServicesFragment(t, "domains.yml", "domains:\n    example.org: cloudflare\nversion:\n    services:\n        api:\n            status: standard\n")
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", fragment)
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", fragment)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +441,7 @@ func TestApplyFragmentJoinsTheFilesDnsBlock(t *testing.T) {
 	}
 	for _, c := range cases {
 		base := strings.Replace(fragmentBaseYaml, "versions:\n", c.dns+"versions:\n", 1)
-		result, err := ApplyServicesFragments([]byte(base), "services.yml", fragment)
+		result, err := ApplyServicesFragments([]byte(base), "services.yml", "test", fragment)
 		if err != nil {
 			t.Errorf("%s: %v", c.label, err)
 			continue
@@ -465,7 +465,7 @@ func TestApplyFragmentJoinsTheFilesDnsBlock(t *testing.T) {
 // A no_frame_options host the file lacks the list for arrives in a block of its own above versions;
 // every other line stays, and the alias goes in the new version as any list does.
 func TestApplyFragmentAddsNoFrameOptionsHosts(t *testing.T) {
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", testServicesFragment(t, "mmm.yml", fragmentNoFrameOptionsYaml))
+	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", testServicesFragment(t, "mmm.yml", fragmentNoFrameOptionsYaml))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +521,7 @@ func TestApplyFragmentJoinsTheFilesNoFrameOptions(t *testing.T) {
 	}
 	for _, c := range cases {
 		base := strings.Replace(fragmentBaseYaml, "versions:\n", c.list+"versions:\n", 1)
-		result, err := ApplyServicesFragments([]byte(base), "services.yml", fragment)
+		result, err := ApplyServicesFragments([]byte(base), "services.yml", "test", fragment)
 		if err != nil {
 			t.Errorf("%s: %v", c.label, err)
 			continue
@@ -592,7 +592,7 @@ func TestApplyFragmentRefusesWhatItCannotAddOutsideTheVersions(t *testing.T) {
 		for index, text := range c.fragments {
 			fragments = append(fragments, testServicesFragment(t, fmt.Sprintf("fragment-%d.yml", index), text))
 		}
-		result, err := ApplyServicesFragments([]byte(base), "services.yml", fragments...)
+		result, err := ApplyServicesFragments([]byte(base), "services.yml", "test", fragments...)
 		if err == nil || !strings.Contains(err.Error(), c.want) || !errors.Is(err, ErrServicesFragment) {
 			t.Errorf("%s: %v, want an error naming %q", c.label, err, c.want)
 		}
@@ -607,11 +607,11 @@ func TestApplyFragmentRefusesWhatItCannotAddOutsideTheVersions(t *testing.T) {
 func TestApplyFragmentTwiceAddsNothingOutsideTheVersions(t *testing.T) {
 	for _, text := range []string{fragmentDomainsYaml, fragmentNoFrameOptionsYaml} {
 		fragment := testServicesFragment(t, "mmm.yml", text)
-		first, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", fragment)
+		first, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", fragment)
 		if err != nil {
 			t.Fatal(err)
 		}
-		second, err := ApplyServicesFragments(first.Text, "services.yml", fragment)
+		second, err := ApplyServicesFragments(first.Text, "services.yml", "test", fragment)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -731,7 +731,7 @@ func TestApplyFragmentRefusesAChangeOrAReuse(t *testing.T) {
 		var result *ServicesFragmentResult
 		fragment, err := ParseServicesFragment(c.label, []byte(c.fragment))
 		if err == nil {
-			result, err = ApplyServicesFragments([]byte(base), "services.yml", fragment)
+			result, err = ApplyServicesFragments([]byte(base), "services.yml", "test", fragment)
 		}
 		if err == nil || !strings.Contains(err.Error(), c.want) || !errors.Is(err, ErrServicesFragment) {
 			t.Errorf("%s: %v, want an error naming %q", c.label, err, c.want)

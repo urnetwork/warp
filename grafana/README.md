@@ -59,6 +59,28 @@ services --push /metrics/job/...--> 127.0.0.1:<local_port> --> go front --> loca
   refuses an unconfigured native main integration rather than creating a dead
   email destination. Configured routing is not notification-delivery proof;
   any real test notification requires its own explicit operator approval.
+- **Alertmanager high availability**: the Grafanas of the ring hosts cluster
+  their alertmanagers (grafana.ini `[unified_alerting]` `ha_*`, rendered by
+  `renderUnifiedAlertingSection`), so a notification goes out once instead
+  of once from every host. Every Grafana still evaluates every rule; the
+  alertmanagers gossip their notification logs and silences, and each waits
+  its cluster position times `ha_peer_timeout` (15 s) before it sends. Each
+  advertises the route address at port 6495 (tcp and udp), which the go front
+  owns with SO_REUSEPORT like the ring ports and forwards from allowlisted
+  ring peers to grafana's gossip listener. That listener binds the route
+  address, not loopback, because memberlist sends its udp from its listening
+  socket. It takes 6496 or 6497, whichever is free on the route address when
+  the container starts, so the old and new containers of a redeploy each hold
+  one. It must not be a warp port: warpctl DNATs every warp port for every
+  local address but loopback, so a front dial to `<route address>:<warp
+  port>` lands on the docker network ip, where nothing listens. Until
+  2026-11-20 the listener took grafana's warp-allocated http port, and no
+  join ever got through. The proxy hosts reserve 6495-6497 in
+  `ip_local_reserved_ports` (xops inventory.yml); reserve a port there before
+  a deploy that first binds it. A silence made in the ui now holds on every
+  host. Read each Grafana's view of the cluster at
+  `/api/alertmanager/grafana/api/v2/status` (`cluster.status` and
+  `cluster.peers`, as the admin).
 - Grafana state (dashboards, users) lives in the env postgres. Loki and mimir
   data lives in minio. Alloy read positions live in the mount_data volume.
   The containers are otherwise stateless and can be redeployed freely: loki
@@ -117,6 +139,16 @@ credentials from grafana.yml), cached ~30s. Grafana public dashboards do not
 support template variables, so public dashboards use fixed queries (no
 `$env`/`$service`/... selectors) — they are separate dashboards from the
 internal ones.
+
+A public dashboard also tagged `unlisted` is published the same way, but
+`/stats` and `/stats.json` leave it out: only those given its link find it.
+`load-defaults` prints its link under "Unlisted public dashboards". The
+directory reads the unlisted dashboards from grafana's search api
+(`/api/search?type=dash-db&tag=unlisted`) on every refresh and fails closed:
+if that search fails, a refresh lists nothing (a failed refresh still serves
+the last complete one, which had its unlisted dashboards left out). Deploy
+this front before publishing a dashboard tagged `unlisted`: an older front
+lists every public dashboard.
 
 ## One time setup
 
@@ -189,9 +221,15 @@ docker systemd drop-ins on the hosts.
   port, protecting its positions file) resumes from the positions volume and
   backfills any gap from the docker log files.
 - **Ports**: service ports 80/3000/3101/3201 are warp allocated per deploy.
-  Loki gossip 23946, loki grpc 23095, mimir gossip 23947, mimir grpc 23096,
-  alloy http 23012, minio 23900/23901 are fixed and reserved outside the warp
-  `external_ports`/`internal_ports` ranges. The stable publish address is
+  On the route net the go front owns the fixed ring ports, loki grpc 6490,
+  mimir grpc 6491, loki gossip 6492 and mimir gossip 6493, and the
+  alertmanager gossip 6495, each forwarded to a child listener unique to the
+  container: loki's and mimir's on loopback at warp-allocated ports, the
+  alertmanager's on the route address at 6496 or 6497. They sit outside the
+  warp `external_ports`/`internal_ports` ranges and below the edges' local
+  port range, and the proxy hosts, whose local port range starts at 1024,
+  reserve them (xops inventory.yml `ip_local_reserved_ports`). Minio
+  23900/23901 are fixed. The stable publish address is
   `:<local_port>` from grafana.yml (default 3100), bound only to loopback, the
   host's LAN route, and exact `publish_routes` addresses — on-host services
   publish to `127.0.0.1:<local_port>`, local infrastructure publishes to a
@@ -225,10 +263,15 @@ docker systemd drop-ins on the hosts.
   `mimir.retention` (default 2160h) by the mimir compactor — retention is
   time based (loki and mimir have no size based retention).
   `loki.max_storage` / `mimir.max_storage` in grafana.yml set hard minio
-  bucket quotas as a disk backstop, applied by `run-minio-clusters.sh` (rerun
-  it after changing them). When a quota is reached minio rejects new writes and
-  ingestion degrades until retention frees space — so size retention to stay
-  well below the quota. MinIO runs on one host: its erasure set survives failed
+  bucket quotas, applied by `run-minio-clusters.sh` (rerun it after changing
+  them). Main sets neither (owner, 2026-11-07): minio enforces a quota against
+  its scanner's usage figure, which on edge-5 lags by days behind the blob
+  bucket, and a loki bucket at its quota deadlocks retention, which must upload
+  a rewritten index before it can mark chunks. With `loki.max_storage` unset
+  the playbook clears any loki quota; the monitor's drive-runway checks are the
+  disk backstop. When a quota is reached minio rejects new writes and ingestion
+  degrades until retention frees space — so size retention to stay well below
+  any quota you set. MinIO runs on one host: its erasure set survives failed
   drives, not the loss of the host, so back up the buckets if history matters.
 - **Loki push limits**: pushes older than 168h are rejected, and out of order
   entries are accepted within ~1h per stream. A host that was down for longer

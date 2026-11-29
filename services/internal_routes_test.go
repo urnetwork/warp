@@ -67,8 +67,9 @@ func TestInternalRoutesLoad(t *testing.T) {
 
 // The loader refuses internal_routes that would refuse nothing or the wrong thing: no prefix, a prefix that is no
 // path ending in /, one with a dot segment or listed twice, a source that is no cidr block with its host bits clear
-// or is listed twice, a service the lb serves no http server block for, and an exact route_rate_limits route under a
-// prefix, whose exact location nginx would take first, letting every source through.
+// or is listed twice, a service the lb serves no http server block for, and an exact route_rate_limits or
+// route_request_bodies route under a prefix, whose exact location nginx would take first, letting every source
+// through.
 func TestInternalRoutesRefusals(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -89,8 +90,10 @@ func TestInternalRoutesRefusals(t *testing.T) {
 		{name: "a mapped address", text: "            internal_routes:\n                prefixes:\n                    - /internal/gate/\n                allow_subnets:\n                    - \"::ffff:198.51.100.0/120\"\n", want: "not a cidr block"},
 		{name: "a source twice", text: "            internal_routes:\n                prefixes:\n                    - /internal/gate/\n                allow_subnets:\n                    - 198.51.100.0/24\n                    - 198.51.100.0/24\n", want: "more than once"},
 		{name: "an exact route under a prefix", text: "            internal_routes:\n                prefixes:\n                    - /internal/gate/\n            route_rate_limits:\n                -   path: /internal/gate/over-limit\n                    requests_per_minute: 60\n", want: "let every source through"},
+		// route_request_bodies renders an exact location too
+		{name: "an exact request body route under a prefix", text: "            internal_routes:\n                prefixes:\n                    - /internal/gate/\n            route_request_bodies:\n                -   path: /internal/gate/upload\n                    client_body_timeout: 60s\n", want: "route request body path \"/internal/gate/upload\" is under an internal route prefix"},
 	} {
-		_, err := ParseServicesConfig([]byte(internalRoutesServicesYaml(t, c.text)), "services.yml")
+		_, err := ParseServicesConfig([]byte(internalRoutesServicesYaml(t, c.text)), "services.yml", "test")
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
 		}
@@ -102,7 +105,7 @@ func TestInternalRoutesRefusals(t *testing.T) {
 		t.Fatal("the fragment base lacks taskworker")
 	}
 	text := strings.Replace(fragmentBaseYaml, header, header+"            internal_routes:\n                prefixes:\n                    - /internal/gate/\n", 1)
-	if _, err := ParseServicesConfig([]byte(text), "services.yml"); err == nil || !strings.Contains(err.Error(), "no http server block") {
+	if _, err := ParseServicesConfig([]byte(text), "services.yml", "test"); err == nil || !strings.Contains(err.Error(), "no http server block") {
 		t.Errorf("an unexposed service's internal routes: %v", err)
 	}
 }
