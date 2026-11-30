@@ -133,7 +133,10 @@ type dnsPlanInput struct {
 	EnvAliases     []string
 	ServicesConfig *services.ServicesConfig
 	// OnlyHost limits a run to one host's route53 records (--host): its
-	// interface records and its lb set members. Nothing is deleted.
+	// interface records, expose aliases and lb set members. The one delete
+	// it makes is of the host's AAAA sets at a name or member whose A set the
+	// derivation still produces: an interface whose ipv6 was dropped from
+	// services.yml while its ipv4 stays. Every other delete is held.
 	OnlyHost string
 }
 

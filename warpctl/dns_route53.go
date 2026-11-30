@@ -399,11 +399,20 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: rrset.String()})
 		}
 	}
+	// with --host, the names and members whose A set the derivation still
+	// produces: their AAAA sets, gone from the derivation, are the deletes
+	// the run may make (an interface whose ipv6 was dropped)
+	desiredA := map[string]bool{}
+	for _, rrset := range desired {
+		if rrset.Type == "A" {
+			desiredA[rrset.Name+"|"+rrset.SetId] = true
+		}
+	}
 	for _, rrset := range observed {
 		if _, ok := desiredByKey[rrset.key()]; ok {
 			continue
 		}
-		if input.OnlyHost != "" {
+		if input.OnlyHost != "" && !(input.selectsRoute53(rrset) && rrset.Type == "AAAA" && desiredA[rrset.Name+"|"+rrset.SetId]) {
 			held++
 			continue
 		}
