@@ -193,6 +193,24 @@ versions:
             # block_overrides:
             #     g4:
             #         cores: 10
+            # settings that replace the service's own on one host, keyed by the
+            # host as `hosts` lists it, so a host-pinned service needs a hosts
+            # list. `interface` places the service beside one front of the
+            # host rather than behind it: the service gets that interface's
+            # units (`<service>-<interface>`, with the interface's routing
+            # table, docker network and fwmark, as on a transparent interface)
+            # and no plain units there, no front of the host (nginx or lb_alt)
+            # proxies it, the router in front opens its public_ports on the
+            # interface, and the host's expose aliases resolve to the
+            # interface's addresses. A host-pinned service with public_ports
+            # on a host whose lb interfaces all run a front must name one.
+            # `memory_limit` and `cores` replace the service's on that host; a
+            # block override's cores still win for its block.
+            # host_overrides:
+            #     ex-us-tst-1-edge-0.primary.example:
+            #         interface: en0
+            #         memory_limit: 28GiB
+            #         cores: 8
 
 ```
 

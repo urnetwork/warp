@@ -146,6 +146,8 @@ func (self dnsPlanInput) selectsRoute53(rrset *route53Rrset) bool {
 	}
 	return strings.HasPrefix(rrset.Name, self.OnlyHost+"-") ||
 		strings.HasPrefix(rrset.Name, self.OnlyHost+".") ||
+		// the wildcard expose alias `*.<host>.P` of the host's own name
+		strings.HasPrefix(rrset.Name, "*."+self.OnlyHost+".") ||
 		rrset.SetId == self.OnlyHost ||
 		strings.HasPrefix(rrset.SetId, self.OnlyHost+"-")
 }
@@ -212,8 +214,24 @@ type dnsDerivation struct {
 }
 
 func (self *dnsDerivation) hostAddresses(host string) (ipv4s []string, ipv6s []string) {
+	return self.interfaceAddresses(host, "")
+}
+
+// The addresses a host's top level expose aliases resolve to: those of the
+// interface a service is placed beside on the host (host_overrides), so a
+// client reaches it on the interface it answers through, else those of every
+// lb interface of the host.
+func (self *dnsDerivation) exposeAliasAddresses(host string) (ipv4s []string, ipv6s []string) {
+	return self.interfaceAddresses(host, services.HostBesideInterface(self.input.ServicesConfig.Latest(), host))
+}
+
+// The addresses of the host's lb interfaces, or of only the named one.
+func (self *dnsDerivation) interfaceAddresses(host string, onlyInterface string) (ipv4s []string, ipv6s []string) {
 	for _, lbInterface := range self.interfaces {
 		if lbInterface.host != host {
+			continue
+		}
+		if onlyInterface != "" && lbInterface.interfaceName != onlyInterface {
 			continue
 		}
 		if lbInterface.block.Ipv4 != "" {
@@ -630,7 +648,7 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 			derived.Notes = append(derived.Notes, fmt.Sprintf("%s: not an lb host, left alone (expose alias)", alias))
 			continue
 		}
-		ipv4s, ipv6s := self.hostAddresses(host)
+		ipv4s, ipv6s := self.exposeAliasAddresses(host)
 		if len(ipv4s) == 0 {
 			derived.Notes = append(derived.Notes, fmt.Sprintf("%s: host %s has no address (expose alias)", alias, host))
 			continue

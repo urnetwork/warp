@@ -306,7 +306,11 @@ func (self *VyosGenerator) publicRules(attachment *vyosAttachment) (ipv4Rules []
 				}
 			}
 		}
-		if !attachment.lbBlock.Transparent || !serviceConfig.IncludesHost(host) {
+		// a host-pinned service publishes its own ports on a transparent
+		// interface, or on the interface its host override places it beside
+		// (host_overrides), next to that interface's front
+		besideHere := serviceConfig.HostInterface(host) == attachment.interfaceName
+		if !(attachment.lbBlock.Transparent || besideHere) || !serviceConfig.IncludesHost(host) {
 			continue
 		}
 		for _, port := range serviceConfig.AllExternalPorts()["udp"] {
