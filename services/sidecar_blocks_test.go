@@ -88,6 +88,8 @@ var sidecarBlockFilledPlaceholders = map[string]string{
 	"fill-in-site-ipv4-range":         "192.0.2.0/24",
 	"fill-in-site-ipv6-range":         `"2001:db8::/32"`,
 	"fill-in-monitor-outside-address": "203.0.113.7/32",
+	"fill-in-searchsigner-host-1":     "edge-0.example.com",
+	"fill-in-searchsigner-host-2":     "edge-1.example.com",
 }
 
 // The dns edges' and the report host's synthetic names, as the placeholders fill in.
@@ -99,6 +101,9 @@ const (
 	// the two sending hosts
 	sidecarBlockSmtpHost1 = "edge-0.example.com"
 	sidecarBlockSmtpHost2 = "edge-1.example.com"
+	// the search signer's two hosts, which the synthetic base's two hosts stand in for
+	sidecarBlockSearchSignerHost1 = "edge-0.example.com"
+	sidecarBlockSearchSignerHost2 = "edge-1.example.com"
 )
 
 // A placeholder as fragments write one.
@@ -204,12 +209,18 @@ var sidecarBlockPrivateKeyServices = map[string][]string{
 }
 
 // The services the fragments add (§19.4's rows by milestone): evs and gkm at M2, sockets, dns, the two dns edges,
-// tlsedge and mxedge's platform listener at M5, mxedge's router at M7, smtpedge at M9, and compute at M12
-// (DESIGN-COMPUTE §14.2).
-var sidecarBlockAddedServices = []string{"compute", "dns", "dnsedge-1", "dnsedge-2", "evs", "gkm", "mxedge", "mxedge-platform", "smtpedge", "sockets", "tlsedge"}
+// tlsedge and mxedge's platform listener at M5, mxedge's router at M7, smtpedge at M9, compute at M12 and
+// searchsigner at M13 (DESIGN-COMPUTE §14.2).
+var sidecarBlockAddedServices = []string{"compute", "dns", "dnsedge-1", "dnsedge-2", "evs", "gkm", "mxedge", "mxedge-platform", "searchsigner", "smtpedge", "sockets", "tlsedge"}
 
 // The outbound mail edge, which runs with no lb front on its two sending hosts.
 const sidecarBlockSmtpEdge = SmtpEdgeService
+
+// The search signer, which runs with no lb front on hosts of its own (DESIGN-COMPUTE §14.2, CA-93), and its mTLS port.
+const (
+	sidecarBlockSearchSigner     = "searchsigner"
+	sidecarBlockSearchSignerPort = 9443
+)
 
 // The host-pinned dns edges, which run with no lb front.
 var sidecarBlockDnsEdges = []string{"dnsedge-1", "dnsedge-2"}
@@ -337,6 +348,13 @@ func TestSidecarBlocksFollowTheNewBlockRules(t *testing.T) {
 			}
 			continue
 		}
+		if service == sidecarBlockSearchSigner {
+			// TestSidecarBlocksAddSearchSignerWithNoAlias holds the rest of its row
+			if serviceConfig.IsExposed() || len(serviceConfig.Blocks) != 1 || len(serviceConfig.Blocks[0]) != 1 || serviceConfig.Blocks[0]["g1"] != 1 {
+				t.Errorf("searchsigner is not one unexposed g1 block: %+v", serviceConfig)
+			}
+			continue
+		}
 		if !serviceConfig.LogUri {
 			t.Errorf("%s logs query strings (W8)", service)
 		}
@@ -420,8 +438,8 @@ func TestOnlyTheirOwnBlocksMountTheZskAndThePlatformMailKey(t *testing.T) {
 // A block mounts a Postgres role only where it reads or writes rows, and at most one: dns, the platform
 // listener and compute the platform's pg.yml (§19.7; plan-SMTP-report-intake-home; DESIGN-COMPUTE §14.4); tlsedge and mxedge's router a restricted
 // role in a vault file of their own, pg-<service>.yml, which server's pool reads first (QD-029, QD-992), and so
-// smtpedge for smtp_* (§19.4's own credentials); evs, gkm, sockets and the dns edges none (owner decision 2, §9.8,
-// I-12).
+// smtpedge for smtp_* (§19.4's own credentials) and searchsigner for MG-S1, on a database of its own (DESIGN-COMPUTE
+// §14.4); evs, gkm, sockets and the dns edges none (owner decision 2, §9.8, I-12).
 func TestSidecarBlocksMountPostgresOnlyWhereTheyHoldIt(t *testing.T) {
 	servicesConfig, added := applySidecarBlockFragments(t)
 	want := map[string]string{
@@ -431,6 +449,7 @@ func TestSidecarBlocksMountPostgresOnlyWhereTheyHoldIt(t *testing.T) {
 		"tlsedge":         "pg-tlsedge.yml",
 		"mxedge":          "pg-mxedge.yml",
 		"smtpedge":        "pg-smtpedge.yml",
+		"searchsigner":    "pg-searchsigner.yml",
 	}
 	postgresFile := regexp.MustCompile(`^pg(_maintenance)?(-[a-z0-9-]+)?\.yml$`)
 	for _, service := range added {
@@ -475,6 +494,80 @@ func TestSidecarBlocksAddCompute(t *testing.T) {
 	}
 	if !slices.Equal(compute.ExposeAliases, []string{"compute.bringyour.com"}) {
 		t.Errorf("compute is named %q", compute.ExposeAliases)
+	}
+}
+
+// searchsigner's row (DESIGN-COMPUTE §14.2's Search signer row, §21.5, CA-93; CSRV-M13-01): internal, no expose alias
+// and no lb front, one g1 block on each of its two hosts, GET /status on port 80 and its mTLS API on a tcp port of its
+// own, no public port, no service url in its environment, and secrets of its own alone: its own Postgres role and
+// Redis instance, its keys, its listener's credentials, its Base sources, its float's credentials and its metrics
+// credential, none of them the compute block's (§21.5's No shared key).
+func TestSidecarBlocksAddSearchSignerWithNoAlias(t *testing.T) {
+	servicesConfig, _ := applySidecarBlockFragments(t)
+	version := servicesConfig.Versions[0]
+	signer := version.Services[sidecarBlockSearchSigner]
+	if signer == nil {
+		t.Fatal("no searchsigner service")
+	}
+	if signer.IsExposed() || 0 < len(signer.ExposeAliases) || signer.IsWebsocket() || signer.IsStreamable() || signer.LogUri {
+		t.Errorf("searchsigner is exposed %t, named %q", signer.IsExposed(), signer.ExposeAliases)
+	}
+	if want := []string{sidecarBlockSearchSignerHost1, sidecarBlockSearchSignerHost2}; !slices.Equal(signer.Hosts, want) || !slices.Equal(HostsForService(version, sidecarBlockSearchSigner), want) {
+		t.Errorf("searchsigner runs on %q, placed on %q, want its two hosts %q", signer.Hosts, HostsForService(version, sidecarBlockSearchSigner), want)
+	}
+	if !slices.Equal(signer.HttpTcpPorts(), []int{80}) || !slices.Equal(signer.StreamTcpPorts(), []int{sidecarBlockSearchSignerPort}) || 0 < len(signer.StreamUdpPorts()) {
+		t.Errorf("searchsigner's ports are http %v, tcp stream %v, udp stream %v", signer.HttpTcpPorts(), signer.StreamTcpPorts(), signer.StreamUdpPorts())
+	}
+	for portType, ports := range signer.AllExternalPorts() {
+		if 0 < len(ports) {
+			t.Errorf("searchsigner owns public %s ports %v", portType, ports)
+		}
+	}
+	if 0 < len(signer.PublicPorts) || signer.ServiceRateLimit != nil || 0 < len(signer.RouteRateLimits) || signer.InternalRoutes != nil {
+		t.Errorf("searchsigner has an lb or public setting: %+v", signer)
+	}
+	// no lb stream mapping names it, on the lb or any interface
+	if version.Lb != nil {
+		for portType, portServices := range version.Lb.AllPortServices() {
+			for port, service := range portServices {
+				if service == sidecarBlockSearchSigner {
+					t.Errorf("the lb maps %s %d to searchsigner", portType, port)
+				}
+			}
+		}
+		for host, interfaces := range version.Lb.Interfaces {
+			for interfaceName, lbBlock := range interfaces {
+				if lbBlock == nil {
+					continue
+				}
+				for portType, portServices := range lbBlock.AllPortServices() {
+					for port, service := range portServices {
+						if service == sidecarBlockSearchSigner {
+							t.Errorf("%s %s maps %s %d to searchsigner", host, interfaceName, portType, port)
+						}
+					}
+				}
+			}
+		}
+	}
+	want := []string{
+		"grafana-push-searchsigner.yml", "pg-searchsigner.yml", "redis-searchsigner.yml", "searchsigner-base.yml",
+		"searchsigner-keys.yml", "searchsigner-refill.yml", "searchsigner-server.yml",
+	}
+	if !slices.Equal(signer.SecretFiles, want) {
+		t.Errorf("searchsigner mounts %q, want %q", signer.SecretFiles, want)
+	}
+	compute := version.Services["compute"]
+	if compute == nil {
+		t.Fatal("no compute service")
+	}
+	for _, secretFile := range signer.SecretFiles {
+		if slices.Contains(compute.SecretFiles, secretFile) {
+			t.Errorf("searchsigner and compute both mount %s", secretFile)
+		}
+	}
+	if !mapsEqualStrings(signer.EnvVars, map[string]string{"WARP_VAULT_HOME": "/srv/warp/secrets"}) {
+		t.Errorf("searchsigner's environment is %v", signer.EnvVars)
 	}
 }
 
@@ -697,7 +790,7 @@ func TestFragmentsWithPlaceholdersAreRefusedUnfilled(t *testing.T) {
 		}
 	}
 	sort.Strings(holding)
-	if want := []string{"api.yml", "dns.yml", "dnsedge.yml", "mxedge-platform.yml", "smtpedge.yml"}; !slices.Equal(holding, want) {
+	if want := []string{"api.yml", "dns.yml", "dnsedge.yml", "mxedge-platform.yml", "searchsigner.yml", "smtpedge.yml"}; !slices.Equal(holding, want) {
 		t.Errorf("the fragments holding placeholders are %q, want %q", holding, want)
 	}
 }
@@ -1043,7 +1136,9 @@ func TestXUrRefKeysReachTheEdgeAndThePlatformListenerAlone(t *testing.T) {
 // Every secret file a new block mounts is one xops makes readable to uid 65532, or the block cannot
 // read it (plan-OPS-small-readings #4): playbook-edges.yml's edges play lists exactly the lb blocks' files,
 // and the dns edges' own list, in group_vars/dns_edges.yml, gives each dns edge exactly its block's files, so
-// the ZSK reaches the dns edges and no lb host (§12.6; OPS-M5-04).
+// the ZSK reaches the dns edges and no lb host (§12.6; OPS-M5-04). The search signer runs on hosts of its own, so its
+// files are no lb host's to restrict: its hosts' setup, with its files 65532:65532 mode 0400, is the owner's
+// (xops/main/ansible/COMPUTE-OPERATIONS.md, DESIGN-COMPUTE §14.10).
 func TestEdgesPlaybookRestrictsEveryNewBlockSecret(t *testing.T) {
 	ansibleRoot := filepath.Join("..", "..", "xops", "main", "ansible")
 	playbook, err := os.ReadFile(filepath.Join(ansibleRoot, "playbook-edges.yml"))
@@ -1053,7 +1148,7 @@ func TestEdgesPlaybookRestrictsEveryNewBlockSecret(t *testing.T) {
 	servicesConfig, added := applySidecarBlockFragments(t)
 	want := []string{}
 	for _, service := range added {
-		if slices.Contains(sidecarBlockDnsEdges, service) {
+		if slices.Contains(sidecarBlockDnsEdges, service) || service == sidecarBlockSearchSigner {
 			continue
 		}
 		for _, secretFile := range servicesConfig.Versions[0].Services[service].SecretFiles {

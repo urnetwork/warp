@@ -22,6 +22,7 @@ which runs the same merge on the real file.
 | `mxedge.yml` | mxedge's router on every lb host, and TCP 25 on every other interface (W4) | M7 |
 | `smtpedge.yml` | smtpedge on the two sending hosts, unexposed, one g1 block, with `cap_net_admin` for its SO_MARK | M9 |
 | `compute.yml` | DESIGN-COMPUTE §14.2's broker and orchestrator, `compute.bringyour.com`, a websocket service for the tunnel, holding Postgres and Redis, the first metadata cluster read-only, the `{cmpa}` instance's credentials and the compute areas' own files | M12 |
+| `searchsigner.yml` | DESIGN-COMPUTE §14.2's search signer, internal, on two hosts of its own with no expose alias and no lb front: `/status` on 80 and its mTLS API on tcp 9443, which only the compute block's client certificate reaches, and secrets of its own alone, its own Postgres role and Redis instance (`pg-searchsigner.yml`, `redis-searchsigner.yml`), its keys, its listener's credentials, its Base sources and its float's credentials | M13 |
 | `mxedge-platform-x-ur-ref.yml` | smtpedge's X-UR-Ref keys, `smtpedge-x-ur-ref.yml`, on the platform listener, for its report intake's attribution and halts | M9 |
 
 The key origin (§18.8) is `https://sidecar.ur.io`. Its page Worker calls api, auth, evs and gkm across origins
@@ -103,7 +104,7 @@ A value only the owner knows, a production host's name, interface, router, route
 is written in a fragment's version as a placeholder beginning `fill-in-`, as a key or as a value.
 `sidecar_blocks_test.go` fills each with a synthetic value before it checks the fragment, and `apply-fragment`
 refuses a fragment that still holds one, naming its line, so the owner fills every one in first. `api.yml`,
-`dns.yml`, `dnsedge.yml`, `mxedge-platform.yml` and `smtpedge.yml` hold them.
+`dns.yml`, `dnsedge.yml`, `mxedge-platform.yml`, `searchsigner.yml` and `smtpedge.yml` hold them.
 
 The merged file must pass every check warp's loader makes, everything outside its versions must decode as before
 but for these additions, and warp's allocator must give every port block the file already had exactly the ports

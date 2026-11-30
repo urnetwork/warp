@@ -1,0 +1,48 @@
+# searchsigner (DESIGN-COMPUTE §14.2's Search signer row, §14.4's MG-S1, §21.5, D-CSRV-1; DESIGN §19.4 and §19.5 as
+# CA-93 amends them; CSRV-M13-01): server/cli/searchsigner, the search payer key's engine, internal, one g1 block on
+# each of the signer's two hosts, which run nothing of the broker's. It has no expose alias and no lb front: exposed
+# false, host-pinned, no route the lb or any public name reaches. GET /status is on port 80; the signer's API is
+# HTTPS on tcp 9443 with a client certificate required, which only the compute block's client certificate passes
+# (its compute-searchsigner-client.yml names the signer's url and pins the signer's CA), reached over the site's
+# network at the port warp allocates the block. The two hosts' names are production values no fragment holds: each is
+# a fill-in- placeholder, which apply-fragment refuses until the owner fills it in (README.md), with hosts of the
+# signer's own, which the owner keeps every other service off, as dnsedge.yml's host_services keeps ns1 and ns2.
+#
+# Its secrets are its own, none shared with the compute block (§21.5's No shared key): its own Postgres role on its
+# own database, pg-searchsigner.yml, which server's pool reads in place of pg.yml (QD-992); its own Redis instance,
+# with persistence off and outside every backup, redis-searchsigner.yml, which server's Redis reads in place of
+# redis.yml, the signer refusing to start on an instance that keeps anything; the payer key and the HPKE key devices
+# seal payees to (searchsigner-keys.yml); its listener's certificate, key and the broker's CA (searchsigner-server.yml);
+# the two Base sources' URLs, each holding its provider's key (searchsigner-base.yml); the float's Coinbase
+# credentials (searchsigner-refill.yml, which SRCH-M13-06 reads, and which can hold {} until it lands); and its
+# push-only metrics credential (QD-249). Signing stays off unless config/<env>/searchsigner.yml sets signing_enabled
+# (D-CPHASE-9: not before G-SRCH-parallel passes). The design names none of these files; each is the plan's
+# (proposed). sidecar-blocks/README.md says how a fragment reaches services.yml.
+version:
+    services:
+        searchsigner:
+            exposed: false
+            hosts:
+                - fill-in-searchsigner-host-1
+                - fill-in-searchsigner-host-2
+            mount:
+                vault: no
+                config: yes
+                site: no
+            user: "65532:65532"
+            env_vars:
+                WARP_VAULT_HOME: /srv/warp/secrets
+            secret_files:
+                - grafana-push-searchsigner.yml
+                - pg-searchsigner.yml
+                - redis-searchsigner.yml
+                - searchsigner-base.yml
+                - searchsigner-keys.yml
+                - searchsigner-refill.yml
+                - searchsigner-server.yml
+            ports:
+                - 80
+            tcp_stream_ports:
+                - 9443
+            blocks:
+                - g1: 1
