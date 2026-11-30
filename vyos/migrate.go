@@ -349,21 +349,39 @@ func (m *Migration) Script(opts ScriptOptions) string {
 	out.WriteString("# Run on the router as `vbash <this file>`. A rejected set/delete stops\n")
 	out.WriteString("# before commit. Commit or cleanup failure leaves the outcome unknown.\n")
 	out.WriteString("source /opt/vyatta/etc/functions/script-template || { echo \"warp migration could not load script template\" >&2; builtin exit 1; }\n")
+	if opts.CommitConfirmMinutes > 0 {
+		// VyOS: the template's session and its commit-confirm
+		out.WriteString("fail() {\n")
+		out.WriteString("    echo \"warp migration failed at line $1\" >&2\n")
+		out.WriteString("    eval \"$(vyatta_exit_configure)\"\n")
+		out.WriteString("    builtin exit 1\n")
+		out.WriteString("}\n")
+		out.WriteString("configure || { echo \"warp migration could not enter configure session\" >&2; builtin exit 1; }\n")
+		for _, command := range m.Commands() {
+			out.WriteString(command.String())
+			out.WriteString(" || fail $LINENO\n")
+		}
+		fmt.Fprintf(&out, "commit-confirm %d || fail $LINENO\n", opts.CommitConfirmMinutes)
+		out.WriteString("configure_exit\n")
+		return out.String()
+	}
+	// EdgeOS (v3.0.1): the session an interactive `configure` opens, keyed
+	// to this shell, and its `commit`, my_commit run directly from this shell.
+	// The template's configure keys the session to the parent shell and its
+	// commit alias runs my_commit under sg, and a commit made that way cannot
+	// create or reference firewall groups ("Updating non-exsistent group",
+	// "group [X] is of type [Invalid]") while the other subsystems commit.
 	out.WriteString("fail() {\n")
 	out.WriteString("    echo \"warp migration failed at line $1\" >&2\n")
-	out.WriteString("    eval \"$(vyatta_exit_configure)\"\n")
+	out.WriteString("    \"$API\" teardownSession\n")
 	out.WriteString("    builtin exit 1\n")
 	out.WriteString("}\n")
-	out.WriteString("configure || { echo \"warp migration could not enter configure session\" >&2; builtin exit 1; }\n")
+	out.WriteString("warp_session_env=$(\"$API\" getSessionEnv $$) && eval \"$warp_session_env\" && \"$API\" setupSession || { echo \"warp migration could not enter configure session\" >&2; builtin exit 1; }\n")
 	for _, command := range m.Commands() {
 		out.WriteString(command.String())
 		out.WriteString(" || fail $LINENO\n")
 	}
-	if opts.CommitConfirmMinutes > 0 {
-		fmt.Fprintf(&out, "commit-confirm %d || fail $LINENO\n", opts.CommitConfirmMinutes)
-	} else {
-		out.WriteString("commit || fail $LINENO\n")
-	}
-	out.WriteString("configure_exit\n")
+	out.WriteString("COMMIT_COMMENT=\"warpctl vyos migration\" COMMIT_VIA=cli \"$SBIN_PATH/my_commit\" || fail $LINENO\n")
+	out.WriteString("\"$API\" teardownSession\n")
 	return out.String()
 }
