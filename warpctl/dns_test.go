@@ -348,6 +348,14 @@ type fakeRoute53 struct {
 	nextId       int
 	// a health check another zone's set still references
 	inUse string
+	// like route53, refuse an alias whose target this zone does not hold
+	// before the batch (InvalidChangeBatch), and apply each accepted batch
+	// to rrsets, so a later batch sees what an earlier one wrote
+	checkAliasTargets bool
+	// the batches as sent, the change ids handed out and the GetChange calls
+	batches      [][]types.Change
+	nextChangeId int
+	getChanges   []string
 }
 
 func (f *fakeRoute53) ListHostedZones(ctx context.Context, params *route53.ListHostedZonesInput, optFns ...func(*route53.Options)) (*route53.ListHostedZonesOutput, error) {
@@ -377,8 +385,60 @@ func (f *fakeRoute53) ChangeResourceRecordSets(ctx context.Context, params *rout
 			return nil, fmt.Errorf("empty health check id on %s", aws.ToString(change.ResourceRecordSet.Name))
 		}
 	}
+	if f.checkAliasTargets {
+		missing := []string{}
+		for _, change := range params.ChangeBatch.Changes {
+			set := change.ResourceRecordSet
+			if change.Action == types.ChangeActionDelete || set.AliasTarget == nil || aws.ToString(set.AliasTarget.HostedZoneId) != f.zone {
+				continue
+			}
+			if !f.holds(aws.ToString(set.AliasTarget.DNSName), set.Type) {
+				missing = append(missing, fmt.Sprintf("Tried to create an alias that targets %s, type %s in zone %s, but that target was not found", aws.ToString(set.AliasTarget.DNSName), set.Type, f.zone))
+			}
+		}
+		if 0 < len(missing) {
+			return nil, &types.InvalidChangeBatch{Message: aws.String("[" + strings.Join(missing, ", ") + "]"), Messages: missing}
+		}
+		f.apply(params.ChangeBatch.Changes)
+	}
 	f.changes = append(f.changes, params.ChangeBatch.Changes...)
-	return &route53.ChangeResourceRecordSetsOutput{}, nil
+	f.batches = append(f.batches, params.ChangeBatch.Changes)
+	f.nextChangeId++
+	return &route53.ChangeResourceRecordSetsOutput{ChangeInfo: &types.ChangeInfo{Id: aws.String(fmt.Sprintf("/change/C%d", f.nextChangeId)), Status: types.ChangeStatusPending}}, nil
+}
+
+// holds reports whether the zone has a set of the type at the name.
+func (f *fakeRoute53) holds(name string, rrType types.RRType) bool {
+	for _, set := range f.rrsets {
+		if aws.ToString(set.Name) == name && set.Type == rrType {
+			return true
+		}
+	}
+	return false
+}
+
+// apply writes an accepted batch into the zone.
+func (f *fakeRoute53) apply(changes []types.Change) {
+	same := func(a types.ResourceRecordSet, b *types.ResourceRecordSet) bool {
+		return aws.ToString(a.Name) == aws.ToString(b.Name) && a.Type == b.Type && aws.ToString(a.SetIdentifier) == aws.ToString(b.SetIdentifier)
+	}
+	for _, change := range changes {
+		kept := []types.ResourceRecordSet{}
+		for _, set := range f.rrsets {
+			if !same(set, change.ResourceRecordSet) {
+				kept = append(kept, set)
+			}
+		}
+		if change.Action != types.ChangeActionDelete {
+			kept = append(kept, *change.ResourceRecordSet)
+		}
+		f.rrsets = kept
+	}
+}
+
+func (f *fakeRoute53) GetChange(ctx context.Context, params *route53.GetChangeInput, optFns ...func(*route53.Options)) (*route53.GetChangeOutput, error) {
+	f.getChanges = append(f.getChanges, aws.ToString(params.Id))
+	return &route53.GetChangeOutput{ChangeInfo: &types.ChangeInfo{Id: params.Id, Status: types.ChangeStatusInsync}}, nil
 }
 
 func (f *fakeRoute53) ListHealthChecks(ctx context.Context, params *route53.ListHealthChecksInput, optFns ...func(*route53.Options)) (*route53.ListHealthChecksOutput, error) {
