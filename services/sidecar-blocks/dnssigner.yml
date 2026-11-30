@@ -1,0 +1,64 @@
+# Each edge host's dns signer (§12.6's keys, §19.4's dns row, §19.5's W12, §19.11's dnssigner class; owner decision
+# 809; QD-1458's fifth and eleventh answers): server/cli/dnssigner, the one process on an edge host that holds the
+# current ZSK and signs, at dns.yml's signatures_per_second, what its host's connect blocks ask over the unix socket
+# dns.yml's signer.socket names, /srv/warp/run/dnssigner.sock in W12's run mount. connect's blocks parse untrusted
+# transport traffic on the same sockets as the zone's queries, so a flaw there yields signatures while it lasts but
+# never the key.
+#
+# One service a host, dnssigner-<host>, each pinned to its one host with one g1 block, so a release deploys the
+# signers one host at a time: the edges that hold no NS first, then each NS edge once Q-OPS-5's stop rule holds
+# (build/all/deploy-rollout.zsh, whose DNS_NS_SIGNERS names the NS edges' signers). server/cli/dnssigner builds one
+# image, which build/all/run.sh imports under each dnssigner-<host> service services.yml names. Each is unexposed,
+# with no lb front, no public port and no lb status route: /status answers on port 80 to warp's own checks, ready
+# once the key is loaded and the socket bound.
+#
+# This fragment holds two, for two edge hosts. Every edge host whose connect blocks run dnsedge needs its own, so
+# copy a block for each further one before applying. Each service's name and its host are production values: the
+# owner fills in fill-in-dnssigner-1 with dnssigner- and its host's short name, fill-in-dnssigner-host-1 with that
+# host's key in services.yml, and so for each. A host whose host_services lists the services it runs must list its
+# signer too, which apply-fragment cannot add, since it refuses to change a list (README.md).
+#
+# A signer holds no Redis or Postgres handle and mounts no vault file but the current ZSK, dns-zsk.private, which
+# warp resolves for a dns signer from the signer-only home outside the vault tree (WARP_HOME/vault-signer), never
+# from the vault, and refuses for any other service (warp/services/load.go, warp/warpctl/run.go); the edges playbook
+# installs it there, 65532:65532 mode 0400 (xops/main/ansible/playbook-edges.yml). It mounts config, for dns.yml,
+# and warp's run directory, which only connect and the signers may. sidecar-blocks/README.md says how a fragment
+# reaches services.yml.
+version:
+    services:
+        fill-in-dnssigner-1:
+            exposed: false
+            hosts:
+                - fill-in-dnssigner-host-1
+            mount:
+                vault: no
+                config: yes
+                site: no
+                run: yes
+            user: "65532:65532"
+            env_vars:
+                WARP_VAULT_HOME: /srv/warp/secrets
+            secret_files:
+                - dns-zsk.private
+            ports:
+                - 80
+            blocks:
+                - g1: 1
+        fill-in-dnssigner-2:
+            exposed: false
+            hosts:
+                - fill-in-dnssigner-host-2
+            mount:
+                vault: no
+                config: yes
+                site: no
+                run: yes
+            user: "65532:65532"
+            env_vars:
+                WARP_VAULT_HOME: /srv/warp/secrets
+            secret_files:
+                - dns-zsk.private
+            ports:
+                - 80
+            blocks:
+                - g1: 1

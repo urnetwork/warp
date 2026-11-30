@@ -59,26 +59,15 @@ var sidecarBlockMailBreakerCredentialFiles = []struct {
 }
 
 // The synthetic values these tests fill each fill-in- placeholder with, for the owner, who gives the
-// production ones: the dns edges as two transparent interfaces on hosts of their own, with documentation
-// addresses (RFC 5737, RFC 3849) and no router, so no router config is checked here (OPS-M5-01's fixtures pin
-// the router rules), and rpt.bringyour.com's two interfaces, and the two sending hosts, as the base's two lb
-// hosts; and the sources api's and the dns API's internal routes let through (W8; QD-027): the site's ranges,
-// documentation blocks that hold the base's lb addresses, and the off-site monitor's address.
+// production ones: each edge host's dns signer, dnssigner-<host>, on the base's two lb hosts, and
+// rpt.bringyour.com's two interfaces, and the two sending hosts, as the base's two lb hosts too; and the sources
+// api's and the dns API's internal routes let through (W8; QD-027): the site's ranges, documentation blocks
+// (RFC 5737, RFC 3849) that hold the base's lb addresses, and the off-site monitor's address.
 var sidecarBlockFilledPlaceholders = map[string]string{
-	"fill-in-ns1-host":                "ns1.example.com",
-	"fill-in-ns1-interface":           "eth1",
-	"fill-in-ns1-router":              `""`,
-	"fill-in-ns1-router-port":         `""`,
-	"fill-in-ns1-docker-network":      "warpeth1",
-	"fill-in-ns1-ipv4":                "192.0.2.53",
-	"fill-in-ns1-ipv6":                `"2001:db8::53"`,
-	"fill-in-ns2-host":                "ns2.example.com",
-	"fill-in-ns2-interface":           "eth1",
-	"fill-in-ns2-router":              `""`,
-	"fill-in-ns2-router-port":         `""`,
-	"fill-in-ns2-docker-network":      "warpeth1",
-	"fill-in-ns2-ipv4":                "198.51.100.53",
-	"fill-in-ns2-ipv6":                `"2001:db8:1::53"`,
+	"fill-in-dnssigner-1":             "dnssigner-edge-0",
+	"fill-in-dnssigner-host-1":        "edge-0.example.com",
+	"fill-in-dnssigner-2":             "dnssigner-edge-1",
+	"fill-in-dnssigner-host-2":        "edge-1.example.com",
 	"fill-in-rpt-host-1":              "edge-0.example.com",
 	"fill-in-rpt-host-1-interface":    "eth0",
 	"fill-in-rpt-host-2":              "edge-1.example.com",
@@ -92,10 +81,8 @@ var sidecarBlockFilledPlaceholders = map[string]string{
 	"fill-in-searchsigner-host-2":     "edge-1.example.com",
 }
 
-// The dns edges' and the report host's synthetic names, as the placeholders fill in.
+// The report host's synthetic names, as the placeholders fill in.
 const (
-	sidecarBlockNs1Host  = "ns1.example.com"
-	sidecarBlockNs2Host  = "ns2.example.com"
 	sidecarBlockRptHost1 = "edge-0.example.com"
 	sidecarBlockRptHost2 = "edge-1.example.com"
 	// the two sending hosts
@@ -200,18 +187,20 @@ func applySidecarBlockFragments(t *testing.T) (*ServicesConfig, []string) {
 // grafana.yml, whose push-only replacement every new block mounts (QD-249), and anything named a key.
 var sidecarBlockForbiddenSecretRegex = regexp.MustCompile(`^(auth\.yml|jwt\.yml|grafana\.yml)$|signing|private|\.key$|\.pem$`)
 
-// The two private keys a block may mount, each by exactly the services named: the dns edges' current ZSK
-// (§12.6), and the platform listener's platform-mail certificate and key (§19.4, mx-4).
+// The two private keys a block may mount, each by exactly the services named: the current ZSK, by each edge
+// host's dns signer alone (§12.6's keys; owner decision 809), and the platform listener's platform-mail certificate
+// and key (§19.4, mx-4).
 var sidecarBlockPrivateKeyServices = map[string][]string{
-	"dns-zsk.private":   {"dnsedge-1", "dnsedge-2"},
+	"dns-zsk.private":   {"dnssigner-edge-0", "dnssigner-edge-1"},
 	"platform-mail.key": {"mxedge-platform"},
 	"platform-mail.pem": {"mxedge-platform"},
 }
 
-// The services the fragments add (§19.4's rows by milestone): evs and gkm at M2, sockets, dns, the two dns edges,
-// tlsedge and mxedge's platform listener at M5, mxedge's router at M7, smtpedge at M9, compute at M12 and
-// searchsigner at M13 (DESIGN-COMPUTE §14.2).
-var sidecarBlockAddedServices = []string{"compute", "dns", "dnsedge-1", "dnsedge-2", "evs", "gkm", "mxedge", "mxedge-platform", "searchsigner", "smtpedge", "sockets", "tlsedge"}
+// The services the fragments add (§19.4's rows by milestone): evs and gkm at M2, sockets, dns, each edge host's dns
+// signer, tlsedge and mxedge's platform listener at M5, mxedge's router at M7, smtpedge at M9, compute at M12 and
+// searchsigner at M13 (DESIGN-COMPUTE §14.2). dnsedge itself is no service: it runs in connect's blocks, which
+// connect-dnsedge.yml extends (owner decision 808).
+var sidecarBlockAddedServices = []string{"compute", "dns", "dnssigner-edge-0", "dnssigner-edge-1", "evs", "gkm", "mxedge", "mxedge-platform", "searchsigner", "smtpedge", "sockets", "tlsedge"}
 
 // The outbound mail edge, which runs with no lb front on its two sending hosts.
 const sidecarBlockSmtpEdge = SmtpEdgeService
@@ -222,12 +211,12 @@ const (
 	sidecarBlockSearchSignerPort = 9443
 )
 
-// The host-pinned dns edges, which run with no lb front.
-var sidecarBlockDnsEdges = []string{"dnsedge-1", "dnsedge-2"}
+// Each edge host's dns signer, as the placeholders fill in, by the one host it is pinned to (owner decision 809).
+var sidecarBlockDnsSignerHosts = map[string]string{"dnssigner-edge-0": "edge-0.example.com", "dnssigner-edge-1": "edge-1.example.com"}
 
 // The variables a block's binary reads its service urls from, each its flag's default (server's
-// sidecarhost.ServiceUrlFlag): api's base url, or a dns edge's dns API block's, and the sockets service's; and gkm's,
-// which api's route installs read from the environment themselves, taking no flag for it (sidecarhost.GkmUrlEnvName).
+// sidecarhost.ServiceUrlFlag): api's base url and the sockets service's; and gkm's, which api's route installs read
+// from the environment themselves, taking no flag for it (sidecarhost.GkmUrlEnvName).
 const (
 	sidecarBlockApiUrlEnvName     = "UR_API_URL"
 	sidecarBlockSocketsUrlEnvName = "UR_SOCKETS_URL"
@@ -242,9 +231,10 @@ const sidecarBlockGkmUrl = "https://gkm.${WARP_DOMAIN}"
 // reads gkm's url for §14.8's report key source, so api.yml and alt.yml give each the url.
 var sidecarBlockApiRouteBinaryServices = map[string]string{"alt": "alt", "api": "api"}
 
-// Each sidecar block's binary in server/cli and the services it runs as.
+// Each sidecar block's binary in server/cli that reads a service url, and the services it runs as. The signer reads
+// none, and dnsedge's feed url is connect's (TestConnectFragmentGivesDnsedgeItsMountsAndFeed).
 var sidecarBlockBinaryServices = map[string][]string{
-	"dns":      {"dns", "dnsedge-1", "dnsedge-2"},
+	"dns":      {"dns"},
 	"evs":      {"evs"},
 	"gkm":      {"gkm"},
 	"mxedge":   {"mxedge", "mxedge-platform"},
@@ -253,16 +243,14 @@ var sidecarBlockBinaryServices = map[string][]string{
 	"tlsedge":  {"tlsedge"},
 }
 
-// The service each url flag of a binary names: api's internal gate for -api_url, but for the dns edges the dns API
-// block's internal feed, the sockets service for -sockets_url, and gkm for a -gkm_url.
+// The service each url flag of a binary names: api's internal gate for -api_url, the sockets service for
+// -sockets_url, and gkm for a -gkm_url.
 func sidecarBlockUrlTarget(service string, flagName string) string {
 	switch {
 	case flagName == "sockets_url":
 		return "sockets"
 	case flagName == "gkm_url":
 		return "gkm"
-	case slices.Contains(sidecarBlockDnsEdges, service):
-		return "dns"
 	}
 	return "api"
 }
@@ -271,8 +259,6 @@ func sidecarBlockUrlTarget(service string, flagName string) string {
 // on the deployment's domain, which warpctl writes out when it renders the unit.
 var sidecarBlockServiceUrlEnvVars = map[string]map[string]string{
 	"dns":             {sidecarBlockApiUrlEnvName: "https://api.${WARP_DOMAIN}"},
-	"dnsedge-1":       {sidecarBlockApiUrlEnvName: "https://dns.${WARP_DOMAIN}"},
-	"dnsedge-2":       {sidecarBlockApiUrlEnvName: "https://dns.${WARP_DOMAIN}"},
 	"evs":             {sidecarBlockApiUrlEnvName: "https://api.${WARP_DOMAIN}"},
 	"gkm":             {sidecarBlockApiUrlEnvName: "https://api.${WARP_DOMAIN}"},
 	"mxedge":          {sidecarBlockApiUrlEnvName: "https://api.${WARP_DOMAIN}", sidecarBlockSocketsUrlEnvName: "https://sockets.${WARP_DOMAIN}"},
@@ -287,9 +273,10 @@ var sidecarBlockNamedServices = []string{"compute", "dns", "evs", "gkm", "socket
 
 // Each block §19.4 adds: only config mounted, user 65532, the scoped vault home and the service urls its binary
 // reads, sorted secrets with its own metrics push credential; an lb service with beta 1 and g1 99, GET /status on port 80 and path-only logs, named
-// on bringyour.com where §19.4 names it; a dns edge pinned to its one host, unexposed, with one block and warp's
-// persistent data volume for its snapshots; smtpedge pinned to its two sending hosts, unexposed, with one g1
-// block, and alone given cap_net_admin.
+// on bringyour.com where §19.4 names it; a dns signer pinned to its one host, unexposed, with one g1 block, W12's run
+// mount for its socket and the current ZSK as its one secret (§19.4's dns row: "signer: the current ZSK"), so no
+// metrics credential; smtpedge pinned to its two sending hosts, unexposed, with one g1 block, and alone given
+// cap_net_admin.
 func TestSidecarBlocksFollowTheNewBlockRules(t *testing.T) {
 	servicesConfig, added := applySidecarBlockFragments(t)
 	if !slices.Equal(added, sidecarBlockAddedServices) {
@@ -297,10 +284,10 @@ func TestSidecarBlocksFollowTheNewBlockRules(t *testing.T) {
 	}
 	for _, service := range added {
 		serviceConfig := servicesConfig.Versions[0].Services[service]
-		dnsEdge := slices.Contains(sidecarBlockDnsEdges, service)
+		_, dnsSigner := sidecarBlockDnsSignerHosts[service]
 		wantMount := map[string]string{"vault": "no", "config": "yes", "site": "no"}
-		if dnsEdge {
-			wantMount["data"] = "yes"
+		if dnsSigner {
+			wantMount[RunMount] = "yes"
 		}
 		if !mapsEqualStrings(serviceConfig.Mount, wantMount) {
 			t.Errorf("%s mounts %v, want %v", service, serviceConfig.Mount, wantMount)
@@ -318,7 +305,7 @@ func TestSidecarBlocksFollowTheNewBlockRules(t *testing.T) {
 		if !slices.IsSorted(serviceConfig.SecretFiles) || len(serviceConfig.SecretFiles) == 0 {
 			t.Errorf("%s's secret_files are %q", service, serviceConfig.SecretFiles)
 		}
-		if !slices.Contains(serviceConfig.SecretFiles, "grafana-push-"+service+".yml") {
+		if !dnsSigner && !slices.Contains(serviceConfig.SecretFiles, "grafana-push-"+service+".yml") {
 			t.Errorf("%s does not mount its own metrics push credential", service)
 		}
 		if serviceConfig.CapNetAdmin != (service == sidecarBlockSmtpEdge) {
@@ -342,9 +329,10 @@ func TestSidecarBlocksFollowTheNewBlockRules(t *testing.T) {
 			}
 			continue
 		}
-		if dnsEdge {
-			if serviceConfig.IsExposed() || len(serviceConfig.Hosts) != 1 || len(serviceConfig.Blocks) != 1 || serviceConfig.Blocks[0]["g1"] != 1 {
-				t.Errorf("%s is not one unexposed block on one host: %+v", service, serviceConfig)
+		if dnsSigner {
+			// TestDnsSignerBlocksRunOneToEachEdgeHost holds the rest of its row
+			if serviceConfig.IsExposed() || len(serviceConfig.Hosts) != 1 || len(serviceConfig.Blocks) != 1 || len(serviceConfig.Blocks[0]) != 1 || serviceConfig.Blocks[0]["g1"] != 1 {
+				t.Errorf("%s is not one unexposed g1 block on one host: %+v", service, serviceConfig)
 			}
 			continue
 		}
@@ -417,8 +405,8 @@ func TestNoSidecarBlockFragmentNamesASigningKey(t *testing.T) {
 	}
 }
 
-// The ZSK reaches the dns edges alone (§12.6) and the platform-mail key the platform listener alone (§19.4,
-// mx-4): no other block in the merged file mounts either, the router included.
+// The ZSK reaches the dns signers alone (§12.6's keys; owner decision 809) and the platform-mail key the platform
+// listener alone (§19.4, mx-4): no other block in the merged file mounts either, connect and the router included.
 func TestOnlyTheirOwnBlocksMountTheZskAndThePlatformMailKey(t *testing.T) {
 	servicesConfig, _ := applySidecarBlockFragments(t)
 	for secretFile, owners := range sidecarBlockPrivateKeyServices {
@@ -439,7 +427,7 @@ func TestOnlyTheirOwnBlocksMountTheZskAndThePlatformMailKey(t *testing.T) {
 // listener and compute the platform's pg.yml (§19.7; plan-SMTP-report-intake-home; DESIGN-COMPUTE §14.4); tlsedge and mxedge's router a restricted
 // role in a vault file of their own, pg-<service>.yml, which server's pool reads first (QD-029, QD-992), and so
 // smtpedge for smtp_* (§19.4's own credentials) and searchsigner for MG-S1, on a database of its own (DESIGN-COMPUTE
-// §14.4); evs, gkm, sockets and the dns edges none (owner decision 2, §9.8, I-12).
+// §14.4); evs, gkm, sockets and the dns signers none (owner decision 2, §9.8, I-12).
 func TestSidecarBlocksMountPostgresOnlyWhereTheyHoldIt(t *testing.T) {
 	servicesConfig, added := applySidecarBlockFragments(t)
 	want := map[string]string{
@@ -625,54 +613,126 @@ func TestTlsEdgeBlockTakesItsFourPorts(t *testing.T) {
 	}
 }
 
-// The dns edges (§19.5, D-OPS-15, W9): dnsedge-1 alone on ns1 and dnsedge-2 alone on ns2, each a transparent
-// interface where no lb runs, each owning UDP and TCP 53, and no other service placed on either host.
-func TestDnsEdgeBlocksRunOneToEachNs(t *testing.T) {
-	servicesConfig, added := applySidecarBlockFragments(t)
+// Each edge host's dns signer (§19.4's dns row, §19.5's W12, §19.11; owner decision 809): dnssigner-<host> on its
+// one host alone, with no lb front, no port beyond its status port, no public port and no lb mapping, W12's run mount
+// for its socket and config for dns.yml, no data volume, Redis or Postgres (I-12), and the current ZSK as its one
+// secret. Every host that runs connect, whose blocks run dnsedge, has its own signer.
+func TestDnsSignerBlocksRunOneToEachEdgeHost(t *testing.T) {
+	servicesConfig, _ := applySidecarBlockFragments(t)
 	version := servicesConfig.Versions[0]
-	for service, host := range map[string]string{"dnsedge-1": sidecarBlockNs1Host, "dnsedge-2": sidecarBlockNs2Host} {
-		serviceConfig := version.Services[service]
-		if !slices.Equal(serviceConfig.Hosts, []string{host}) || !slices.Equal(HostsForService(version, service), []string{host}) {
-			t.Errorf("%s runs on %q, placed on %q, want %s alone", service, serviceConfig.Hosts, HostsForService(version, service), host)
+	signerHosts := []string{}
+	for service, host := range sidecarBlockDnsSignerHosts {
+		signer := version.Services[service]
+		if signer == nil {
+			t.Fatalf("no %s service", service)
 		}
-		allExternalPorts := serviceConfig.AllExternalPorts()
-		if !slices.Equal(allExternalPorts["udp"], []int{53}) || !slices.Equal(allExternalPorts["tcp"], []int{53}) {
-			t.Errorf("%s owns %v, want udp and tcp 53", service, allExternalPorts)
+		if !IsDnsSignerService(service) || !MayMountRun(service) {
+			t.Errorf("%s is not named as a dns signer", service)
 		}
-		// warp's config-updater brings the edge its dns.yml and sidecar.yml
-		if !slices.Equal(version.HostServices[host], []string{"config-updater", service}) {
-			t.Errorf("%s runs %q", host, version.HostServices[host])
+		if !slices.Equal(signer.Hosts, []string{host}) || !slices.Equal(HostsForService(version, service), []string{host}) {
+			t.Errorf("%s runs on %q, placed on %q, want %s alone", service, signer.Hosts, HostsForService(version, service), host)
 		}
-		lbBlocks := version.Lb.Interfaces[host]
-		if len(lbBlocks) != 1 {
-			t.Fatalf("%s has interfaces %v", host, lbBlocks)
+		signerHosts = append(signerHosts, host)
+		if signer.IsExposed() || 0 < len(signer.ExposeAliases) || signer.LogUri || signer.InternalRoutes != nil || 0 < len(signer.PublicPorts) {
+			t.Errorf("%s is exposed or has an lb setting: %+v", service, signer)
 		}
-		for interfaceName, lbBlock := range lbBlocks {
-			if !lbBlock.Transparent {
-				t.Errorf("%s %s is not transparent, so an lb would front it", host, interfaceName)
+		if !slices.Equal(signer.HttpTcpPorts(), []int{80}) || 0 < len(signer.StreamTcpPorts()) || 0 < len(signer.StreamUdpPorts()) {
+			t.Errorf("%s takes ports beyond its status port: %+v", service, signer)
+		}
+		for portType, ports := range signer.AllExternalPorts() {
+			if 0 < len(ports) {
+				t.Errorf("%s owns public %s ports %v", service, portType, ports)
 			}
-			for _, address := range []string{lbBlock.Ipv4, lbBlock.Ipv6} {
-				if parsed, err := netip.ParseAddr(address); err != nil || !parsed.IsValid() {
-					t.Errorf("%s %s's address %q", host, interfaceName, address)
+		}
+		if want := []string{"dns-zsk.private"}; !slices.Equal(signer.SecretFiles, want) {
+			t.Errorf("%s mounts %q, want %q alone", service, signer.SecretFiles, want)
+		}
+		if !mapsEqualStrings(signer.EnvVars, map[string]string{"WARP_VAULT_HOME": "/srv/warp/secrets"}) {
+			t.Errorf("%s's environment is %v", service, signer.EnvVars)
+		}
+	}
+	if version.Lb != nil {
+		for portType, portServices := range version.Lb.AllPortServices() {
+			for port, service := range portServices {
+				if IsDnsSignerService(service) {
+					t.Errorf("the lb maps %s %d to %s", portType, port, service)
 				}
 			}
 		}
-		if !slices.Contains(serviceConfig.SecretFiles, "internal-"+service+".yml") {
-			t.Errorf("%s does not mount its own bearer", service)
-		}
-		if slices.Contains(serviceConfig.SecretFiles, "redis.yml") {
-			t.Errorf("%s mounts redis.yml, and an edge holds no Redis handle (I-12)", service)
+	}
+	sort.Strings(signerHosts)
+	if connectHosts := HostsForService(version, ConnectService); !slices.Equal(connectHosts, signerHosts) {
+		t.Errorf("connect runs on %q and the signers on %q: each host that runs dnsedge needs its own signer", connectHosts, signerHosts)
+	}
+	// only connect and the signers mount the run directory
+	for service, serviceConfig := range version.Services {
+		if serviceConfig.Mount[RunMount] == "yes" && service != ConnectService && !IsDnsSignerService(service) {
+			t.Errorf("%s mounts the run directory", service)
 		}
 	}
-	for _, service := range append(slices.Clone(added), "api", "mmm", "taskworker", "web", "app", "mcp") {
-		if slices.Contains(sidecarBlockDnsEdges, service) {
-			continue
-		}
-		for _, host := range HostsForService(version, service) {
-			if host == sidecarBlockNs1Host || host == sidecarBlockNs2Host {
-				t.Errorf("%s is placed on the dns edge %s", service, host)
-			}
-		}
+}
+
+// dnsedge in connect's blocks (§12.6's dnsedge block, §19.5's W12; owner decisions 808 to 810; QD-1458's ninth and
+// thirteenth answers): connect-dnsedge.yml gives connect W12's run mount for its host's signer, warp's data volume
+// for each block's snapshot, and the dns API block's feed url, https://dns.${WARP_DOMAIN}, and changes nothing else
+// of connect's block, which keeps its whole-vault mount and names no secret file, so no ZSK. Where server sits
+// beside this checkout, the url's variable is the one server's connect reads, from sidecarhost.DnsUrlEnvName, and
+// the bearer connect reads from its vault is the edge class's one file.
+func TestConnectFragmentGivesDnsedgeItsMountsAndFeed(t *testing.T) {
+	servicesConfig, _ := applySidecarBlockFragments(t)
+	connect := servicesConfig.Versions[0].Services[ConnectService]
+	base := mustParseServicesConfig(t, fragmentBaseYaml).Versions[0].Services[ConnectService]
+	if connect == nil || base == nil {
+		t.Fatal("no connect service")
+	}
+	if !mapsEqualStrings(connect.Mount, map[string]string{"data": "yes", RunMount: "yes"}) {
+		t.Errorf("connect mounts %v, want the data volume and the run directory, its vault, config and site as they were", connect.Mount)
+	}
+	if want := map[string]string{"UR_DNS_URL": "https://dns.${WARP_DOMAIN}"}; !mapsEqualStrings(connect.EnvVars, want) {
+		t.Errorf("connect's env_vars are %v, want %v", connect.EnvVars, want)
+	}
+	if 0 < len(connect.SecretFiles) {
+		t.Errorf("connect mounts %q", connect.SecretFiles)
+	}
+	unchanged := *connect
+	unchanged.Mount = base.Mount
+	unchanged.EnvVars = base.EnvVars
+	if !reflect.DeepEqual(unchanged, *base) {
+		t.Errorf("connect-dnsedge.yml changes more of connect than its mounts and url: %+v, was %+v", *connect, *base)
+	}
+	fragment := sidecarBlockFragments(t)["connect-dnsedge.yml"]
+	if fragment == nil {
+		t.Fatal("no connect-dnsedge.yml")
+	}
+	var fragmentVersion ServicesConfigVersion
+	if err := fragment.version.Decode(&fragmentVersion); err != nil {
+		t.Fatal(err)
+	}
+	if fragmentVersion.Lb != nil || len(fragmentVersion.HostServices) != 0 || len(fragmentVersion.Services) != 1 || 0 < len(fragment.domains) || 0 < len(fragment.noFrameOptions) || 0 < len(fragment.dnsUnproxied) {
+		t.Errorf("connect-dnsedge.yml adds more than connect's mounts and url: %+v", fragmentVersion)
+	}
+
+	serverRoot := filepath.Join("..", "..", "server")
+	urlSource, err := os.ReadFile(filepath.Join(serverRoot, "sidecarhost", "service_url.go"))
+	if err != nil {
+		t.Skipf("server is not beside this checkout: %v", err)
+	}
+	if !regexp.MustCompile(`(?m)^\s*DnsUrlEnvName = "UR_DNS_URL"$`).Match(urlSource) {
+		t.Error("server's sidecarhost names no DnsUrlEnvName of UR_DNS_URL")
+	}
+	connectSource, err := os.ReadFile(filepath.Join(serverRoot, "connect", "dnsedge.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(connectSource), "os.Getenv(sidecarhost.DnsUrlEnvName)") {
+		t.Error("server's connect does not read its feed url from sidecarhost.DnsUrlEnvName")
+	}
+	hostSource, err := os.ReadFile(filepath.Join(serverRoot, "dnshost", "host.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^\s*HostCredentialFileName = "internal-dnsedge\.yml"$`).Match(hostSource) {
+		t.Error("server's dnshost names no edge class bearer of internal-dnsedge.yml")
 	}
 }
 
@@ -760,7 +820,7 @@ func TestSmtpEdgeBlockCarriesItsRow(t *testing.T) {
 
 // A fragment holding a fill-in- placeholder parses, so it is checked here filled in, and applied unfilled it is
 // refused with the placeholder's line named, before anything is merged: api.yml's and dns.yml's internal route
-// sources, the site's ranges and the off-site monitor's address, dnsedge.yml's production hosts and addresses,
+// sources, the site's ranges and the off-site monitor's address, dnssigner.yml's signer services and their hosts,
 // mxedge-platform.yml's report host interfaces and smtpedge.yml's two sending hosts wait for the owner, and no
 // other fragment holds one.
 func TestFragmentsWithPlaceholdersAreRefusedUnfilled(t *testing.T) {
@@ -790,7 +850,7 @@ func TestFragmentsWithPlaceholdersAreRefusedUnfilled(t *testing.T) {
 		}
 	}
 	sort.Strings(holding)
-	if want := []string{"api.yml", "dns.yml", "dnsedge.yml", "mxedge-platform.yml", "searchsigner.yml", "smtpedge.yml"}; !slices.Equal(holding, want) {
+	if want := []string{"api.yml", "dns.yml", "dnssigner.yml", "mxedge-platform.yml", "searchsigner.yml", "smtpedge.yml"}; !slices.Equal(holding, want) {
 		t.Errorf("the fragments holding placeholders are %q, want %q", holding, want)
 	}
 }
@@ -1134,11 +1194,13 @@ func TestXUrRefKeysReachTheEdgeAndThePlatformListenerAlone(t *testing.T) {
 }
 
 // Every secret file a new block mounts is one xops makes readable to uid 65532, or the block cannot
-// read it (plan-OPS-small-readings #4): playbook-edges.yml's edges play lists exactly the lb blocks' files,
-// and the dns edges' own list, in group_vars/dns_edges.yml, gives each dns edge exactly its block's files, so
-// the ZSK reaches the dns edges and no lb host (§12.6; OPS-M5-04). The search signer runs on hosts of its own, so its
-// files are no lb host's to restrict: its hosts' setup, with its files 65532:65532 mode 0400, is the owner's
-// (xops/main/ansible/COMPUTE-OPERATIONS.md, DESIGN-COMPUTE §14.10).
+// read it (plan-OPS-small-readings #4): playbook-edges.yml's edges play lists exactly the lb blocks' files in the
+// vault, and the dns signers' own list, group_vars/edges.yml's dns_signer_scoped_secrets, is exactly each signer's
+// files, which the play installs in the signer-only home, WARP_HOME/vault-signer, where warp resolves a signer's
+// secret files, so the ZSK is in no host's WARP_HOME/vault and no whole-vault mount reaches it (§12.6's keys; owner
+// decision 809). The search signer runs on hosts of its own, so its files are no lb host's to restrict: its hosts'
+// setup, with its files 65532:65532 mode 0400, is the owner's (xops/main/ansible/COMPUTE-OPERATIONS.md,
+// DESIGN-COMPUTE §14.10).
 func TestEdgesPlaybookRestrictsEveryNewBlockSecret(t *testing.T) {
 	ansibleRoot := filepath.Join("..", "..", "xops", "main", "ansible")
 	playbook, err := os.ReadFile(filepath.Join(ansibleRoot, "playbook-edges.yml"))
@@ -1148,7 +1210,7 @@ func TestEdgesPlaybookRestrictsEveryNewBlockSecret(t *testing.T) {
 	servicesConfig, added := applySidecarBlockFragments(t)
 	want := []string{}
 	for _, service := range added {
-		if slices.Contains(sidecarBlockDnsEdges, service) || service == sidecarBlockSearchSigner {
+		if IsDnsSignerService(service) || service == sidecarBlockSearchSigner {
 			continue
 		}
 		for _, secretFile := range servicesConfig.Versions[0].Services[service].SecretFiles {
@@ -1173,19 +1235,23 @@ func TestEdgesPlaybookRestrictsEveryNewBlockSecret(t *testing.T) {
 	if got := listed(playbook, `(?s)- name: Find the sidecar blocks' scoped secrets\n.*?loop:\n((?:\s+- [^\n]+\n)+)`); !slices.Equal(got, want) {
 		t.Errorf("playbook-edges.yml restricts %q, the lb blocks mount %q", got, want)
 	}
-	groupVars, err := os.ReadFile(filepath.Join(ansibleRoot, "group_vars", "dns_edges.yml"))
+	groupVars, err := os.ReadFile(filepath.Join(ansibleRoot, "group_vars", "edges.yml"))
 	if err != nil {
-		t.Fatalf("xops has no dns edges' group vars: %v", err)
+		t.Fatalf("xops has no edges' group vars: %v", err)
 	}
-	dnsEdgeSecrets := listed(groupVars, `(?s)\ndns_edge_scoped_secrets:\n((?:\s+- [^\n]+\n)+)`)
-	for _, service := range sidecarBlockDnsEdges {
-		got := []string{}
-		for _, secretFile := range dnsEdgeSecrets {
-			got = append(got, strings.ReplaceAll(secretFile, "{{ dns_edge_service }}", service))
+	signerSecrets := listed(groupVars, `(?s)\ndns_signer_scoped_secrets:\n((?:\s+- [^\n]+\n)+)`)
+	for service := range sidecarBlockDnsSignerHosts {
+		if blockSecrets := servicesConfig.Versions[0].Services[service].SecretFiles; !slices.Equal(signerSecrets, blockSecrets) {
+			t.Errorf("%s's host is given %q in its signer home, its block mounts %q", service, signerSecrets, blockSecrets)
 		}
-		if blockSecrets := servicesConfig.Versions[0].Services[service].SecretFiles; !slices.Equal(got, blockSecrets) {
-			t.Errorf("%s's host is given %q, its block mounts %q", service, got, blockSecrets)
+	}
+	for _, secretFile := range want {
+		if !MayMountSecretFile("", secretFile) {
+			t.Errorf("the lb blocks' files, which every host's WARP_HOME/vault holds, take %s", secretFile)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(ansibleRoot, "group_vars", "dns_edges.yml")); err == nil {
+		t.Error("xops keeps the retired dns edges' group vars")
 	}
 }
 
@@ -1463,9 +1529,6 @@ func TestInternalRoutesKeepTheGateAndTheDnsFeedToTheSite(t *testing.T) {
 	}
 	// the base's lb hosts, which the blocks reach api from, are on the site's ranges
 	for host, lbBlocks := range servicesConfig.Versions[0].Lb.Interfaces {
-		if host == sidecarBlockNs1Host || host == sidecarBlockNs2Host {
-			continue
-		}
 		for interfaceName, lbBlock := range lbBlocks {
 			for _, address := range []string{lbBlock.Ipv4, lbBlock.Ipv6} {
 				inside := slices.ContainsFunc(servicesConfig.Versions[0].Services["api"].GetInternalRouteAllowSubnets(), func(prefix netip.Prefix) bool {

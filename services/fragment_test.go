@@ -16,7 +16,8 @@ import (
 // mcp and app, which sort after evs and gkm, so merging a new service into that version, instead of
 // adding one above it, would hand mcp's and app's ports to the newcomer. It keeps anchors and a merge key
 // in the top version and aliases in the one under it, as a hand-kept file does. api allows a web origin
-// and mmm, the static sites' service, serves a name of its own, as the real file's do.
+// and mmm, the static sites' service, serves a name of its own, as the real file's do. connect is the
+// platform's, so a fragment extends its block (connect-dnsedge.yml) rather than adding one.
 const fragmentBaseYaml = `# the synthetic vault's services.yml
 domain: example.com
 domains:
@@ -58,6 +59,10 @@ versions:
             blocks: &blocks
                 - beta: 1
                 - g1: 99
+        connect: &connect
+            ports:
+                - 80
+            blocks: *blocks
         mcp:
             ports:
                 - 80
@@ -101,6 +106,7 @@ versions:
     lb: *lb
     services:
         api: *api
+        connect: *connect
         mmm: *mmm
         taskworker: *taskworker
         web: *web
@@ -715,9 +721,9 @@ func TestApplyFragmentRefusesAChangeOrAReuse(t *testing.T) {
 			want:     "cannot unmarshal",
 		},
 		{
-			// the base fits 7100-7163, so only the merged file runs out
+			// the base fits 7100-7171, connect's blocks among it, so only the merged file runs out
 			label:    "internal ports past the range",
-			base:     strings.ReplaceAll(fragmentBaseYaml, "internal_ports: 7100-7999", "internal_ports: 7100-7167"),
+			base:     strings.ReplaceAll(fragmentBaseYaml, "internal_ports: 7100-7999", "internal_ports: 7100-7175"),
 			fragment: fragmentEvsYaml,
 			want:     "the merged file's ports: No more internal ports",
 		},

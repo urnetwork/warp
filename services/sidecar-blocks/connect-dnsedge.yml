@@ -1,0 +1,28 @@
+# dnsedge in connect's blocks (§12.6's dnsedge block and Placement, §19.4's dns row, §19.5's dns edges and W12;
+# owner decisions 808 to 810; QD-1458's eighth, ninth and thirteenth answers): what connect's block needs for the
+# zone's edge role, which runs in every connect block on every edge behind WhoDis's decoder once sidecar.yml's dnsedge
+# switch reads on as the block starts (server/connect/dnsedge.go). Off, as config/<env>/sidecar.yml ships it, nothing
+# of dnsedge runs, and these mounts and the url go unread.
+#
+#   - mount.run: W12's run directory, which holds the host's dns signer's socket (dnssigner.yml): connect signs every
+#     fresh answer through it and never holds the ZSK, refusing to start dnsedge where dns.yml names no signer.socket.
+#   - mount.data: warp's persistent data volume, shared by connect's blocks on a host and kept across redeploys, where
+#     each block keeps its local snapshot at $WARP_DATA/dnsedge/<WARP_BLOCK> under a lock of its own, so a restarted
+#     block answers from it at once.
+#   - UR_DNS_URL: the dns API block's internal feed, https://dns.${WARP_DOMAIN}, which warpctl writes out with the
+#     env's own domain when it renders the unit, the lb letting only the site's sources under /dns/internal/
+#     (dns.yml).
+#
+# connect keeps its whole-vault mount, from which it reads the edge class's one bearer, internal-dnsedge.yml (owner
+# decision 810), drawn by the owner with sidecarctl and moved into the vault, so this fragment names no secret file.
+# The vault copy on every edge host leaves out every dns-zsk* file (xops/main/ansible/playbook-edges.yml), and warp
+# refuses one in connect's secret_files, so connect's mounts never hold the ZSK. sidecar-blocks/README.md says how a
+# fragment reaches services.yml; apply it with dnssigner.yml, after the signers' hosts are set up.
+version:
+    services:
+        connect:
+            mount:
+                data: yes
+                run: yes
+            env_vars:
+                UR_DNS_URL: "https://dns.${WARP_DOMAIN}"

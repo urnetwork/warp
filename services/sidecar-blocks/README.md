@@ -15,7 +15,8 @@ which runs the same merge on the real file.
 | `mmm.yml` | W10's `recurd.dev` and `www.recurd.dev`, which mmm forwards to https://ur.io/recurd, and the key origin `sidecar.ur.io`, as mmm's names; `recurd.dev` in `domains`; `sidecar.ur.io` in the dns block's `unproxied` and in `no_frame_options` | M4 |
 | `sockets.yml` | the sockets service, `sockets.bringyour.com`, with W2's per-address zones for registration and Find | M5 |
 | `dns.yml` | the dns API, `dns.bringyour.com`, holding Postgres and Redis, the DNSKEY windows, a read-only core API projection credential, vault's `services.yml`, and `internal_routes` keeping `/dns/internal/` to the site's ranges and the off-site monitor (W8) | M5 |
-| `dnsedge.yml` | the two dns edges, `dnsedge-1` on ns1 and `dnsedge-2` on ns2, each a transparent interface of its own host, UDP and TCP 53, and the ZSK | M5 |
+| `dnssigner.yml` | each edge host's dns signer, `dnssigner-<host>`, unexposed and pinned to its host, one g1 block, W12's run mount for its socket, and the current ZSK, resolved from the signer-only home (owner decision 809) | M5 |
+| `connect-dnsedge.yml` | what connect's blocks need for `dnsedge`, the zone's edge role inside them (owner decision 808): W12's run mount for the host's signer, the data volume for each block's snapshot, and the dns API's feed url, `UR_DNS_URL` | M5 |
 | `tlsedge.yml` | tlsedge on every lb host, its four stream ports, and 8443, 8883 and 5671 unsplit on every interface (W7) | M5 |
 | `mxedge-platform.yml` | mxedge's platform listener on `rpt.bringyour.com`'s two hosts, TCP 25 on their two interfaces (W4), the platform-mail key, and its own gate bearer for role mail's notices and the report intake's seal keys, `internal-gate-mxedge-platform.yml` | M5 |
 | `alt.yml` | gkm's url, `UR_GKM_URL`, in alt's environment, as in api's, since alt runs api's installs; nothing else of alt's block, and only in an env that runs alt | M5 |
@@ -40,10 +41,11 @@ argument:
 
 - `UR_API_URL: "https://api.${WARP_DOMAIN}"`, api's internal gate, for dns (signed projection reads), evs and gkm (their Quota), sockets (the
   projection and the over-limit list), tlsedge, mxedge's router and smtpedge (their Quota and edge clients) and the
-  platform listener (role mail's notices and the report intake's seal keys); each dns edge's is
-  `"https://dns.${WARP_DOMAIN}"`, the dns API block's internal feed;
+  platform listener (role mail's notices and the report intake's seal keys);
 - `UR_SOCKETS_URL: "https://sockets.${WARP_DOMAIN}"` for tlsedge's and the router's Finds and smtpedge's
   registration;
+- `UR_DNS_URL: "https://dns.${WARP_DOMAIN}"`, the dns API block's internal feed, for connect, whose blocks run
+  `dnsedge` (server's `connect/dnsedge.go` reads it as `sidecarhost.DnsUrlEnvName`), from `connect-dnsedge.yml`;
 - `UR_GKM_URL: "https://gkm.${WARP_DOMAIN}"`, gkm's drop-key route, for api, whose report key source reads each
   network's seal key there for the platform listener (server's `controller.SmtpReportKeySource`, read by api's
   projection install as `sidecarhost.GkmUrlEnvName`), and for alt, which runs the same installs
@@ -104,7 +106,9 @@ A value only the owner knows, a production host's name, interface, router, route
 is written in a fragment's version as a placeholder beginning `fill-in-`, as a key or as a value.
 `sidecar_blocks_test.go` fills each with a synthetic value before it checks the fragment, and `apply-fragment`
 refuses a fragment that still holds one, naming its line, so the owner fills every one in first. `api.yml`,
-`dns.yml`, `dnsedge.yml`, `mxedge-platform.yml`, `searchsigner.yml` and `smtpedge.yml` hold them.
+`dns.yml`, `dnssigner.yml`, `mxedge-platform.yml`, `searchsigner.yml` and `smtpedge.yml` hold them. A signer's
+service name, `dnssigner-<host>`, carries its host's name, so it is a placeholder key, filled in as `dnssigner-` and
+the host's short name.
 
 The merged file must pass every check warp's loader makes, everything outside its versions must decode as before
 but for these additions, and warp's allocator must give every port block the file already had exactly the ports
@@ -122,7 +126,10 @@ Every new block follows §19.4 and D-OPS-1:
   `UR_SOCKETS_URL` (above);
 - sorted `secret_files`, naming only the block's own secrets: its audience's public JWKS (`oauth-jwks-svc.json`),
   never a signing key (`auth.yml`, `jwt.yml`) and never `grafana.yml`, whose push-only replacement is
-  `grafana-push-<service>.yml` (QD-249);
+  `grafana-push-<service>.yml` (QD-249); a dns signer mounts the current ZSK alone (§19.4's dns row), since its
+  secrets come from the signer-only home, which holds nothing else;
+- `mount: {run: yes}`, W12's run directory, on connect and the dns signers alone, which warp grants to them and
+  refuses every other service, in its loader and again at run;
 - `log_uri: true` on every lb service, so the lb logs its paths and never its query strings (W8);
 - `cap_net_admin: true` on smtpedge alone, which warp grants to it and proxy and refuses every other service, in
   its loader and again at run (plan-OPS-small-readings #14); its image sets the capability on the binary, since the
@@ -132,8 +139,9 @@ Every new block follows §19.4 and D-OPS-1:
   (`pg-tlsedge.yml`, `pg-mxedge.yml`, QD-029), which server's pool reads in place of `pg.yml` (QD-992), each a
   role the owner makes with QD-029's grants alone; smtpedge the same way, `pg-smtpedge.yml`, a role for `smtp_*`,
   the halt rule's reads and the abuse gate's;
-- the ZSK (`dns-zsk.private`) on the two dns edges alone, and the platform-mail certificate and key
-  (`platform-mail.pem`, `platform-mail.key`) on the platform listener alone (§12.6, §19.4, mx-4); never `auth.yml`,
+- the ZSK (`dns-zsk.private`) on each edge host's dns signer alone, which warp resolves from the signer-only home,
+  `WARP_HOME/vault-signer`, never the vault, and refuses for any other service; and the platform-mail certificate and
+  key (`platform-mail.pem`, `platform-mail.key`) on the platform listener alone (§12.6, §19.4, mx-4); never `auth.yml`,
   which holds the issuer's signing keys: sockets verifies its callers' service tokens with `oauth-jwks-svc.json`, as
   evs, gkm and dns do (QD-1029).
 
@@ -197,16 +205,19 @@ sidecarctl services apply-fragment <env> warp/services/sidecar-blocks/evs.yml wa
 M5's fragments go in the same way, `mxedge-platform.yml` before M7's `mxedge.yml`, since the router's lb-wide TCP 25
 leaves only the interfaces that already name the platform listener to it. Before applying them:
 
-- **The dns edges.** Fill in `dnsedge.yml` with ns1's and ns2's host names, their transparent interfaces, the
-  routers and router ports they are plugged into, their docker networks and their addresses on gateway-1's and
-  gateway-2's HE blocks, and set up the hosts (xops/main/ansible/DNS-EDGES.md). Their files are not on the lb
-  hosts: the dns edges play copies each host its own.
+- **The dns signers and connect.** Fill in `dnssigner.yml` with one block for each edge host whose connect blocks
+  run `dnsedge`, its name `dnssigner-<host>` and its host the services.yml host, and apply it with
+  `connect-dnsedge.yml` (xops/main/ansible/DNS-EDGES.md). A host whose `host_services` lists its services must list
+  its signer too, by hand, since the merge refuses to change a list. The ZSK is not in any host's vault: the edges
+  playbook installs it in each edge's signer-only home. If `dnsedge-1` or `dnsedge-2` were ever applied, remove them
+  from every version of the file by hand, since a fragment only adds and warp's loader refuses a ZSK file outside a
+  signer in any version.
 - **The report host.** Fill in `mxedge-platform.yml` with the two hosts that carry `rpt.bringyour.com`'s two
   interfaces (W11, OPS-M5-02) and those interfaces' names.
 - **The vault files.** sockets: `socket-ticket-keys.yml` (§9.8; QD-902's `sidecarctl sockets ticket-keygen`, not
   built yet, writes it), `internal-gate-sockets.yml`, `oauth-jwks-svc.json` and `file-clusters-sockets.yml` (its
   MinIO user on the first metadata cluster, reading rev/ alone, which xops/main/ansible/FILE-CLUSTERS.md's playbook
-  makes); dns: `internal-gate-dns.yml` for signed projection reads, `internal-verify.yml` with the dns edges' and monitors' bearer digests, and
+  makes); dns: `internal-gate-dns.yml` for signed projection reads, `internal-verify.yml` with the edge class's and monitors' bearer digests, and
   `dns-key-windows-ur.network.json` from the first key ceremony; tlsedge and the router:
   `internal-gate-tlsedge.yml`, `internal-gate-mxedge.yml` and `internal-gate-edge.yml` (QD-812); the platform
   listener: `platform-mail.pem`, `platform-mail.key` and its own `internal-gate-mxedge-platform.yml` (QD-1121),
