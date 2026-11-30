@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// clientEventsSeries is one api process's urnetwork_onboarding_client_events_total
-// series for a platform, name and outcome.
+// One api process's urnetwork_onboarding_client_events_total series for a
+// platform, name, outcome and reason.
 func clientEventsSeries(instance string, platform string, name string, outcome string, reason string) string {
 	return fmt.Sprintf(
 		`urnetwork_onboarding_client_events_total{env="main",service="api",block="g1",host="h1",instance=%q,job="api",platform=%q,name=%q,outcome=%q,reason=%q}`,
