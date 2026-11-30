@@ -103,9 +103,12 @@ type RunWorker struct {
 	siteMountMode   string
 	dockerMountMode string
 	dataMountMode   string
-	capNetAdmin     bool
-	containerUser   string
-	secretFiles     []string
+	// W12's run directory (sidecar DESIGN §19.5), the dns signer's socket: the
+	// signers and connect alone (services.MayMountRun)
+	runMountMode  string
+	capNetAdmin   bool
+	containerUser string
+	secretFiles   []string
 
 	statusMode   string
 	statusPrefix string
@@ -229,6 +232,45 @@ func scopedSecretMountArgs(vaultHome string, env string, secretFiles []string) (
 		)
 	}
 	return args, nil
+}
+
+// The scoped secret mounts of a service's block. A dns signer's resolve from the
+// signer-only home, outside the vault tree, and every other service's from the vault
+// home (sidecar DESIGN §12.6's keys, owner decision 809), so the current ZSK reaches
+// no whole-vault mount. A ZSK file named by any service but a signer is refused, the
+// loader's rule again for a unit written by hand or left from an older config.
+func serviceSecretMountArgs(warpSettings *WarpSettings, env string, service string, secretFiles []string) ([]string, error) {
+	for _, secretFile := range secretFiles {
+		if !services.MayMountSecretFile(service, secretFile) {
+			return nil, fmt.Errorf("service %q cannot mount the zone's signing key file %q", service, secretFile)
+		}
+	}
+	secretHome := warpSettings.RequireVaultHome()
+	if services.IsDnsSignerService(service) {
+		secretHome = warpSettings.RequireSignerVaultHome()
+	}
+	return scopedSecretMountArgs(secretHome, env, secretFiles)
+}
+
+// The run mount of a service's block (sidecar DESIGN §19.5's W12): the host's run
+// directory at target, where the dns signer binds its socket and connect's blocks
+// reach it. Read-write, since the signer makes its socket there. Only a service
+// services.MayMountRun names gets it, the loader's rule again for a hand-written unit.
+func runMountArgs(warpSettings *WarpSettings, service string, runMountMode string, target string) ([]string, error) {
+	switch runMountMode {
+	case "", MOUNT_MODE_NO:
+		return []string{}, nil
+	case MOUNT_MODE_YES:
+	default:
+		return nil, fmt.Errorf("run mount mode must be one of: %s, %s", MOUNT_MODE_YES, MOUNT_MODE_NO)
+	}
+	if !services.MayMountRun(service) {
+		return nil, fmt.Errorf("service %q cannot mount the run directory; only %s and the dns signers may", service, services.ConnectService)
+	}
+	return []string{
+		"--mount",
+		fmt.Sprintf("type=bind,source=%s,target=%s", warpSettings.RequireRunHome(), target),
+	}, nil
 }
 
 // containerLogArgs selects host-managed journal collection and a parseable,
@@ -2164,6 +2206,7 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 	configMount := "/srv/warp/config"
 	siteMount := "/srv/warp/site"
 	dataMount := "/srv/warp/data"
+	runMount := "/srv/warp/run"
 
 	containerName := fmt.Sprintf(
 		"%s-%s-%s-%s-%d",
@@ -2305,12 +2348,18 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		}...)
 	}
 
-	secretMountArgs, err := scopedSecretMountArgs(self.warpState.warpSettings.RequireVaultHome(), self.env, self.secretFiles)
+	secretMountArgs, err := serviceSecretMountArgs(self.warpState.warpSettings, self.env, self.service, self.secretFiles)
 	if err != nil {
 		return "", err
 	}
 	args = append(args, secretMountArgs...)
 	args = append(args, lbAltArgs...)
+
+	runMountArgs, err := runMountArgs(self.warpState.warpSettings, self.service, self.runMountMode, runMount)
+	if err != nil {
+		return "", err
+	}
+	args = append(args, runMountArgs...)
 
 	switch self.dataMountMode {
 	case MOUNT_MODE_YES:
@@ -2399,6 +2448,9 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 	}
 	if self.dataMountMode != MOUNT_MODE_NO {
 		env["WARP_DATA"] = dataMount
+	}
+	if self.runMountMode == MOUNT_MODE_YES {
+		env["WARP_RUN"] = runMount
 	}
 	// add the user env vars
 	for key, value := range self.envVars {

@@ -886,6 +886,50 @@ func MayRequestCapNetAdmin(service string) bool {
 	return slices.Contains(capNetAdminServices, service)
 }
 
+// The connect service's name: the lb_alt front, whose blocks run the zone's edge
+// role, dnsedge, and sign through their host's dns signer (sidecar DESIGN §12.6,
+// owner decisions 808 and 809).
+const ConnectService = lbAltConnectService
+
+// The prefix of each edge host's dns signer service, dnssigner-<host> (sidecar
+// DESIGN §19.4's dns row, §19.11; owner decision 809): one host-pinned service a
+// host, so a release deploys the signers one host at a time.
+const DnsSignerServicePrefix = "dnssigner-"
+
+// The prefix of the zone's signing key files, the current ZSK (dns-zsk.private)
+// and any other of its kin, which a dns signer alone mounts (sidecar DESIGN
+// §12.6's keys; owner decision 809).
+const DnsZskSecretFilePrefix = "dns-zsk"
+
+// The mount key of the run directory (sidecar DESIGN §19.5's W12): one host
+// directory beside vault, config, site, docker and data, which holds the dns
+// signer's socket.
+const RunMount = "run"
+
+// Whether a service is an edge host's dns signer: dnssigner-<host>, with a host.
+func IsDnsSignerService(service string) bool {
+	host, ok := strings.CutPrefix(service, DnsSignerServicePrefix)
+	return ok && host != ""
+}
+
+// Whether a service may mount the run directory: the dns signers, which bind their
+// socket there, and connect, whose blocks sign through it. Every other service is
+// refused it, by the loader and again by `warpctl service run`.
+func MayMountRun(service string) bool {
+	return service == ConnectService || IsDnsSignerService(service)
+}
+
+// Whether a service may mount a secret file: a ZSK file reaches a dns signer alone,
+// whose scoped secrets resolve from the signer-only home outside the vault tree.
+// Every other file any service may name. The loader refuses the rest, and
+// `warpctl service run` refuses it again.
+func MayMountSecretFile(service string, secretFile string) bool {
+	if strings.HasPrefix(secretFile, DnsZskSecretFilePrefix) {
+		return IsDnsSignerService(service)
+	}
+	return true
+}
+
 // The ports the tls edge takes (owner decisions 34, 121; R-TLS-9): 443
 // through the split, the rest unsplit as tcp_stream_port_services.
 var TlsEdgePorts = []int{443, 5671, 8443, 8883}

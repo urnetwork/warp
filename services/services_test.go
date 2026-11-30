@@ -139,6 +139,93 @@ versions:
 	}
 }
 
+// W12's run directory, the dns signer's socket (sidecar DESIGN §19.5): connect and
+// each edge host's dns signer, dnssigner-<host>, may mount it, and no other service.
+func TestLoadServicesConfigAllowsTheRunMountToConnectAndTheSignersAlone(t *testing.T) {
+	servicesConfig, err := loadInlineServicesConfig(t, `
+versions:
+  - services:
+      connect:
+        mount:
+          run: yes
+          data: yes
+      dnssigner-edge-0:
+        exposed: false
+        hosts:
+          - edge-0.example.com
+        mount:
+          vault: no
+          run: yes
+        secret_files:
+          - dns-zsk.private
+      evs:
+        mount:
+          run: no
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := servicesConfig.Versions[0]
+	if version.Services["connect"].Mount[RunMount] != "yes" || version.Services["dnssigner-edge-0"].Mount[RunMount] != "yes" {
+		t.Errorf("the run mounts read %v and %v", version.Services["connect"].Mount, version.Services["dnssigner-edge-0"].Mount)
+	}
+	for _, service := range []string{"evs", "dns", "dnsedge-1", "dnssigner", "dnssigner-", "connect-alt", "api"} {
+		err := loadInlineServices(t, "\nversions:\n  - services:\n      "+service+":\n        mount:\n          run: yes\n")
+		if err == nil || !strings.Contains(err.Error(), "run mount") {
+			t.Errorf("%s mounted the run directory: %v", service, err)
+		}
+	}
+	if err := loadInlineServices(t, "\nversions:\n  - services:\n      connect:\n        mount:\n          run: root\n"); err == nil || !strings.Contains(err.Error(), "yes or no") {
+		t.Errorf("a run mode other than yes or no loaded: %v", err)
+	}
+}
+
+// The zone's signing key (dns-zsk*) reaches a dns signer alone (sidecar DESIGN
+// §12.6's keys; owner decision 809): any other service naming one is refused, in
+// any version of the file, the dns API and connect included.
+func TestLoadServicesConfigKeepsTheZskToTheSigners(t *testing.T) {
+	for _, service := range []string{"connect", "dns", "dnsedge-1", "dnssigner", "evs"} {
+		for _, secretFile := range []string{"dns-zsk.private", "dns-zsk-standby.private"} {
+			err := loadInlineServices(t, "\nversions:\n  - services:\n      "+service+":\n        secret_files:\n          - "+secretFile+"\n")
+			if err == nil || !strings.Contains(err.Error(), "signing key") {
+				t.Errorf("%s mounted %s: %v", service, secretFile, err)
+			}
+		}
+	}
+	// an older version is held to it too
+	err := loadInlineServices(t, `
+versions:
+  - services:
+      api: {}
+  - services:
+      api:
+        secret_files:
+          - dns-zsk.private
+`)
+	if err == nil || !strings.Contains(err.Error(), "version 1") {
+		t.Errorf("an older version's api mounted the zsk: %v", err)
+	}
+}
+
+// One dns signer a host (owner decision 809; QD-1458's eleventh answer): each is
+// pinned to exactly one host and unexposed, so a release deploys them host by host
+// and none is behind the lb.
+func TestLoadServicesConfigPinsEachSignerToOneHost(t *testing.T) {
+	for _, shape := range []string{
+		"exposed: false\n",
+		"exposed: false\n        hosts:\n          - edge-0.example.com\n          - edge-1.example.com\n",
+		"hosts:\n          - edge-0.example.com\n",
+	} {
+		err := loadInlineServices(t, "\nversions:\n  - services:\n      dnssigner-edge-0:\n        "+shape)
+		if err == nil || !strings.Contains(err.Error(), "exactly one host") {
+			t.Errorf("a signer shaped %q loaded: %v", shape, err)
+		}
+	}
+	if err := loadInlineServices(t, "\nversions:\n  - services:\n      dnssigner-edge-0:\n        exposed: false\n        hosts:\n          - edge-0.example.com\n"); err != nil {
+		t.Errorf("a signer pinned to one host, unexposed: %v", err)
+	}
+}
+
 // Scoped secret mounts accept basenames only, preventing traversal into vault.
 func TestLoadServicesConfigRejectsSecretTraversal(t *testing.T) {
 	err := loadInlineServices(t, `

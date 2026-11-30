@@ -214,10 +214,26 @@ func ParseServicesConfig(data []byte, servicesConfigPath string, env string) (*S
 			if serviceConfig.Mount["docker"] == "yes" {
 				return nil, fmt.Errorf("services config %s version %d: service %q requests the forbidden Docker API mount", servicesConfigPath, versionIndex, service)
 			}
+			// W12's run directory holds the dns signer's socket: the signers and connect alone mount it
+			if runMode, ok := serviceConfig.Mount[RunMount]; ok {
+				if runMode != "yes" && runMode != "no" {
+					return nil, fmt.Errorf("services config %s version %d: service %q mounts run %q; it is yes or no", servicesConfigPath, versionIndex, service, runMode)
+				}
+				if runMode == "yes" && !MayMountRun(service) {
+					return nil, fmt.Errorf("services config %s version %d: service %q requests the run mount; only %s and the dns signers (%s<host>) may mount it", servicesConfigPath, versionIndex, service, ConnectService, DnsSignerServicePrefix)
+				}
+			}
+			// one signer a host, so a release deploys them host by host, and none behind the lb
+			if IsDnsSignerService(service) && (len(serviceConfig.Hosts) != 1 || serviceConfig.IsExposed()) {
+				return nil, fmt.Errorf("services config %s version %d: the dns signer %q must be unexposed and pinned to exactly one host", servicesConfigPath, versionIndex, service)
+			}
 			seenSecretFiles := map[string]bool{}
 			for _, secretFile := range serviceConfig.SecretFiles {
 				if secretFile == "" || filepath.Base(secretFile) != secretFile || !filepath.IsLocal(secretFile) {
 					return nil, fmt.Errorf("services config %s version %d: service %q has unsafe secret file %q", servicesConfigPath, versionIndex, service, secretFile)
+				}
+				if !MayMountSecretFile(service, secretFile) {
+					return nil, fmt.Errorf("services config %s version %d: service %q mounts the zone's signing key file %q; only the dns signers (%s<host>) may", servicesConfigPath, versionIndex, service, secretFile, DnsSignerServicePrefix)
 				}
 				if seenSecretFiles[secretFile] {
 					return nil, fmt.Errorf("services config %s version %d: service %q repeats secret file %q", servicesConfigPath, versionIndex, service, secretFile)

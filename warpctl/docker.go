@@ -101,6 +101,13 @@ type WarpSettings struct {
 	VaultHome         *string `json:"vaultHome,omitempty"`
 	ConfigHome        *string `json:"configHome,omitempty"`
 	SiteHome          *string `json:"siteHome,omitempty"`
+	// the host directory a block's `mount: {run: yes}` binds, beside the vault, config,
+	// site and data mounts (sidecar DESIGN §19.5's W12): the dns signer's socket.
+	RunHome *string `json:"runHome,omitempty"`
+	// the signer-only secret home, outside the vault tree, where the dns signers'
+	// scoped secret files resolve and no other service's do (sidecar DESIGN §12.6's
+	// keys, owner decision 809): the current ZSK, which no whole-vault mount reaches.
+	SignerVaultHome *string `json:"signerVaultHome,omitempty"`
 }
 
 func (self *WarpSettings) RequireDockerNamespace() string {
@@ -163,6 +170,31 @@ func (self *WarpSettings) RequireSiteHome() string {
 		return warpSiteHome
 	}
 	return filepath.Join(self.RequireWarpHome(), "site")
+}
+
+// The run mount's host directory: runHome, else WARP_RUN_HOME, else WARP_HOME/run.
+func (self *WarpSettings) RequireRunHome() string {
+	if self.RunHome != nil {
+		return *self.RunHome
+	}
+	warpRunHome := os.Getenv("WARP_RUN_HOME")
+	if warpRunHome != "" {
+		return warpRunHome
+	}
+	return filepath.Join(self.RequireWarpHome(), "run")
+}
+
+// The signer-only secret home: signerVaultHome, else WARP_SIGNER_VAULT_HOME, else
+// WARP_HOME/vault-signer, a sibling of the vault, so a whole-vault mount never holds it.
+func (self *WarpSettings) RequireSignerVaultHome() string {
+	if self.SignerVaultHome != nil {
+		return *self.SignerVaultHome
+	}
+	warpSignerVaultHome := os.Getenv("WARP_SIGNER_VAULT_HOME")
+	if warpSignerVaultHome != "" {
+		return warpSignerVaultHome
+	}
+	return filepath.Join(self.RequireWarpHome(), "vault-signer")
 }
 
 type VersionSettings struct {

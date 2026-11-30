@@ -2899,6 +2899,11 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 				parts = append(parts, fmt.Sprintf("--mount_site=%s", siteMode))
 				parts = append(parts, fmt.Sprintf("--mount_docker=%s", dockerMode))
 				parts = append(parts, fmt.Sprintf("--mount_data=%s", dataMode))
+				// W12's run directory (sidecar DESIGN §19.5): written only where it is
+				// mounted, so every other unit stays as it was and restarts for nothing
+				if serviceConfig.Mount[services.RunMount] == MOUNT_MODE_YES {
+					parts = append(parts, fmt.Sprintf("--mount_run=%s", MOUNT_MODE_YES))
+				}
 				capNetAdmin := "no"
 				if serviceConfig.CapNetAdmin {
 					capNetAdmin = "yes"

@@ -49,6 +49,8 @@ func setTestWarpHome(t *testing.T, home string) {
 	t.Setenv("WARP_VAULT_HOME", "")
 	t.Setenv("WARP_CONFIG_HOME", "")
 	t.Setenv("WARP_SITE_HOME", "")
+	t.Setenv("WARP_RUN_HOME", "")
+	t.Setenv("WARP_SIGNER_VAULT_HOME", "")
 }
 
 // Inherited deployment paths must resolve under the temporary fixture home.
@@ -57,15 +59,19 @@ func TestSetTestWarpHomeIsolatesInheritedPaths(t *testing.T) {
 	t.Setenv("WARP_VAULT_HOME", filepath.Join(inheritedHome, "vault"))
 	t.Setenv("WARP_CONFIG_HOME", filepath.Join(inheritedHome, "config"))
 	t.Setenv("WARP_SITE_HOME", filepath.Join(inheritedHome, "site"))
+	t.Setenv("WARP_RUN_HOME", filepath.Join(inheritedHome, "run"))
+	t.Setenv("WARP_SIGNER_VAULT_HOME", filepath.Join(inheritedHome, "vault-signer"))
 	home := t.TempDir()
 
 	setTestWarpHome(t, home)
 
 	settings := getWarpState().warpSettings
 	for name, got := range map[string]string{
-		"vault":  settings.RequireVaultHome(),
-		"config": settings.RequireConfigHome(),
-		"site":   settings.RequireSiteHome(),
+		"vault":        settings.RequireVaultHome(),
+		"config":       settings.RequireConfigHome(),
+		"site":         settings.RequireSiteHome(),
+		"run":          settings.RequireRunHome(),
+		"vault-signer": settings.RequireSignerVaultHome(),
 	} {
 		if want := filepath.Join(home, name); got != want {
 			t.Errorf("%s home = %q, want %q", name, got, want)
@@ -2298,5 +2304,112 @@ func TestW4RoutesPort25ToThePlatformListenerOnItsTwoInterfaces(t *testing.T) {
 		if blockServices["edge-3.example.com-ens1np0"] == "" {
 			t.Fatalf("no block rendered: %v", blockServices)
 		}
+	}
+}
+
+// Connect and an edge host's dns signer, each mounting W12's run directory (sidecar
+// DESIGN §19.5; owner decision 809), and a block mounting none, for the unit tests.
+const runMountServicesYaml = `
+domain: example.com
+domains:
+    example.com: route53
+versions:
+-   external_ports: 7000-7200
+    internal_ports: 7201-10000
+    routing_tables: 100-120
+    parallel_block_count: 30
+    services_docker_network: testservices
+    lb:
+        ports:
+            - 80
+            - 443
+        interfaces:
+            edge-0.example.com:
+                eth0:
+                    docker_network: warpeth0
+                    ipv4: 10.0.0.1
+                    ipv6: "fd00::1"
+            edge-1.example.com:
+                eth0:
+                    docker_network: warpeth0
+                    ipv4: 10.0.0.2
+                    ipv6: "fd00::2"
+    services:
+        connect:
+            mount:
+                run: yes
+                data: yes
+            ports:
+                - 80
+            blocks:
+                - beta: 1
+                - g1: 99
+        dnssigner-edge-0:
+            exposed: false
+            hosts:
+                - edge-0.example.com
+            mount:
+                vault: no
+                config: yes
+                site: no
+                run: yes
+            user: "65532:65532"
+            env_vars:
+                WARP_VAULT_HOME: /srv/warp/secrets
+            secret_files:
+                - dns-zsk.private
+            ports:
+                - 80
+            blocks:
+                - g1: 1
+        evs:
+            ports:
+                - 80
+            blocks:
+                - beta: 1
+                - g1: 99
+`
+
+// The units carry --mount_run=yes for connect's blocks and the signer's, the signer's
+// on its one host alone, and nothing of the run mount on any other unit, so a unit
+// that does not mount it is byte-for-byte what it was before W12.
+func TestUnitsMountTheRunDirectoryForConnectAndTheSignerAlone(t *testing.T) {
+	env, _ := setupTestVaultWithTLS(t, []byte(runMountServicesYaml))
+	units := NewSystemdUnits(env, "/srv/warp/test", "/usr/local/sbin/warpctl", true).Generate()
+	for _, host := range []string{"edge-0.example.com", "edge-1.example.com"} {
+		for _, block := range []string{"beta", "g1"} {
+			unit := units[host]["connect"][block]
+			if unit == nil || !strings.Contains(unit.serviceUnit, "--mount_run=yes") || !strings.Contains(unit.serviceUnit, "--mount_data=yes") {
+				t.Errorf("%s's connect %s unit lacks the run and data mounts: %v", host, block, unit)
+			}
+		}
+		evs := units[host]["evs"]["g1"]
+		if evs == nil || strings.Contains(evs.serviceUnit, "--mount_run") {
+			t.Errorf("%s's evs unit names the run mount: %v", host, evs)
+		}
+	}
+	signer := units["edge-0.example.com"]["dnssigner-edge-0"]["g1"]
+	if signer == nil {
+		t.Fatalf("no signer unit on its host: %v", units["edge-0.example.com"])
+	}
+	for _, want := range []string{"--mount_vault=no", "--mount_run=yes", "--secret-file=dns-zsk.private", "--user=65532:65532"} {
+		if !strings.Contains(signer.serviceUnit, want) {
+			t.Errorf("the signer's unit lacks %s:\n%s", want, signer.serviceUnit)
+		}
+	}
+	if other := units["edge-1.example.com"]["dnssigner-edge-0"]; len(other) != 0 {
+		t.Errorf("edge-0's signer runs on edge-1 too: %v", other)
+	}
+}
+
+// `warpctl ls config-services` lists the current version's services by name, the
+// loader's config-updater among them, which the release's tooling reads the
+// signers' names from.
+func TestConfigServiceNamesListTheCurrentVersion(t *testing.T) {
+	env, _ := setupTestVaultWithTLS(t, []byte(runMountServicesYaml))
+	got := configServiceNames(getServicesConfig(env))
+	want := []string{"config-updater", "connect", "dnssigner-edge-0", "evs"}
+	if !slices.Equal(got, want) {
+		t.Errorf("config services = %q, want %q", got, want)
 	}
 }

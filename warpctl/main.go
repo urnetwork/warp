@@ -24,6 +24,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/urnetwork/warp/services"
 	"github.com/urnetwork/warp/warpctl/cloudwatchlogs"
 	"github.com/urnetwork/warp/warpctl/dynamo"
 	"github.com/urnetwork/warp/warpctl/loki"
@@ -75,6 +76,7 @@ Usage:
     warpctl ls version-code
     warpctl ls docker-namespace
     warpctl ls services [<env>]
+    warpctl ls config-services <env>
     warpctl ls service-blocks [<env> [<service>]]
     warpctl ls versions <env> [<service> [<blocks>...]] [--sample | --repo]
     warpctl lb blocks <env>
@@ -105,6 +107,7 @@ Usage:
         [--mount_site=<mount_site_mode>]
         [--mount_docker=<mount_docker_mode>]
         [--mount_data=<mount_data_mode>]
+        [--mount_run=<mount_run_mode>]
         [--cap_net_admin=<cap_net_admin>]
         [--user=<user>]
         [--secret-file=<secret_file>...]
@@ -186,6 +189,7 @@ Options:
     --mount_site=<mount_site_mode>             One of: no, yes
     --mount_docker=<mount_docker_mode>         Must be no. Docker API socket mounts are forbidden
     --mount_data=<mount_data_mode>             One of: no, yes. Mounts a persistent docker volume that survives redeploys
+    --mount_run=<mount_run_mode>               One of: no, yes. Mounts the host's run directory, the dns signer's socket; connect and the dns signers alone
     --cap_net_admin=<cap_net_admin>             One of: no, yes. Grants the capability only to an explicitly marked service
     --user=<user>                               Numeric uid or uid:gid used to run the container
     --secret-file=<secret_file>                 Vault basename mounted read-only beneath /srv/warp/secrets
@@ -252,6 +256,8 @@ func main() {
 			lsVersion(opts)
 		} else if versionCode, _ := opts.Bool("version-code"); versionCode {
 			lsVersionCode(opts)
+		} else if configServices, _ := opts.Bool("config-services"); configServices {
+			lsConfigServices(opts)
 		} else if services, _ := opts.Bool("services"); services {
 			lsServices(opts)
 		} else if serviceBlocks, _ := opts.Bool("service-blocks"); serviceBlocks {
@@ -957,6 +963,43 @@ func lsServices(opts docopt.Opts) {
 	}
 }
 
+// The services the env's services.yml runs, its current version's, one a line in
+// name order, read through warp's own loader. The release's tooling reads the dns
+// signers' names here, dnssigner-<host> (sidecar DESIGN §19.11; QD-1458), since only
+// the vault knows the edge hosts; `ls services` reads the docker repo instead.
+func lsConfigServices(opts docopt.Opts) {
+	env, _ := opts.String("<env>")
+	for _, service := range configServiceNames(getServicesConfig(env)) {
+		Out.Printf("%s\n", service)
+	}
+}
+
+// The current version's services in name order.
+func configServiceNames(servicesConfig *services.ServicesConfig) []string {
+	names := maps.Keys(servicesConfig.Versions[0].Services)
+	sort.Strings(names)
+	return names
+}
+
+// `service run`'s --mount_run, no by default: yes only for a service that may mount
+// the run directory (services.MayMountRun), as the loader holds every unit's source.
+func parseRunMountMode(service string, opts docopt.Opts) (string, error) {
+	mode, err := opts.String("--mount_run")
+	if err != nil {
+		return MOUNT_MODE_NO, nil
+	}
+	switch mode {
+	case MOUNT_MODE_NO:
+		return mode, nil
+	case MOUNT_MODE_YES:
+		if !services.MayMountRun(service) {
+			return "", fmt.Errorf("service %q cannot mount the run directory; only %s and the dns signers may", service, services.ConnectService)
+		}
+		return mode, nil
+	}
+	return "", fmt.Errorf("Run mount mode must be one of: %s, %s", MOUNT_MODE_YES, MOUNT_MODE_NO)
+}
+
 func lsServiceBlocks(opts docopt.Opts) {
 	filterEnv, filterEnvErr := opts.String("<env>")
 	includeEnv := func(env string) bool {
@@ -1431,6 +1474,12 @@ func serviceRun(opts docopt.Opts) {
 		dataMountMode = MOUNT_MODE_NO
 	}
 
+	// W12's run directory, the dns signer's socket: the signers and connect alone
+	runMountMode, err := parseRunMountMode(service, opts)
+	if err != nil {
+		panic(err)
+	}
+
 	var statusMode string
 
 	if mode, err := opts.String("--status"); err == nil {
@@ -1509,6 +1558,7 @@ func serviceRun(opts docopt.Opts) {
 		siteMountMode:         siteMountMode,
 		dockerMountMode:       dockerMountMode,
 		dataMountMode:         dataMountMode,
+		runMountMode:          runMountMode,
 		capNetAdmin:           capNetAdmin,
 		containerUser:         containerUser,
 		secretFiles:           secretFiles,

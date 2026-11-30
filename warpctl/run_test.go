@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docopt/docopt-go"
 	"github.com/go-playground/assert/v2"
 	warp "github.com/urnetwork/warp"
 	"golang.org/x/exp/maps"
@@ -3345,5 +3346,112 @@ func TestIptablesLbLeavesReservedTcpPortToTheOwningBlock(t *testing.T) {
 	}
 	if !foundTcp80 {
 		t.Error("lb stopped publishing tcp 80 on the interface")
+	}
+}
+
+// A dns signer's scoped secrets resolve from the signer-only home, outside the vault
+// tree, and never from the vault (sidecar DESIGN §12.6's keys; owner decision 809);
+// every other service's resolve from the vault, and one naming a ZSK file is refused
+// before anything is mounted.
+func TestServiceSecretMountArgsKeepTheZskInTheSignerHome(t *testing.T) {
+	home := t.TempDir()
+	setTestWarpHome(t, home)
+	vaultHome := filepath.Join(home, "vault")
+	signerHome := filepath.Join(home, "vault-signer")
+	for _, path := range []string{vaultHome, signerHome} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, text := range map[string]string{
+		filepath.Join(signerHome, "dns-zsk.private"): "the signer's",
+		filepath.Join(vaultHome, "grafana.yml"):      "the vault's",
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings := &WarpSettings{}
+	args, err := serviceSecretMountArgs(settings, "main", "dnssigner-edge-0", []string{"dns-zsk.private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--mount", "type=bind,source=" + filepath.Join(signerHome, "dns-zsk.private") + ",target=/srv/warp/secrets/dns-zsk.private,readonly"}
+	if !slices.Equal(args, want) {
+		t.Errorf("the signer mounts %q, want %q", args, want)
+	}
+	// a file the vault alone holds is no signer's
+	if _, err := serviceSecretMountArgs(settings, "main", "dnssigner-edge-0", []string{"grafana.yml"}); err == nil {
+		t.Error("a signer mounted a file from the vault")
+	}
+	args, err = serviceSecretMountArgs(settings, "main", "evs", []string{"grafana.yml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"--mount", "type=bind,source=" + filepath.Join(vaultHome, "grafana.yml") + ",target=/srv/warp/secrets/grafana.yml,readonly"}; !slices.Equal(args, want) {
+		t.Errorf("evs mounts %q, want %q", args, want)
+	}
+	for _, service := range []string{"connect", "dns", "evs", "dnssigner"} {
+		if _, err := serviceSecretMountArgs(settings, "main", service, []string{"dns-zsk.private"}); err == nil || !strings.Contains(err.Error(), "signing key") {
+			t.Errorf("%s mounted the zsk: %v", service, err)
+		}
+	}
+	t.Setenv("WARP_SIGNER_VAULT_HOME", vaultHome)
+	if _, err := serviceSecretMountArgs(settings, "main", "dnssigner-edge-0", []string{"dns-zsk.private"}); err == nil {
+		t.Error("WARP_SIGNER_VAULT_HOME did not move the signer's home")
+	}
+}
+
+// W12's run mount (sidecar DESIGN §19.5): the run home bound read-write at the
+// target for connect and a signer, nothing without the mount, and a refusal for any
+// other service or mode.
+func TestRunMountArgsBindTheRunHomeForConnectAndTheSignersAlone(t *testing.T) {
+	home := t.TempDir()
+	setTestWarpHome(t, home)
+	settings := &WarpSettings{}
+	for _, service := range []string{"connect", "dnssigner-edge-0"} {
+		args, err := runMountArgs(settings, service, MOUNT_MODE_YES, "/srv/warp/run")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"--mount", "type=bind,source=" + filepath.Join(home, "run") + ",target=/srv/warp/run"}; !slices.Equal(args, want) {
+			t.Errorf("%s mounts %q, want %q", service, args, want)
+		}
+	}
+	for _, mode := range []string{"", MOUNT_MODE_NO} {
+		if args, err := runMountArgs(settings, "evs", mode, "/srv/warp/run"); err != nil || len(args) != 0 {
+			t.Errorf("evs with run %q: %q, %v", mode, args, err)
+		}
+	}
+	for _, service := range []string{"evs", "dns", "dnssigner", "api"} {
+		if _, err := runMountArgs(settings, service, MOUNT_MODE_YES, "/srv/warp/run"); err == nil {
+			t.Errorf("%s mounted the run directory", service)
+		}
+	}
+	if _, err := runMountArgs(settings, "connect", MOUNT_MODE_ROOT, "/srv/warp/run"); err == nil {
+		t.Error("connect mounted the run directory as root")
+	}
+	t.Setenv("WARP_RUN_HOME", filepath.Join(home, "elsewhere"))
+	if args, _ := runMountArgs(settings, "connect", MOUNT_MODE_YES, "/srv/warp/run"); len(args) != 2 || !strings.Contains(args[1], filepath.Join(home, "elsewhere")) {
+		t.Errorf("WARP_RUN_HOME did not move the run home: %q", args)
+	}
+}
+
+// `service run`'s --mount_run: no by default, yes only for connect and a signer, any
+// other value refused.
+func TestParseRunMountModeTakesItOnlyWhereItMay(t *testing.T) {
+	if mode, err := parseRunMountMode("evs", docopt.Opts{}); err != nil || mode != MOUNT_MODE_NO {
+		t.Errorf("no flag: %q, %v", mode, err)
+	}
+	for _, service := range []string{"connect", "dnssigner-edge-0"} {
+		if mode, err := parseRunMountMode(service, docopt.Opts{"--mount_run": "yes"}); err != nil || mode != MOUNT_MODE_YES {
+			t.Errorf("%s: %q, %v", service, mode, err)
+		}
+	}
+	if _, err := parseRunMountMode("evs", docopt.Opts{"--mount_run": "yes"}); err == nil {
+		t.Error("evs took the run mount")
+	}
+	if _, err := parseRunMountMode("connect", docopt.Opts{"--mount_run": "root"}); err == nil {
+		t.Error("the run mount took root")
 	}
 }
