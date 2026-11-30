@@ -728,7 +728,8 @@ func (self *VyosGenerator) generateGateway(router string, routerConfig *services
 	blocks.SetLeaf("max-age", "20")
 	blocks.Child("ip").SetLeaf("enable-proxy-arp")
 	blocks.SetLeaf("priority", "32768")
-	blocks.SetLeaf("promiscuous", "enable")
+	// not promiscuous: see vyosBridge
+	blocks.SetLeaf("promiscuous", "disable")
 	blocks.SetLeaf("stp", "false")
 	for _, port := range routerConfig.BlockInterfaces {
 		ethernet := interfaces.Tag("ethernet", port)
@@ -751,7 +752,8 @@ func (self *VyosGenerator) generateGateway(router string, routerConfig *services
 		management.SetLeaf("hello-time", "2")
 		management.SetLeaf("max-age", "20")
 		management.SetLeaf("priority", "32768")
-		management.SetLeaf("promiscuous", "enable")
+		// not promiscuous: see vyosBridge
+		management.SetLeaf("promiscuous", "disable")
 		management.SetLeaf("stp", "false")
 		for _, port := range routerConfig.BridgeInterfaces {
 			ethernet := interfaces.Tag("ethernet", port)
@@ -1292,7 +1294,16 @@ func vyosBridge(interfaces *vyos.Node, routerConfig *services.RouterConfig, brid
 	bridge.SetLeaf("hello-time", "2")
 	bridge.SetLeaf("max-age", "20")
 	bridge.SetLeaf("priority", "32768")
-	bridge.SetLeaf("promiscuous", "enable")
+	// Never promiscuous. A promiscuous Linux bridge hands every frame it
+	// forwards up its own receive path as well (br_handle_frame_finish sets
+	// local_rcv for every frame), so every bridged packet is also cloned and
+	// run through the bridge netfilter hooks before IP drops it. Nothing here
+	// needs it: routed and proxy-arped traffic is addressed to the bridge,
+	// and broadcasts reach it anyway. On by-us-fmt-5-1, whose bridge carries
+	// the whole LAN (~2.3M pps), enabling it took the bridge's local receive
+	// path from ~27k to ~2.3M pps and dropped 10-30% of LAN packets
+	// (2026-11-30); its hand config had it disabled.
+	bridge.SetLeaf("promiscuous", "disable")
 	bridge.SetLeaf("stp", "false")
 	for _, bridgeInterface := range routerConfig.BridgeInterfaces {
 		ethernet := interfaces.Tag("ethernet", bridgeInterface)
