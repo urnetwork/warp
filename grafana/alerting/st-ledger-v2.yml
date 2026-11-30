@@ -1,0 +1,203 @@
+# Settlement v2 commit windows (server controller/st_ledger_v2_epoch_metrics.go,
+# from server branch fix/st-v2-epoch-build-1130). On 2026-11-27 epoch 7's root
+# missed its commit window: the build read the epoch's usage in one snapshot
+# when the window opened, ran past the epoch step's two-hour bound twice,
+# starting again from nothing each time, and the window (1,200 blocks, about
+# four hours) closed with no root. The timeouts were logged at Info only.
+#
+# The taskworker publishes:
+#   urnetwork_st_ledger_v2_commit_window_open_timestamp_seconds and
+#   urnetwork_st_ledger_v2_commit_window_close_timestamp_seconds: the latest
+#     ended epoch's window while it is open with no root committed or
+#     concluded, else 0; urnetwork_st_ledger_v2_commit_window_sample_timestamp_seconds
+#     dates each process's last sync turn, so a rule reads the newest turn.
+#   urnetwork_st_ledger_v2_step_timeouts_total{kind}: v2 driver step attempts
+#     cut by their own bound (an epoch step's at 80 minutes; the next attempt
+#     resumes the build from its usage checkpoints).
+#   urnetwork_st_ledger_v2_missed_commit_windows_total: windows that closed with
+#     no root, counted by the epoch step's conclusion, or by a sync turn when no
+#     step concluded the epoch; a restart after a concluded miss counts nothing.
+#   urnetwork_st_ledger_v2_usage_checkpoint_lag_seconds{epoch_state} and
+#     urnetwork_st_ledger_v2_usage_checkpoint_sample_timestamp_seconds: how far
+#     the usage precompute is behind what it may read, by its newest run.
+#
+# StLedgerV2CommitWindowAtRisk pages once the newest sync turn finds a window
+# open for 45 minutes with no root. The precompute leaves a build only the
+# last hours of usage, minutes of reading, so a build still running then is
+# struggling, with about three hours of the window left. StLedgerV2EpochStepTimedOut
+# pages on the first epoch step attempt cut by its bound in the last 30
+# minutes, and StLedgerV2CommitWindowMissed for an hour after a window closes
+# with no root. StLedgerV2UsagePrecomputeBehind warns while the running epoch's
+# newest precompute is more than 12 hours behind for an hour: the next window's
+# build would read that much. Remedy: the taskworker log ("[st]v2", "usage
+# checkpoint", "ran past its"); a missed window is paid by the next root
+# (VERSION2-FINAL.md §6.4). All quiet on missing data: before a taskworker with
+# these metrics runs, the series are absent.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: st-ledger-v2
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: st-ledger-v2-commit-window-at-risk
+        title: StLedgerV2CommitWindowAtRisk
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                time() - max(
+                  (urnetwork_st_ledger_v2_commit_window_open_timestamp_seconds{env="main",service="taskworker"} > 0)
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_ledger_v2_commit_window_sample_timestamp_seconds{env="main",service="taskworker"})
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2700], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement-v2, severity: page}
+        annotations:
+          summary: 'A settlement v2 commit window has been open {{ $values.A }} s with no root: the epoch build is running long, and the window closes about four hours after it opened. Read the taskworker log ("[st]v2 epoch step", "usage read through its checkpoints", "ran past its"); the build resumes from its usage checkpoints on each attempt.'
+        isPaused: false
+
+      - uid: st-ledger-v2-epoch-step-timed-out
+        title: StLedgerV2EpochStepTimedOut
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_st_ledger_v2_step_timeouts_total{env="main",service="taskworker",kind="epoch"}[30m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement-v2, severity: page}
+        annotations:
+          summary: 'A settlement v2 epoch step attempt ran past its 80-minute bound in the last 30 minutes: the root build is slow, and its commit window may close first. The next attempt starts a minute later and resumes from the usage checkpoints; the taskworker log names the epoch ("ran past its").'
+        isPaused: false
+
+      - uid: st-ledger-v2-commit-window-missed
+        title: StLedgerV2CommitWindowMissed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_st_ledger_v2_missed_commit_windows_total{env="main",service="taskworker"}[1h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement-v2, severity: page}
+        annotations:
+          summary: 'A settlement v2 commit window closed with no root ("v2_missed_commit_window" in the taskworker log names the epoch). The next root pays the missed epoch from its own usage; its build reads both epochs, so check that the usage precompute is current.'
+        isPaused: false
+
+      - uid: st-ledger-v2-usage-precompute-behind
+        title: StLedgerV2UsagePrecomputeBehind
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max(
+                  urnetwork_st_ledger_v2_usage_checkpoint_lag_seconds{env="main",service="taskworker",epoch_state="running"}
+                  and on (env, service, block, host, instance, epoch_state)
+                  topk(1, urnetwork_st_ledger_v2_usage_checkpoint_sample_timestamp_seconds{env="main",service="taskworker",epoch_state="running"})
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [43200], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: sn-settlement-v2, severity: warn}
+        annotations:
+          summary: 'The settlement v2 usage precompute of the running epoch is {{ $values.A }} s behind what it may read: the next commit window''s build would read that much usage. The taskworker log shows its runs ("usage checkpoint through", "usage_precompute").'
+        isPaused: false
