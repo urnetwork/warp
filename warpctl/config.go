@@ -134,6 +134,12 @@ func getBlockInfos(env string) map[string]map[string]*BlockInfo {
 				// getBlocksSummary reads them to tell whether an lb can reach
 				// the block's status.
 				for _, host := range services.HostsForService(servicesConfig, service) {
+					// a service placed beside the host's fronts
+					// (host_overrides) is not behind them, so no lb there
+					// can reach its status
+					if serviceConfig.HostInterface(host) != "" {
+						continue
+					}
 					for _, interfaceInfo := range interfaceInfos {
 						if interfaceInfo.host == host {
 							lbBlocks = append(lbBlocks, interfaceInfo.lbBlock)
@@ -1215,6 +1221,11 @@ func (self *NginxConfig) services() []string {
 			}
 		}
 	}
+	// a service placed beside the host's fronts (host_overrides) binds its
+	// interface itself: no front of the host, nginx or lb_alt, proxies it
+	services = slices.DeleteFunc(services, func(service string) bool {
+		return servicesConfig.Services[service].HostInterface(self.lbBlockInfo.host) != ""
+	})
 	sort.Strings(services)
 	return services
 }
@@ -3016,7 +3027,8 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 	// - config updater
 	// - services
 
-	addServices := func(blockInfo *BlockInfo, routingTable int) {
+	// include picks the host's services that get these units; nil is every one
+	addServices := func(blockInfo *BlockInfo, routingTable int, include func(serviceConfig *services.ServiceConfig) bool) {
 		for _, service := range self.services(host) {
 			serviceBlockInfos, ok := self.blockInfos[service]
 			if !ok {
@@ -3030,6 +3042,9 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 
 			servicesConfig := self.servicesConfig.Versions[0]
 			serviceConfig := servicesConfig.Services[service]
+			if include != nil && !include(serviceConfig) {
+				continue
+			}
 
 			serviceUnits := map[string]*Units{}
 			for block, _ := range serviceBlockInfos {
@@ -3177,13 +3192,15 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 					parts = append(parts, fmt.Sprintf("--envvar=%s:%s", key, serviceConfig.EnvVars[key]))
 				}
 
-				if memoryLimit := serviceConfig.MemoryLimitBytes(); 0 < memoryLimit {
+				// the host's override, else the service's memory limit
+				if memoryLimit := serviceConfig.HostMemoryLimitBytes(host); 0 < memoryLimit {
 					parts = append(parts, fmt.Sprintf("--memory-limit=%s", ByteCountHumanReadable(memoryLimit)))
 				}
 
-				// the block's override, else the service's cores. The run worker
-				// gives each container it deploys GOMAXPROCS = this limit.
-				if cores := serviceConfig.GetBlockCores(block); 0 < cores {
+				// the block's override, else the host's, else the service's
+				// cores. The run worker gives each container it deploys
+				// GOMAXPROCS = this limit.
+				if cores := serviceConfig.GetHostBlockCores(host, block); 0 < cores {
 					parts = append(parts, fmt.Sprintf("--core-limit=%d", cores))
 				}
 
@@ -3219,6 +3236,13 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 	// routine create-units and run-edges replace the unit on those hosts.
 	lbUnits := map[string]*Units{}
 	normalLbCount := 0
+	// the host's front interfaces, with their routing tables, for the services
+	// placed beside a front (host_overrides)
+	type frontInterface struct {
+		blockInfo    *BlockInfo
+		routingTable int
+	}
+	frontInterfaces := []frontInterface{}
 	for block, blockInfo := range self.interfaceInfos {
 		if blockInfo.host != host {
 			continue
@@ -3320,9 +3344,10 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 		}
 
 		if blockInfo.lbBlock.Transparent {
-			addServices(blockInfo, routingTable)
+			addServices(blockInfo, routingTable, nil)
 		} else {
 			normalLbCount += 1
+			frontInterfaces = append(frontInterfaces, frontInterface{blockInfo: blockInfo, routingTable: routingTable})
 		}
 	}
 	servicesUnits["lb"] = lbUnits
@@ -3374,8 +3399,22 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 	servicesUnits["config-updater"] = configUpdaterUnits
 
 	if 0 < normalLbCount {
-		// services
-		addServices(nil, 0)
+		// services, except those placed beside one of the host's fronts
+		addServices(nil, 0, func(serviceConfig *services.ServiceConfig) bool {
+			return serviceConfig.HostInterface(host) == ""
+		})
+	}
+	// A service placed beside a front (host_overrides.<host>.interface) gets
+	// the units of that interface, as it would on a transparent interface:
+	// the interface's routing table, docker network and fwmark, so it binds
+	// the interface's bridge and answers through the interface. The front's
+	// lb unit keeps that routing in place, an lb_alt one as a transparent one
+	// does.
+	for _, front := range frontInterfaces {
+		interfaceName := front.blockInfo.interfaceName
+		addServices(front.blockInfo, front.routingTable, func(serviceConfig *services.ServiceConfig) bool {
+			return serviceConfig.HostInterface(host) == interfaceName
+		})
 	}
 
 	return servicesUnits
