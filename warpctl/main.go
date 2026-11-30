@@ -142,7 +142,7 @@ Usage:
     warpctl logs <env> <service> [<blocks>...]
         [--query=<query>] [--since=<since>] [--until=<until>] [--limit=<n>] [-f]
     	[--source=<source>] [--utc]
-    warpctl certs issue <env>
+    warpctl certs issue <env> [--names=<names>]
     warpctl oauth keygen <env>
     warpctl oauth promote <env>
 
@@ -192,6 +192,7 @@ Options:
     --desired=<desired_dir>    Use the already-rendered <router>-config.boot in this dir for migration and protection, without reloading configuration. Requires an explicit router.
     --commit-confirm=<minutes>  Commit the vyos migration with commit-confirm, so the router reboots into its saved configuration unless the change is confirmed within this many minutes.
     --domain=<domain>          Only this registrar domain. For dns plan and sync.
+    --names=<names>            Comma-separated hostnames for certs issue, in place of every hostname of the env, e.g. new expose aliases, whose certificates must exist before they are added. Each must be under one of the env's domains.
     --cloudflare-token-file=<path>  The file holding the cloudflare api token, else CLOUDFLARE_API_TOKEN or <WARP_HOME>/root/servers/cloudflare.
     --arg=<arg>                Arg to pass to the service binary.
     --only-older               Only update blocks with entirely older versions.
@@ -1830,13 +1831,52 @@ func logs(opts docopt.Opts) {
 // failed every issuance once `latest` moved to v5 (2026-10-12).
 const legoImage = "goacme/lego:v4.35.2"
 
+// The hostnames `certs issue` issues: every hostname of the env, or only the
+// --names given (comma-separated). A listed name must be under one of the
+// env's domains, whose registrar answers its dns challenge, but it need not be
+// served yet: a new top level expose alias must have its certificate before it
+// is added, since every front serves every expose alias (Hostnames).
+func certsIssueHostnames(allHostnames []string, domains []string, names string) ([]string, error) {
+	if strings.TrimSpace(names) == "" {
+		return allHostnames, nil
+	}
+	hostnames := []string{}
+	for _, name := range strings.Split(names, ",") {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		under := false
+		for _, domain := range domains {
+			if name == domain || strings.HasSuffix(name, "."+domain) {
+				under = true
+				break
+			}
+		}
+		if !under {
+			return nil, fmt.Errorf("--names: %s is under none of the env's domains %v", name, domains)
+		}
+		if !slices.Contains(hostnames, name) {
+			hostnames = append(hostnames, name)
+		}
+	}
+	if len(hostnames) == 0 {
+		return nil, errors.New("--names lists no hostname")
+	}
+	return hostnames, nil
+}
+
 func certsIssue(opts docopt.Opts) {
 	warpState := getWarpState()
 
 	env, _ := opts.String("<env>")
 
 	servicesConfig := getServicesConfig(env)
-	allHostnames := servicesConfig.Hostnames(env, []string{})
+	names, _ := opts.String("--names")
+	allHostnames, err := certsIssueHostnames(servicesConfig.Hostnames(env, []string{}), servicesConfig.DomainNames(), names)
+	if err != nil {
+		panic(err)
+	}
 	domainRegistrars := servicesConfig.DomainRegistrars()
 
 	Out.Printf("Issuing certs for the following hosts:\n")
