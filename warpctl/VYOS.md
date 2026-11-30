@@ -392,10 +392,17 @@ bridge brN {
     hello-time 2
     max-age 20
     priority 32768
-    promiscuous enable
+    promiscuous disable
     stp false
 }
 ```
+
+`promiscuous disable` matters on a busy bridge: a promiscuous Linux bridge
+also hands every frame it forwards up its own receive path (and through the
+bridge netfilter hooks), which doubled the per-packet work of
+by-us-fmt-5-1's LAN bridge (~2.3M pps) and dropped 10-30% of LAN packets on
+2026-11-30. Nothing relies on it: routed and proxy-arped traffic is
+addressed to the bridge itself, and broadcasts reach it regardless.
 
 and every member port is `bridge-group { bridge brN }`, `duplex auto`,
 `speed auto`. Every bridge with an IPv4 address runs dhcp

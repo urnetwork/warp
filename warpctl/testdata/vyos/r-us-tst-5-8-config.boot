@@ -421,7 +421,7 @@ interfaces {
         hello-time 2
         max-age 20
         priority 32768
-        promiscuous enable
+        promiscuous disable
         stp false
     }
     ethernet eth0 {
