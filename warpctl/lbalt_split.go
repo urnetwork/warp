@@ -1008,6 +1008,36 @@ func (self *lbAltInterfacePlan) entriesLead(family *lbAltFamily, nat *iptablesLi
 	return true
 }
 
+// The lb chain's DNATs for an earlier public address of the family: untagged
+// DNATs scoped to one address that is not the family's public address. The lb
+// worker's redirect scopes nginx's public DNATs to the interface address of
+// its deploy and reconciles only that address's (run.go), and the unit of an
+// lb_alt interface never deploys, so nothing else removes them once the
+// interface's address changes (two edges, 2026-11-30: five per interface).
+// They match nothing while the address is gone; were it to come back on
+// another interface, they would take its flows ahead of that interface's own
+// chain, since every lb chain sees every local destination. nginx's DNAT for
+// the public address itself stays behind the entry jumps (LBALT.md §4.6). A
+// family without a public address has nothing to tell an earlier address
+// from, and keeps its chain as it is.
+func (self *lbAltInterfacePlan) earlierAddressDnats(family *lbAltFamily, nat *iptablesListing) []*iptablesListedRule {
+	if !family.publicAddress.IsValid() {
+		return nil
+	}
+	rules := []*iptablesListedRule{}
+	for _, rule := range nat.chainRules(self.names.lbChain) {
+		if rule.key.jump != "DNAT" || rule.key.comment == self.names.ruleComment || slices.Contains(rule.spec, "!") {
+			continue
+		}
+		destination, err := netip.ParsePrefix(rule.key.destination)
+		if err != nil || destination.Bits() != family.addressBits || destination.Addr() == family.publicAddress {
+			continue
+		}
+		rules = append(rules, rule)
+	}
+	return rules
+}
+
 // The block each bucket sends to: the base split, with each orphaned bucket,
 // one whose block is not ready, moved to a ready block. A ready block keeps its
 // whole base range, and a range goes back to its block once the block is ready
@@ -1139,6 +1169,20 @@ func (self *lbAltSplitWriter) reconcileFamily(ctx context.Context, plan *lbAltIn
 		return false, fmt.Errorf("lb_alt split %s %s: the lb chain %s is missing", plan.names.interfaceName, family.name, plan.names.lbChain)
 	}
 
+	// public DNATs left for an earlier address go first, so they neither
+	// outlive the reconcile nor pass for nginx's below
+	earlierDnats := plan.earlierAddressDnats(family, nat)
+	if 0 < len(earlierDnats) {
+		restore := newIptablesRestore("nat")
+		for _, rule := range earlierDnats {
+			restore.deleteRule(rule.chain, rule.spec)
+		}
+		what := fmt.Sprintf("deleted %d public DNAT(s) of an earlier address from the lb chain", len(earlierDnats))
+		if err := self.apply(ctx, family, restore, "split "+plan.names.interfaceName, what); err != nil {
+			return false, err
+		}
+	}
+
 	readyBlocks := plan.readyBlocks(family, nat, sockets)
 
 	// The first switch from nginx (the file's header; LBALT.md §4.6, D16):
@@ -1150,7 +1194,7 @@ func (self *lbAltSplitWriter) reconcileFamily(ctx context.Context, plan *lbAltIn
 	// that comes back after losing its jumps switches with the ready blocks.
 	if len(nat.taggedRules(plan.names.ruleComment)) == 0 {
 		nginxServes := slices.ContainsFunc(nat.chainRules(plan.names.lbChain), func(rule *iptablesListedRule) bool {
-			if rule.key.jump != "DNAT" || rule.key.comment == plan.names.ruleComment {
+			if rule.key.jump != "DNAT" || rule.key.comment == plan.names.ruleComment || slices.Contains(earlierDnats, rule) {
 				return false
 			}
 			target, err := netip.ParseAddrPort(rule.key.toDestination)
