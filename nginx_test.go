@@ -252,8 +252,7 @@ events { worker_connections 16; }
 http {
     log_format noclientaddr '$time_iso8601 $connection $connection_requests '
                             '$host "$request" $status $body_bytes_sent $request_time '
-                            '$upstream_addr $upstream_status $upstream_response_time '
-                            '"$http_user_agent"';
+                            '$upstream_addr $upstream_status $upstream_response_time';
     access_log /dev/stdout noclientaddr;
     error_log stderr;
     upstream dead { server 127.0.0.1:%d; }
@@ -301,6 +300,8 @@ stream {
 	assert.Equal(t, err, nil)
 	// $host comes from here, so an address in the entry can only be the client
 	request.Host = "lb.example.com"
+	// a client detail the entry must not carry either
+	request.Header.Set("User-Agent", "nolog-test-agent/1")
 	response, err := http.DefaultClient.Do(request)
 	assert.Equal(t, err, nil)
 	response.Body.Close()
@@ -353,6 +354,10 @@ stream {
 	assert.NotEqual(t, okEntry, "")
 	if strings.Contains(okEntry, "127.0.0.1") {
 		t.Errorf("access log entry carries the client address: %q", okEntry)
+	}
+	// owner 2026-12-01: no logs, full stop
+	if strings.Contains(okEntry, "nolog-test-agent") {
+		t.Errorf("access log entry carries the client's User-Agent: %q", okEntry)
 	}
 	assert.Equal(t, strings.Contains(okEntry, "lb.example.com"), true)
 }
