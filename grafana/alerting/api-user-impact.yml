@@ -1,0 +1,322 @@
+# user impact rules: slow or unanswered api requests and connected clients
+# dropping, file provisioned into grafana unified alerting (written to
+# <runDir>/provisioning/alerting by main.go at container start).
+#
+# on 2026-11-30 three client reconnect waves (17:14-17:48Z) and a LAN router
+# change (18:26-18:38Z) took the api's mean request time from ~40 ms to
+# 1.2-2.3 s, left up to 6-13% of its requests in a minute without an answer,
+# and cut the connected clients by up to a fifth. no alert fired: no rule
+# covered api latency, unanswered requests or a fall in connected clients,
+# and the slowdown was found two hours later. these rules watch what users
+# see, and each annotation says what to look at first.
+#
+# each rule here would have fired during that incident. the levels each
+# comment names were read from Mimir for 2026-11-28 22:30Z to 2026-11-30
+# 22:30Z, and api_user_impact_alerts_test.go replays their shapes. besides
+# the incident, those 48 hours held five other slowdowns that went
+# unalerted: about 00:04-00:10Z on both days, one during the 2026-11-29
+# nightly roll (11:04-11:13Z), and the 2026-11-29 network stall
+# (11:48-11:55Z) and empty location list (12:24-13:51Z).
+#
+# the api series are the router's own (server router/metrics.go), pushed by
+# each api process with env/service/block/host/instance labels (server
+# grafana.go); the connect series is each connect process's
+# connected_clients gauge (server connect/transport.go). alert exprs carry
+# no env filter, as in redis-cluster.yml, so each env is judged by itself.
+#
+# the group evaluates every 30 seconds, so a page goes out about a minute
+# after the api slows down. a missing series is not these rules' to report
+# (noDataState OK): a grafana roll leaves recent data unreadable for minutes,
+# and an empty result is no evidence of users waiting.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: api-user-impact
+    folder: urnetwork alerts
+    interval: 30s
+    rules:
+      # the api's mean request time over the last minute, every route
+      # together, as the release gates compute it (they use a 2-minute
+      # window). usually 26-88 ms a minute; 0.5-1.9 s in the waves and
+      # 2.1-2.3 s during the router change. a mean that stays above 200 ms
+      # for a minute is the postmortem's stop condition for any change in
+      # progress, so the rule pages on it: a minute after the mean first
+      # passed 200 ms, at 17:15:30, 17:36:30, 17:44:30 and 18:28:00, and for
+      # each of the five other slowdowns (0.8-4.1 s). it also sees milder,
+      # database-bound ones: during a heavy query on 2026-11-30 16:02-16:50Z
+      # the mean wandered between 0.1 and 0.5 s, and the rule would have
+      # fired and cleared about 7 times. outside those, no minute in the 48
+      # hours went above 0.42 s, and none stayed above 0.2 s for two.
+      - uid: api-slow-requests
+        title: ApiSlowRequests
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (rate(urnetwork_http_request_duration_seconds_sum{job="api"}[1m]))
+                / sum by (env) (rate(urnetwork_http_request_duration_seconds_count{job="api"}[1m]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: api, severity: page}
+        annotations:
+          summary: "The api's mean request time has been above 200 ms for a minute: {{ $values.A }} s over the last minute in {{ $labels.env }} (usually about 0.04 s). Pause any change in progress."
+          description: "Look first at the api's requests in flight by route (urnetwork_http_requests_inflight; a client reconnect wave shows as thousands of POST /connect/control), then PgBouncer's waiting clients, Redis dials failing in the api and connect logs (failed to dial after 1 attempts), and TCP retransmission timeouts on the Redis hosts (CacheHostTcpTimeouts; LAN loss)."
+        isPaused: false
+
+      # the share of api requests that ended without an answer: outcome
+      # canceled, the router's label for a request whose caller (the client,
+      # or the lb for it) went away first, or whose deadline ended it with a
+      # 503 (server router/router.go). this, not the 5xx, is the failure
+      # clients saw on 2026-11-30: 5xx stayed near 0.002%. usually 0.3-0.6%,
+      # and at most 1.5% in the 48 hours outside the slowdowns named above;
+      # 3.8-6.2% in the waves' worst minutes, 11-13% during the router change,
+      # and 2.2-40% in the five other slowdowns. 2% is the postmortem's stop
+      # condition. wave 3 held above it for only one minute-long window, two
+      # evaluations, so the rule holds 30 seconds, not a minute. below 10
+      # requests a second the share is left out: a nearly idle env's few
+      # requests say nothing. the api's 4-9 thousand a second never came near
+      # that, not even at 268 a second during the 2026-11-29 network stall,
+      # when 40% went unanswered.
+      - uid: api-unanswered-requests
+        title: ApiUnansweredRequests
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (rate(urnetwork_http_requests_total{job="api",outcome="canceled"}[1m]))
+                / (sum by (env) (rate(urnetwork_http_requests_total{job="api"}[1m])) > 10)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.02], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30s
+        labels: {service: api, severity: page}
+        annotations:
+          summary: "More than 2% of the api's requests in {{ $labels.env }} ended without an answer over the last minute (share {{ $values.A }}; usually 0.003-0.006): clients or the lb gave up waiting. Pause any change in progress."
+          description: "Look first at the api's requests in flight by route and its mean request time (ApiSlowRequests), then PgBouncer's waiting clients, Redis dials failing in the api and connect logs (failed to dial after 1 attempts), and TCP retransmission timeouts on the Redis hosts (CacheHostTcpTimeouts; LAN loss)."
+        isPaused: false
+
+      # connected clients across all of connect fell by more than a tenth
+      # from their highest level of the last 5 minutes, and stayed down for a
+      # minute. each block's processes are counted by the larger of them
+      # (max by host and block), not summed: a roll's old container drains
+      # while the new one fills, and a process that exits leaves its last
+      # value in queries for 5 minutes while its clients reconnect to
+      # another. a plain sum counted those clients twice, then fell 12-21% as
+      # the old series aged out, four times within an hour on the evening of
+      # 2026-11-29, while the block-by-block count held within 5%. the larger
+      # of the two hides at most the smaller of a rolling block's two counts;
+      # rolling many blocks at once reads as a deeper fall than the clients
+      # saw (wave 1, 20 blocks: 25% against 13%), and that is the kind of
+      # roll the postmortem retires. outside the slowdowns named above, the
+      # fall from the 5-minute high stayed under 9% in the 48 hours (99.9th
+      # percentile 6.8%). wave 2 fell 20% at once; the rule would have paged
+      # at 17:15:00 and 17:35:00, and on 2026-11-29 for the network stall
+      # (11:51) and the empty location list (12:31). wave 3 came back within
+      # a minute, which ConnectHostClientsDropped sees, and the router
+      # change's slow 9% fall over 8 minutes stays under it; the api rules
+      # fired first there. a 5-minute window, not 2: clients drained by a
+      # roll or lost to a slow api leave over minutes (wave 1's own total
+      # fell at most 8.5% within any 2).
+      - uid: connect-clients-dropped
+        title: ConnectClientsDropped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                1 - sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))
+                / max_over_time(sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))[5m:30s])
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.1], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: connect, severity: page}
+        annotations:
+          summary: "Connected clients in {{ $labels.env }} fell more than 10% below their 5-minute high and stayed down for a minute (fall {{ $values.A }})."
+          description: "Look first at connected clients by host and block (urnetwork_connect_connected_clients): a fall spread over every host is the clients' path or the api (ApiSlowRequests, ApiUnansweredRequests); one host is an address or that host. Then stop any roll or network change that moves clients."
+        isPaused: false
+
+      # one connect host lost clients worth more than a tenth of all
+      # connected clients within 5 minutes, and stayed down for a minute.
+      # moving a public address cuts every connection through it at once:
+      # wave 2 took one host from 59.5k clients to 12.1k within seconds, and
+      # wave 3 another from about 48k to 9.6k within a minute. those clients
+      # reconnect through other hosts within a minute or two, so the total
+      # comes back faster than ConnectClientsDropped holds (wave 3's total
+      # was 9% down for about 30 seconds), but the host stays down. the
+      # loss is measured against all clients, so a small host's swings stay
+      # well under it, and a roll within a host leaves the host's count where
+      # it was. in the 48 hours, outside the slowdowns named above, no host
+      # lost more than 4% of all clients this way. the rule would have paged at
+      # 17:35:00 and 17:44:30, and at 11:51 on 2026-11-29 for the network
+      # stall.
+      - uid: connect-host-clients-dropped
+        title: ConnectHostClientsDropped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (max_over_time(sum by (env, host) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))[5m:30s])
+                - sum by (env, host) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"})))
+                / on (env) group_left ()
+                max_over_time(sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))[5m:30s])
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.1], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: connect, severity: page}
+        annotations:
+          summary: "{{ $labels.host }} lost connected clients worth more than 10% of all clients in {{ $labels.env }} within 5 minutes and stayed down for a minute (share {{ $values.A }})."
+          description: "Look first at what changed on {{ $labels.host }}: a public address moved, a network change, or its connect blocks restarted together. Drain connections, not only DNS, before moving an address. Then check that the clients came back through the other hosts (ConnectClientsDropped) and the api (ApiSlowRequests)."
+        isPaused: false
+
+      # TCP retransmission timeouts on the Redis hosts, the hosts with
+      # redis_up series (edge-5 and edge-6), from the counters
+      # tcp-counters.timer ships (see tcp-listen.yml). they are the clearest
+      # trace of packets lost between hosts: usually 20-35 a second
+      # (99th percentile 100-160), 1-3.4 thousand a second while packets
+      # were lost in wave 1 and during the router change, and 10-20 thousand
+      # in the 2026-11-29 network stall. other hosts run far higher (edge-0
+      # 200-700 a second), so the rule takes only the Redis hosts. waves 2
+      # and 3 had loss in one 15-second sample each, which a 2-minute rate
+      # does not hold above 500; there the api rules fire. it warns: it says
+      # whether a slowdown is the LAN, and would have warned at 17:16:30 and
+      # 18:28:00, at 11:49 on 2026-11-29, and once more in the 48 hours, for
+      # a burst of about 600 a second on edge-6 on 2026-11-30 at 14:31-14:33.
+      - uid: cache-host-tcp-timeouts
+        title: CacheHostTcpTimeouts
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, host) (rate(node_netstat_TcpExt_TCPTimeouts[2m]))
+                and on (env, host) count by (env, host) (redis_up)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [500], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: tcp-timeouts, severity: warn}
+        annotations:
+          summary: "{{ $labels.host }} has had more than 500 TCP retransmission timeouts a second for a minute ({{ $values.A }}/s over 2 minutes; usually 20-35): packets to or from the Redis host are being lost."
+          description: "Look first at retransmits and timeouts on the other hosts (node_netstat_Tcp_RetransSegs, node_netstat_TcpExt_TCPTimeouts) and the LAN's packet rate: loss on every path through the LAN router is the LAN. Stop any LAN, router or client-moving change, and watch the api (ApiSlowRequests, ApiUnansweredRequests)."
+        isPaused: false
