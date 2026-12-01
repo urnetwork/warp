@@ -251,13 +251,14 @@ error_log stderr;
 events { worker_connections 16; }
 http {
     log_format noclientaddr '$time_iso8601 $connection $connection_requests '
-                            '$host "$request" $status $body_bytes_sent $request_time '
+                            '$server_name "$request" $status $body_bytes_sent $request_time '
                             '$upstream_addr $upstream_status $upstream_response_time';
     access_log /dev/stdout noclientaddr;
     error_log stderr;
     upstream dead { server 127.0.0.1:%d; }
     server {
         listen %d;
+        server_name lb.example.com;
         location /ok { return 200 "ok\n"; }
         location /dead { proxy_pass http://dead; }
     }
@@ -298,8 +299,9 @@ stream {
 	// address could be the client's
 	request, err := http.NewRequest("GET", okUrl, nil)
 	assert.Equal(t, err, nil)
-	// $host comes from here, so an address in the entry can only be the client
-	request.Host = "lb.example.com"
+	// a client-chosen host the entry must not carry: the entry names the
+	// server block that answered ($server_name), never the request's Host
+	request.Host = "client-chosen.example"
 	// a client detail the entry must not carry either
 	request.Header.Set("User-Agent", "nolog-test-agent/1")
 	response, err := http.DefaultClient.Do(request)
@@ -358,6 +360,9 @@ stream {
 	// owner 2026-12-01: no logs, full stop
 	if strings.Contains(okEntry, "nolog-test-agent") {
 		t.Errorf("access log entry carries the client's User-Agent: %q", okEntry)
+	}
+	if strings.Contains(okEntry, "client-chosen.example") {
+		t.Errorf("access log entry carries the client's Host: %q", okEntry)
 	}
 	assert.Equal(t, strings.Contains(okEntry, "lb.example.com"), true)
 }
