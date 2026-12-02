@@ -10,9 +10,10 @@
 #
 # the frame series are each process's own, pushed with env/job/host/instance
 # labels (server connect); the chain series are server
-# controller/st_client_key_endpoints.go's, and are absent before it runs. a missing series
-# is not these rules' to report (noDataState OK). alert exprs carry no env
-# filter, so each env is judged by itself.
+# controller/st_client_key_endpoints.go's, which count only while st.yml lists
+# client_key_rpc_urls, so the two rules on them are quiet with rpc_urls alone. a
+# missing series is not these rules' to report (noDataState OK). alert exprs
+# carry no env filter, so each env is judged by itself.
 #
 # only rules are provisioned here. the slack contact point that
 # `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
@@ -70,7 +71,7 @@ groups:
         labels: {service: client-key, severity: page}
         annotations:
           summary: "No client-key registration has succeeded on {{ $labels.job }} in {{ $labels.env }} for three minutes (share {{ $values.A }}): new encrypted connections cannot open, while connected clients and traffic look normal."
-          description: "Registration reads the chain first and fails closed without it. Look first at the chain endpoints (urnetwork_client_key_chain_reads_total by endpoint and result; st.yml rpc_urls, then client_key_rpc_urls) and at the site and the vpn path that host the first one, then at the database. The fix is an endpoint that answers: restore the first one, or list another in client_key_rpc_urls and restart the service."
+          description: "Registration reads the chain first and fails closed without it. Look first at the chain endpoints (st.yml rpc_urls, then client_key_rpc_urls; urnetwork_client_key_chain_reads_total by endpoint and result, which counts only with client_key_rpc_urls) and at the site and the vpn path that host the first one, then at the database. The fix is an endpoint that answers: restore the first one, or list another in client_key_rpc_urls and restart the service."
         isPaused: false
 
       # an endpoint that has answered fewer than one in twenty of the client-key
