@@ -1,0 +1,162 @@
+# client-key registration rules: a window client that requires encrypted
+# sessions waits for its key's registration, so when registrations fail no new
+# connection opens, while every total (connected clients, contracts, traffic,
+# latency) stays as it was.
+#
+# on 2026-12-02 the site that hosts the one chain endpoint registration reads
+# lost its internet from 06:00Z to 14:11Z, and again at 15:03-15:08Z. no
+# registration succeeded on api, connect or taskworker, and no rule covered it:
+# the rules on that site's own jobs fired, and named those jobs and not clients.
+#
+# the frame series are each process's own, pushed with env/job/host/instance
+# labels (server connect); the chain series are server
+# controller/st_client_key_endpoints.go's, and are absent before it runs. a missing series
+# is not these rules' to report (noDataState OK). alert exprs carry no env
+# filter, so each env is judged by itself.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: client-key-registration
+    folder: urnetwork alerts
+    interval: 30s
+    rules:
+      # the share of a job's client_key control frames that registered, over the
+      # last minute: 0.99 or more on api and 1 on taskworker, and 0.56-0.92 on
+      # connect, whose failures are clients that retry for other reasons
+      # (2026-12-01 00:00Z to 2026-12-02 06:00Z, read every 30 minutes). it was 0
+      # on all three for the whole of the outage. below 5% for three minutes is
+      # no registration at all, and pages about four minutes after the last one.
+      # each job by itself: connect alone can lose its chain read. below half a
+      # frame a second the share says nothing.
+      - uid: client-key-registrations-zero
+        title: ClientKeyRegistrationsZero
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, job) (rate(urnetwork_connect_control_frames_total{message="client_key",outcome="handler_ok"}[1m]))
+                / (sum by (env, job) (rate(urnetwork_connect_control_frames_total{message="client_key"}[1m])) > 0.5)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.05], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 3m
+        labels: {service: client-key, severity: page}
+        annotations:
+          summary: "No client-key registration has succeeded on {{ $labels.job }} in {{ $labels.env }} for three minutes (share {{ $values.A }}): new encrypted connections cannot open, while connected clients and traffic look normal."
+          description: "Registration reads the chain first and fails closed without it. Look first at the chain endpoints (urnetwork_client_key_chain_reads_total by endpoint and result, st.yml rpc_urls) and at the site and the vpn path that host the first one, then at the database. The fix is an endpoint that answers: restore the first one, or list another and restart the service."
+        isPaused: false
+
+      # an endpoint that has answered fewer than one in twenty of the client-key
+      # reads it was asked for, for ten minutes, while another serves: the next
+      # failure stops registrations. a failed endpoint rests for at most a minute
+      # and is then asked again, so a dead one keeps being counted.
+      - uid: client-key-chain-endpoint-down
+        title: ClientKeyChainEndpointDown
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, endpoint) (rate(urnetwork_client_key_chain_reads_total{result="ok"}[5m]) or 0 * rate(urnetwork_client_key_chain_reads_total[5m]))
+                / (sum by (env, endpoint) (rate(urnetwork_client_key_chain_reads_total[5m])) > 0)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.05], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: client-key, severity: warn}
+        annotations:
+          summary: "The chain endpoint at position {{ $labels.endpoint }} of st.yml's rpc_urls has answered almost no client-key read in {{ $labels.env }} for ten minutes; registrations run on the others."
+          description: "urnetwork_client_key_chain_reads_total{endpoint=...} says why: unreachable (the site or the vpn path), stale (the node stopped following the chain) or refused (another chain, or a node without the state). urnetwork_client_key_chain_finalized_block and _finalized_age_seconds say how far behind it is."
+        isPaused: false
+
+      # the endpoints, or an endpoint and what a process accepted before, gave one
+      # finalized block different hashes. one of them is on another chain or lies,
+      # and unless more endpoints agree than disagree no registration is signed.
+      # it never happened before the metric existed.
+      - uid: client-key-chain-contested
+        title: ClientKeyChainContested
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum by (env) (increase(urnetwork_client_key_chain_reads_total{result="contested"}[10m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: client-key, severity: page}
+        annotations:
+          summary: "The chain endpoints disagree on a finalized block in {{ $labels.env }}: client-key reads refused {{ $values.A }} answers as contested in ten minutes."
+          description: "The api, connect and taskworker logs name the block and the hashes (client-key chain endpoints disagree). Compare each endpoint's eth_getBlockByNumber for it, remove the one that is wrong from st.yml's rpc_urls, and restart the services that read it."
+        isPaused: false
