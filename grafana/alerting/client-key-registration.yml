@@ -70,7 +70,7 @@ groups:
         labels: {service: client-key, severity: page}
         annotations:
           summary: "No client-key registration has succeeded on {{ $labels.job }} in {{ $labels.env }} for three minutes (share {{ $values.A }}): new encrypted connections cannot open, while connected clients and traffic look normal."
-          description: "Registration reads the chain first and fails closed without it. Look first at the chain endpoints (urnetwork_client_key_chain_reads_total by endpoint and result, st.yml rpc_urls) and at the site and the vpn path that host the first one, then at the database. The fix is an endpoint that answers: restore the first one, or list another and restart the service."
+          description: "Registration reads the chain first and fails closed without it. Look first at the chain endpoints (urnetwork_client_key_chain_reads_total by endpoint and result; st.yml rpc_urls, then client_key_rpc_urls) and at the site and the vpn path that host the first one, then at the database. The fix is an endpoint that answers: restore the first one, or list another in client_key_rpc_urls and restart the service."
         isPaused: false
 
       # an endpoint that has answered fewer than one in twenty of the client-key
@@ -114,7 +114,7 @@ groups:
         for: 10m
         labels: {service: client-key, severity: warn}
         annotations:
-          summary: "The chain endpoint at position {{ $labels.endpoint }} of st.yml's rpc_urls has answered almost no client-key read in {{ $labels.env }} for ten minutes; registrations run on the others."
+          summary: "The chain endpoint at position {{ $labels.endpoint }} (st.yml rpc_urls, then client_key_rpc_urls) has answered almost no client-key read in {{ $labels.env }} for ten minutes; registrations run on the others."
           description: "urnetwork_client_key_chain_reads_total{endpoint=...} says why: unreachable (the site or the vpn path), stale (the node stopped following the chain) or refused (another chain, or a node without the state). urnetwork_client_key_chain_finalized_block and _finalized_age_seconds say how far behind it is."
         isPaused: false
 
@@ -158,5 +158,5 @@ groups:
         labels: {service: client-key, severity: page}
         annotations:
           summary: "The chain endpoints disagree on a finalized block in {{ $labels.env }}: client-key reads refused {{ $values.A }} answers as contested in ten minutes."
-          description: "The api, connect and taskworker logs name the block and the hashes (client-key chain endpoints disagree). Compare each endpoint's eth_getBlockByNumber for it, remove the one that is wrong from st.yml's rpc_urls, and restart the services that read it."
+          description: "The api, connect and taskworker logs name the block and the hashes (client-key chain endpoints disagree). Compare each endpoint's eth_getBlockByNumber for it, remove the one that is wrong from st.yml, and restart the services that read it."
         isPaused: false
