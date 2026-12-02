@@ -26,7 +26,7 @@ import (
 	"testing"
 )
 
-// The names W10 and QD-012 give mmm: recurd.dev's two, which forward to ur.io/recurd, and the page
+// The names W10 and QD-012 give mmm: recurd.dev's two, which forward to ur.io/app, and the page
 // Worker's key origin.
 var sidecarBlockMmmAliases = []string{"recurd.dev", "www.recurd.dev", "sidecar.ur.io"}
 

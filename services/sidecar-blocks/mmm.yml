@@ -1,5 +1,5 @@
-# mmm (DESIGN §19.5 W10, owner decision 15; QD-012, plan-SDK-small-readings #3): mmm answers recurd.dev and
-# www.recurd.dev with a 301 to https://ur.io/recurd, and serves sidecar.ur.io, the page Worker's key origin (§18.8),
+# mmm (DESIGN §19.5 W10, owner decisions 15 and 820; QD-012, plan-SDK-small-readings #3): mmm answers recurd.dev and
+# www.recurd.dev with a 301 to https://ur.io/app, and serves sidecar.ur.io, the page Worker's key origin (§18.8),
 # both from mmm/mmm/nginx/nginx.conf.j2. The lb terminates TLS for all three under certificates warpctl certs issue
 # makes (W5), which follows domains and every expose alias, so recurd.dev joins domains. A domain's registrar decides
 # which DNS provider warpctl certs issue and warpctl dns use, and recurd.dev's is the owner's to give: replace its

@@ -91,4 +91,5 @@ ur
 urnetwork
 bringyour
 recurd
+sidecar
 burner
