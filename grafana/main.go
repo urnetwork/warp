@@ -161,7 +161,6 @@ const logsDrilldownPluginID = "grafana-lokiexplore-app"
 const logsDrilldownExplorePath = "/a/grafana-lokiexplore-app/explore"
 const maxLokiPushBodyBytes = 16 * 1024 * 1024
 const maxMimirPushBodyBytes = 32 * 1024 * 1024
-const maxStatsPushBodyBytes = 4 * 1024 * 1024
 const maxRingTcpSessions = 256
 const maxRingUdpSessions = 256
 const maxRingUdpDatagramsPerSecond = 1024
@@ -634,7 +633,7 @@ func main() {
 	}()
 
 	err = serveBeforeStoppingChildren(frontEvent, childEvent, func() error {
-		return serve(frontEvent, env, lanIp, publishIps, ringHosts, hostSettings, &grafanaConfig, readyChecks, lokiHttpPort, grafanaHttpPort, mimirHttpPort, alertmanagerListenPort, localPort, lokiRing, mimirRing)
+		return serve(frontEvent, env, host, lanIp, publishIps, ringHosts, hostSettings, &grafanaConfig, readyChecks, lokiHttpPort, grafanaHttpPort, mimirHttpPort, alertmanagerListenPort, localPort, lokiRing, mimirRing)
 	})
 
 	// Wait for the children after every accepting front has drained. Loki and
@@ -1967,7 +1966,9 @@ type publishHandlers struct {
 func newPublishMux(handlers publishHandlers) *http.ServeMux {
 	publishMux := http.NewServeMux()
 	publishMux.Handle("/loki/api/v1/push", authenticatedPushHandler(handlers.users, maxLokiPushBodyBytes, handlers.lokiProxy))
-	publishMux.Handle("/metrics/job/", authenticatedPushHandler(handlers.users, maxStatsPushBodyBytes, handlers.statsPushHandler))
+	// the stats push handler bounds its own body, so it can answer a push over
+	// its limit with that limit (statsPushSettings.MaxBodyBytes)
+	publishMux.Handle("/metrics/job/", requireRole(handlers.users, "push", handlers.statsPushHandler))
 	publishMux.Handle("/api/v1/push", authenticatedPushHandler(handlers.users, maxMimirPushBodyBytes, handlers.mimirProxy))
 	return publishMux
 }
@@ -2563,7 +2564,7 @@ func activatePublishListeners(publishListeners []publishListener, serveErrors ch
 	return nil
 }
 
-func serve(event *warp.Event, env string, lanIp string, publishIps []string, ringHosts []string, hostSettings *HostSettings, grafanaConfig *GrafanaConfig, readyChecks []childReadyCheck, lokiHttpPort int, grafanaHttpPort int, mimirHttpPort int, alertmanagerListenPort int, localPort int, lokiRing ringProxyPorts, mimirRing ringProxyPorts) error {
+func serve(event *warp.Event, env string, host string, lanIp string, publishIps []string, ringHosts []string, hostSettings *HostSettings, grafanaConfig *GrafanaConfig, readyChecks []childReadyCheck, lokiHttpPort int, grafanaHttpPort int, mimirHttpPort int, alertmanagerListenPort int, localPort int, lokiRing ringProxyPorts, mimirRing ringProxyPorts) error {
 	lokiUrl, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", lokiHttpPort))
 	if err != nil {
 		return err
@@ -2625,7 +2626,7 @@ func serve(event *warp.Event, env string, lanIp string, publishIps []string, rin
 	})
 	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(grafanaConfig.Users, maxLokiPushBodyBytes, lokiProxy))
 	mux.Handle("/loki/", requireRole(grafanaConfig.Users, "query", lokiProxy))
-	mux.Handle("/metrics/job/", authenticatedPushHandler(grafanaConfig.Users, maxStatsPushBodyBytes, statsPushHandler))
+	mux.Handle("/metrics/job/", requireRole(grafanaConfig.Users, "push", statsPushHandler))
 	mux.Handle("/api/v1/push", authenticatedPushHandler(grafanaConfig.Users, maxMimirPushBodyBytes, mimirProxy))
 	mux.Handle("/prometheus/", requireRole(grafanaConfig.Users, "query", mimirProxy))
 	mux.HandleFunc("/stats", publicStats.serveHtml)
@@ -2722,6 +2723,9 @@ func serve(event *warp.Event, env string, lanIp string, publishIps []string, rin
 		drainFronts(shutdownCtx, server, localServer, loopbackServer)
 		return startupErr
 	}
+
+	// the co-located mimir is ready: the publishers activate after it
+	go statsPushHandler.runMetricsPublisher(event.Ctx, frontMetricsLabels(env, host))
 
 	return waitAndDrainFronts(event, serveErrors, server, localServer, loopbackServer)
 }
