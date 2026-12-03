@@ -872,6 +872,22 @@ func TestVyosLanRouterOnOnePort(t *testing.T) {
 			t.Errorf("%s is a bridge member of %v", port, got)
 		}
 	}
+	// with both, lan_port wins and the bridge list is what an older warpctl
+	// renders; the result is the same
+	both := newVyosTestGeneratorWith(t, func(servicesYaml string) string {
+		out := strings.Replace(servicesYaml, "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n", "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n        lan_port: eth7\n", 1)
+		if out == servicesYaml {
+			t.Fatal("the lan router fixture has changed: no bridge_interfaces list to replace")
+		}
+		return out
+	})
+	bothConfig, err := both.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := bothConfig.String(), config.String(); got != want {
+		t.Error("with bridge_interfaces also listed, lan_port does not win")
+	}
 	// everything but the lan's port and the resolver's interface is the bridged
 	// router's: its firewall, dhcp, nat, adverts and system
 	for _, section := range [][]string{{"firewall"}, {"service", "dhcp-server"}, {"service", "nat"}, {"protocols"}, {"system"}} {

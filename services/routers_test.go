@@ -511,12 +511,6 @@ func TestLoadServicesConfigRejectsBadRouters(t *testing.T) {
 			},
 			"only a lan router has one",
 		},
-		"lan port and a bridge": {
-			func(s string) string {
-				return strings.Replace(s, "lan_interfaces: [eth3, eth8]\n        bridge_interfaces: [eth0, eth2]\n", "class: lan\n        bridge_interfaces: [eth0, eth2]\n        lan_port: eth7\n", 1)
-			},
-			"both bridge_interfaces and lan_port",
-		},
 		"lan port is the wan": {
 			func(s string) string {
 				return strings.Replace(s, "lan_interfaces: [eth3, eth8]\n        bridge_interfaces: [eth0, eth2]\n", "class: lan\n        lan_port: eth1\n", 1)
@@ -643,6 +637,15 @@ func TestLoadServicesConfigRejectsBadRouterInterfaces(t *testing.T) {
 		lanPort = without
 	}
 	if err := loadInlineServices(t, lanPort); err != nil {
+		t.Fatal(err)
+	}
+	// bridge_interfaces may stay listed for a warpctl that predates lan_port,
+	// with the same port in both: lan_port wins
+	both := strings.Replace(lanPort, "lan_port: eth7\n", "lan_port: eth7\n        bridge_interfaces: [eth0, eth2, eth7]\n", 1)
+	if both == lanPort {
+		t.Fatal("the lan port fixture has changed")
+	}
+	if err := loadInlineServices(t, both); err != nil {
 		t.Fatal(err)
 	}
 	// a gateway of ours: its gateways entry, the isp link and the block ports

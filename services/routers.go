@@ -139,9 +139,6 @@ func validateRouters(servicesConfig *ServicesConfig) error {
 			if router.LanPort == "" && len(router.BridgeInterfaces) == 0 {
 				return fmt.Errorf("router %q has no bridge_interfaces and no lan_port", name)
 			}
-			if router.LanPort != "" && len(router.BridgeInterfaces) != 0 {
-				return fmt.Errorf("router %q has both bridge_interfaces and lan_port; its lan is on one of them", name)
-			}
 			if err := validateRouterPublicPorts(name, router); err != nil {
 				return err
 			}
@@ -175,6 +172,10 @@ func validateRouters(servicesConfig *ServicesConfig) error {
 		for _, bridgeInterface := range router.BridgeInterfaces {
 			if !routerInterfaceNamePattern.MatchString(bridgeInterface) {
 				return fmt.Errorf("router %q bridge interface %q is not an interface name", name, bridgeInterface)
+			}
+			// with a lan_port the list is only for a warpctl that predates it
+			if router.LanPort != "" {
+				continue
 			}
 			if seenInterfaces[bridgeInterface] {
 				return fmt.Errorf("router %q lists interface %s twice", name, bridgeInterface)
