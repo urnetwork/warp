@@ -872,7 +872,7 @@ func (self *VyosGenerator) generateEdge(router string, routerConfig *services.Ro
 	// service
 	service := root.Child("service")
 	vyosDhcp(service, addresses.lanIpv4, nil)
-	vyosCommonServices(service, routerConfig)
+	vyosCommonServices(service, routerConfig, "br0")
 	nat := service.Child("nat")
 	vyosMasquerade(nat, routerConfig, addresses, !routerConfig.MasqueradeWanBlock)
 
@@ -927,7 +927,7 @@ func (self *VyosGenerator) generateGatewayEdge(router string, routerConfig *serv
 
 	service := root.Child("service")
 	vyosDhcp(service, addresses.lanIpv4, nil)
-	vyosCommonServices(service, routerConfig)
+	vyosCommonServices(service, routerConfig, "br0")
 	nat := service.Child("nat")
 	vyosMasquerade(nat, routerConfig, addresses, !routerConfig.MasqueradeWanBlock)
 
@@ -1108,8 +1108,10 @@ func (self *VyosGenerator) renderAttachments(router string, routerConfig *servic
 	return nil
 }
 
-// generateLan renders a lan router: every port but the WAN bridged into
-// the regional lan, the hosts pinned by dhcp to the addresses of
+// generateLan renders a lan router: the WAN port, and the lan on either the
+// br0 bridge of bridge_interfaces (every port but the WAN) or, with lan_port,
+// that port alone: the hosts then are on a hardware switch behind it. The
+// hosts are pinned by dhcp to the addresses of
 // config/<env>/settings.yml lan_hosts, the lan masqueraded, and the
 // declared public ports forwarded to lan hosts. Nothing from the WAN block
 // is admitted into the lan on its own: a private lan has no "allow local".
@@ -1134,9 +1136,17 @@ func (self *VyosGenerator) generateLan(router string, routerConfig *services.Rou
 
 	// interfaces
 	interfaces := root.Child("interfaces")
-	bridge := vyosBridge(interfaces, routerConfig, addresses.lanIpv4.String(), netip.PrefixFrom(bridgeAddress6, 64).String())
+	lanAddresses := []string{addresses.lanIpv4.String(), netip.PrefixFrom(bridgeAddress6, 64).String()}
+	lanInterface := "br0"
+	var lanNode *vyos.Node
+	if routerConfig.LanPort == "" {
+		lanNode = vyosBridge(interfaces, routerConfig, lanAddresses...)
+	} else {
+		lanInterface = routerConfig.LanPort
+		lanNode = vyosLanPort(interfaces, routerConfig, lanAddresses...)
+	}
 	// the hosts resolve through the router, on both families
-	vyosRouterAdvert(bridge, bridgeIpv6, []string{bridgeAddress6.String()})
+	vyosRouterAdvert(lanNode, bridgeIpv6, []string{bridgeAddress6.String()})
 	vyosWanInterface(interfaces, routerConfig, addresses, false)
 	interfaces.Tag("loopback", "lo")
 	interfaces.Tag("openvpn", "vtun1").SetLeaf("config-file", routerConfig.GetManagementVpnConfigFile())
@@ -1146,7 +1156,7 @@ func (self *VyosGenerator) generateLan(router string, routerConfig *services.Rou
 	// service
 	service := root.Child("service")
 	vyosDhcp(service, addresses.lanIpv4, lanHosts)
-	vyosCommonServices(service, routerConfig)
+	vyosCommonServices(service, routerConfig, lanInterface)
 	nat := service.Child("nat")
 	ruleNumber := vyosHostRuleStart
 	publicPorts := maps.Keys(routerConfig.PublicPorts)
@@ -1315,6 +1325,17 @@ func vyosBridge(interfaces *vyos.Node, routerConfig *services.RouterConfig, brid
 	return bridge
 }
 
+// vyosLanPort renders the lan on one port: the hosts are on a hardware switch
+// behind it, so nothing is bridged in software.
+func vyosLanPort(interfaces *vyos.Node, routerConfig *services.RouterConfig, addresses ...string) *vyos.Node {
+	ethernet := interfaces.Tag("ethernet", routerConfig.LanPort)
+	ethernet.SetLeaf("address", addresses...)
+	ethernet.SetLeaf("description", "Local LAN")
+	ethernet.SetLeaf("duplex", "auto")
+	ethernet.SetLeaf("speed", "auto")
+	return ethernet
+}
+
 // vyosWanInterface renders the WAN port with its firewall; proxyArp lets
 // an edge router answer for the hosts whose addresses it routes.
 func vyosWanInterface(interfaces *vyos.Node, routerConfig *services.RouterConfig, addresses *vyosAddresses, proxyArp bool) {
@@ -1402,12 +1423,13 @@ func vyosDhcp(service *vyos.Node, lanIpv4 netip.Prefix, staticMappings map[strin
 	dhcp.SetLeaf("use-dnsmasq", "disable")
 }
 
-// vyosCommonServices renders the resolver, the gui, ssh and uisp.
-func vyosCommonServices(service *vyos.Node, routerConfig *services.RouterConfig) {
+// vyosCommonServices renders the resolver, the gui, ssh and uisp. The resolver
+// listens on the interface that carries the lan or the management bridge.
+func vyosCommonServices(service *vyos.Node, routerConfig *services.RouterConfig, listenOn string) {
 	forwarding := service.Child("dns").Child("forwarding")
 	forwarding.SetLeaf("cache-size", "10000")
 	forwarding.SetLeaf("force-public-dns-boost")
-	forwarding.SetLeaf("listen-on", "br0")
+	forwarding.SetLeaf("listen-on", listenOn)
 	gui := service.Child("gui")
 	gui.SetLeaf("http-port", "80")
 	gui.SetLeaf("https-port", "443")

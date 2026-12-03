@@ -505,6 +505,30 @@ func TestLoadServicesConfigRejectsBadRouters(t *testing.T) {
 			},
 			"every port but the WAN is a bridge_interfaces member",
 		},
+		"lan port on an edge router": {
+			func(s string) string {
+				return strings.Replace(s, "bridge_interfaces: [eth0, eth2]\n", "bridge_interfaces: [eth0, eth2]\n        lan_port: eth7\n", 1)
+			},
+			"only a lan router has one",
+		},
+		"lan port and a bridge": {
+			func(s string) string {
+				return strings.Replace(s, "lan_interfaces: [eth3, eth8]\n        bridge_interfaces: [eth0, eth2]\n", "class: lan\n        bridge_interfaces: [eth0, eth2]\n        lan_port: eth7\n", 1)
+			},
+			"both bridge_interfaces and lan_port",
+		},
+		"lan port is the wan": {
+			func(s string) string {
+				return strings.Replace(s, "lan_interfaces: [eth3, eth8]\n        bridge_interfaces: [eth0, eth2]\n", "class: lan\n        lan_port: eth1\n", 1)
+			},
+			"is its WAN interface",
+		},
+		"lan port is not an interface name": {
+			func(s string) string {
+				return strings.Replace(s, "lan_interfaces: [eth3, eth8]\n        bridge_interfaces: [eth0, eth2]\n", "class: lan\n        lan_port: \"eth7/1\"\n", 1)
+			},
+			"not an interface name",
+		},
 		"lan router without a bridge": {
 			func(s string) string {
 				return strings.Replace(s, "lan_interfaces: [eth3, eth8]\n        bridge_interfaces: [eth0, eth2]\n", "class: lan\n", 1)
@@ -608,6 +632,18 @@ func TestLoadServicesConfigRejectsBadRouterInterfaces(t *testing.T) {
 	lanRouter := strings.Replace(routerFixtureHead+routerFixtureVersions, "lan_interfaces: [eth3, eth8]\n        bridge_interfaces: [eth0, eth2]\n", "class: lan\n        bridge_interfaces: [eth0, eth2, eth3, eth8]\n", 1)
 	if err := loadInlineServices(t, lanRouter); err == nil || !strings.Contains(err.Error(), "is a lan router, not an edge router") {
 		t.Fatalf("err = %v, want the lan attachment refused", err)
+	}
+	// a lan router on one port, with no bridge
+	lanPort := strings.Replace(routerFixtureHead+routerFixtureVersions, "lan_interfaces: [eth3, eth8]\n        bridge_interfaces: [eth0, eth2]\n", "class: lan\n        lan_port: eth7\n", 1)
+	for _, attachment := range []string{"                    router: r-us-tst-5-8\n                    router_interface: eth8\n                    router_tcp_forward_ports:\n                        8022: 22\n", "                    router: r-us-tst-5-8\n                    router_interface: eth3\n"} {
+		without := strings.Replace(lanPort, attachment, "", 1)
+		if without == lanPort {
+			t.Fatal("the fixture's attachments have changed")
+		}
+		lanPort = without
+	}
+	if err := loadInlineServices(t, lanPort); err != nil {
+		t.Fatal(err)
 	}
 	// a gateway of ours: its gateways entry, the isp link and the block ports
 	gateway := strings.Replace(routerFixtureHead+routerFixtureVersions, "routers:\n", "routers:\n    r-us-tst-5-gateway-1:\n        class: gateway\n        management_ipv4: 172.28.208.14\n        isp_interface: eth1\n        wan_ipv4: 203.0.113.94/27\n        isp_ipv6: 2001:db8:a2:1::/126\n        block_interfaces: [eth3, eth4]\n        bridge_interfaces: [eth2]\n        lan_ipv4: 192.168.201.1/24\n        unms: k\n        edgeos_release: v3\n        edgeos_config_version: x\n        login:\n            ubnt:\n                encrypted_password: h\n                public_keys:\n                    fleet:\n                        type: ssh-ed25519\n                        key: AAAA\n", 1)

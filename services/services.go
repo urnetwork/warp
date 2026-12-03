@@ -206,6 +206,11 @@ type RouterConfig struct {
 	// the ports bridged into the management bridge (a lan router's lan; on
 	// a gateway the management port, eth2 by convention)
 	BridgeInterfaces []string `yaml:"bridge_interfaces,omitempty"`
+	// lan class only: the single port that carries the router's lan when it
+	// is not bridged, i.e. the hosts are on a hardware switch behind it and
+	// the router bridges no host-to-host traffic. Exclusive with
+	// bridge_interfaces.
+	LanPort string `yaml:"lan_port,omitempty"`
 	// overrides the 192.168.nm.1/24 management bridge address. A gateway has
 	// no router id and a router whose m is a letter has no decimal one, so
 	// their management bridges need it: by convention gateway k uses
