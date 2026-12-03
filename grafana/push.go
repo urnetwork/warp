@@ -9,8 +9,15 @@ package main
 // (see server/grafana.go in the server repo).
 // unlike a pushgateway, nothing is stored here: series go stale in mimir
 // when a service stops pushing
+//
+// a push is one process's whole registry, so a refused push is every metric of
+// that process. The front therefore says why it refused one, to the process
+// and in its own metrics, and counts how large the pushes are (push_metrics.go,
+// which alerting/stats-push.yml reads).
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -22,6 +29,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang/snappy"
@@ -33,10 +41,56 @@ import (
 )
 
 const (
-	maxPushBodyBytes            = 8 * 1024 * 1024
 	maxMimirRejectionBodyBytes  = 4 * 1024
 	maxRejectedFamilyClassCount = 16
 )
+
+// The limits of the stats push receiver and the windows of its metrics.
+type statsPushSettings struct {
+	// The largest push body, in bytes of the format the client sends (the
+	// services send length-delimited protobuf). The only limit on a push: the
+	// routes do not bound its body a second time. On 2026-12-03 the last
+	// taskworker push accepted was 49,447 series in 3.94 MiB, 84 bytes a
+	// series (5.08 MiB as text); the next was over the 4 MiB the routes then
+	// admitted, and nine of ten taskworkers had no metrics. The largest push
+	// of another service was an api process's, 1.1 MiB. 16 MiB is four of
+	// that taskworker push, about 195,000 series. The server repo's
+	// grafana.go states the same limit for its registry tests.
+	MaxBodyBytes int64
+	// The bodies being decoded and forwarded at once, in bytes, over every
+	// push of this front. It is what bounds the front's memory: a push in
+	// progress holds about 12 times its body (its families, the remote write
+	// made of them and the compressed copy). The pushes of a host's processes,
+	// all at once, are under 20 MiB of bodies. A push that does not fit is
+	// answered 503 at once; its process pushes again 15 seconds later.
+	MaxInflightBodyBytes int64
+	// How often the front writes its own metrics to mimir, as often as the
+	// services push theirs.
+	PublishInterval time.Duration
+	// How long the largest push of a job class is remembered. At most twice
+	// this, and at least this.
+	PeakWindow time.Duration
+	// A source (one process) with no push for this long no longer pushes.
+	SourceIdleTimeout time.Duration
+	// A source that still pushes and had none accepted for this long is
+	// refused.
+	SourceRefusedTimeout time.Duration
+	// The sources followed at once. A host has tens of processes, twice that
+	// through a deploy. A source over the cap is served and not followed.
+	MaxSources int
+}
+
+func defaultStatsPushSettings() *statsPushSettings {
+	return &statsPushSettings{
+		MaxBodyBytes:         16 * 1024 * 1024,
+		MaxInflightBodyBytes: 64 * 1024 * 1024,
+		PublishInterval:      15 * time.Second,
+		PeakWindow:           5 * time.Minute,
+		SourceIdleTimeout:    2 * time.Minute,
+		SourceRefusedTimeout: 5 * time.Minute,
+		MaxSources:           1024,
+	}
+}
 
 // Job labels of the services that push here. A rejection diagnostic names only
 // these; any other caller-chosen label is logged as "other".
@@ -58,14 +112,24 @@ var (
 type statsPushHandler struct {
 	mimirPushUrl string
 	httpClient   *http.Client
+	settings     *statsPushSettings
+	metrics      *statsPushMetrics
+	inflight     *pushByteBudget
 }
 
 func newStatsPushHandler(mimirUrl *url.URL) *statsPushHandler {
+	return newStatsPushHandlerWithSettings(mimirUrl, defaultStatsPushSettings())
+}
+
+func newStatsPushHandlerWithSettings(mimirUrl *url.URL, settings *statsPushSettings) *statsPushHandler {
 	return &statsPushHandler{
 		mimirPushUrl: mimirUrl.JoinPath("/api/v1/push").String(),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
+		settings: settings,
+		metrics:  newStatsPushMetrics(settings),
+		inflight: &pushByteBudget{capacity: settings.MaxInflightBodyBytes},
 	}
 }
 
@@ -82,34 +146,58 @@ func (self *statsPushHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	push := newStatsPush(groupingLabels, r.ContentLength)
+	defer func() {
+		self.metrics.observe(push, time.Now())
+	}()
 
-	body := http.MaxBytesReader(w, r.Body, maxPushBodyBytes)
-	metricFamilies, err := parseExposition(r.Header.Get("Content-Type"), body)
+	// a body known to be over the limit is refused unread
+	if self.settings.MaxBodyBytes < r.ContentLength {
+		self.refuseTooLarge(w, push)
+		return
+	}
+	inflightBytes := r.ContentLength
+	if inflightBytes < 0 {
+		inflightBytes = self.settings.MaxBodyBytes
+	}
+	if !self.inflight.tryAcquire(inflightBytes) {
+		push.reason = statsPushReasonBusy
+		warp.Err.Printf(
+			"Stats push refused status=%d reason=%s job=%s body_bytes=%d inflight_limit_bytes=%d\n",
+			http.StatusServiceUnavailable,
+			push.reason,
+			push.jobClass,
+			push.bodyBytes,
+			self.settings.MaxInflightBodyBytes,
+		)
+		http.Error(w, "Too many pushes in progress.", http.StatusServiceUnavailable)
+		return
+	}
+	defer self.inflight.release(inflightBytes)
+
+	body := &countingReader{reader: http.MaxBytesReader(w, r.Body, self.settings.MaxBodyBytes)}
+	write := newRemoteWrite(groupingLabels, time.Now().UnixMilli())
+	err = decodeExposition(r.Header.Get("Content-Type"), body, write.addFamily)
+	push.bodyBytes = max(push.bodyBytes, body.byteCount)
+	push.seriesCount = write.seriesCount
 	if err != nil {
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			self.refuseTooLarge(w, push)
+			return
+		}
+		push.reason = statsPushReasonParse
 		http.Error(w, fmt.Sprintf("Could not parse metrics (%s).", err), http.StatusBadRequest)
 		return
 	}
-
-	timestampMillis := time.Now().UnixMilli()
-	allTimeSeries := convertToTimeSeries(metricFamilies, groupingLabels, timestampMillis)
-	if len(allTimeSeries) == 0 {
+	if write.seriesCount == 0 {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
-	writeRequest := snappy.Encode(nil, encodeWriteRequest(allTimeSeries))
-
-	pushRequest, err := http.NewRequestWithContext(r.Context(), "POST", self.mimirPushUrl, strings.NewReader(string(writeRequest)))
+	pushResponse, err := self.send(r.Context(), write)
 	if err != nil {
-		http.Error(w, "Bad gateway.", http.StatusBadGateway)
-		return
-	}
-	pushRequest.Header.Set("Content-Type", "application/x-protobuf")
-	pushRequest.Header.Set("Content-Encoding", "snappy")
-	pushRequest.Header.Set("X-Prometheus-Remote-Write-Version", "0.1.0")
-
-	pushResponse, err := self.httpClient.Do(pushRequest)
-	if err != nil {
+		push.reason = statsPushReasonUnavailable
 		warp.Err.Printf("Stats push error (%s)\n", err)
 		http.Error(w, "Bad gateway.", http.StatusBadGateway)
 		return
@@ -120,14 +208,15 @@ func (self *statsPushHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		if bodyError != nil {
 			responseBody = nil
 		}
-		familyClasses, truncated := rejectedFamilyClasses(metricFamilies)
+		push.reason = mimirRejectionReason(pushResponse.StatusCode, responseBody)
+		familyClasses, truncated := rejectedFamilyClasses(write.familyClassCounts)
 		warp.Err.Printf(
 			"Stats push rejected status=%d reason=%s job=%s metric_families=%d time_series=%d family_classes=%s family_classes_truncated=%t\n",
 			pushResponse.StatusCode,
-			mimirRejectionReason(pushResponse.StatusCode, responseBody),
-			statsPushJobClass(groupingLabels["job"]),
-			len(metricFamilies),
-			len(allTimeSeries),
+			push.reason,
+			push.jobClass,
+			write.familyCount,
+			write.seriesCount,
 			familyClasses,
 			truncated,
 		)
@@ -136,6 +225,75 @@ func (self *statsPushHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// refuseTooLarge answers a push whose body is over the limit. The line says
+// refused, not rejected: the monitor reads a "Stats push rejected" line as
+// Mimir's answer, in a fixed schema that has no reason of this front's own.
+func (self *statsPushHandler) refuseTooLarge(w http.ResponseWriter, push *statsPush) {
+	push.reason = statsPushReasonBodyTooLarge
+	warp.Err.Printf(
+		"Stats push refused status=%d reason=%s job=%s body_bytes=%d body_limit_bytes=%d\n",
+		http.StatusRequestEntityTooLarge,
+		push.reason,
+		push.jobClass,
+		push.bodyBytes,
+		self.settings.MaxBodyBytes,
+	)
+	http.Error(
+		w,
+		fmt.Sprintf("Push body is larger than the limit of %d bytes.", self.settings.MaxBodyBytes),
+		http.StatusRequestEntityTooLarge,
+	)
+}
+
+// send forwards a remote write to mimir.
+func (self *statsPushHandler) send(ctx context.Context, write *remoteWrite) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, self.mimirPushUrl, bytes.NewReader(snappy.Encode(nil, write.encoded)))
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Content-Type", "application/x-protobuf")
+	request.Header.Set("Content-Encoding", "snappy")
+	request.Header.Set("X-Prometheus-Remote-Write-Version", "0.1.0")
+	return self.httpClient.Do(request)
+}
+
+// pushByteBudget admits work up to a fixed number of bytes at once and refuses
+// the rest at once. Safe for concurrent use.
+type pushByteBudget struct {
+	capacity int64
+
+	stateLock sync.Mutex
+	used      int64
+}
+
+func (self *pushByteBudget) tryAcquire(byteCount int64) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.capacity < self.used+byteCount {
+		return false
+	}
+	self.used += byteCount
+	return true
+}
+
+func (self *pushByteBudget) release(byteCount int64) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.used -= byteCount
+}
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	reader    io.Reader
+	byteCount int64
+}
+
+func (self *countingReader) Read(b []byte) (int, error) {
+	n, err := self.reader.Read(b)
+	self.byteCount += int64(n)
+	return n, err
 }
 
 func mimirRejectionReason(status int, body []byte) string {
@@ -193,11 +351,7 @@ func rejectedFamilyClass(name string) string {
 // rejectedFamilyClasses deliberately emits a fixed vocabulary rather than
 // metric names. Exposition names are controlled by the caller and therefore
 // cannot be copied into logs even when they are syntactically valid.
-func rejectedFamilyClasses(metricFamilies []*dto.MetricFamily) (string, bool) {
-	counts := map[string]int{}
-	for _, metricFamily := range metricFamilies {
-		counts[rejectedFamilyClass(metricFamily.GetName())]++
-	}
+func rejectedFamilyClasses(counts map[string]int) (string, bool) {
 	classes := make([]string, 0, len(counts))
 	for class := range counts {
 		classes = append(classes, class)
@@ -263,6 +417,20 @@ func parsePushPath(escapedPath string) (map[string]string, error) {
 }
 
 func parseExposition(contentType string, body io.Reader) ([]*dto.MetricFamily, error) {
+	metricFamilies := []*dto.MetricFamily{}
+	err := decodeExposition(contentType, body, func(metricFamily *dto.MetricFamily) {
+		metricFamilies = append(metricFamilies, metricFamily)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return metricFamilies, nil
+}
+
+// decodeExposition hands each family of an exposition to add as it is decoded.
+// A protobuf exposition is read family by family; a text one is parsed whole
+// before its first family (expfmt's text decoder).
+func decodeExposition(contentType string, body io.Reader, add func(metricFamily *dto.MetricFamily)) error {
 	format := expfmt.NewFormat(expfmt.TypeTextPlain)
 	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil {
 		if mediaType == "application/vnd.google.protobuf" {
@@ -270,19 +438,17 @@ func parseExposition(contentType string, body io.Reader) ([]*dto.MetricFamily, e
 		}
 	}
 
-	metricFamilies := []*dto.MetricFamily{}
 	decoder := expfmt.NewDecoder(body, format)
 	for {
 		metricFamily := &dto.MetricFamily{}
 		if err := decoder.Decode(metricFamily); err != nil {
 			if errors.Is(err, io.EOF) {
-				break
+				return nil
 			}
-			return nil, err
+			return err
 		}
-		metricFamilies = append(metricFamilies, metricFamily)
+		add(metricFamily)
 	}
-	return metricFamilies, nil
 }
 
 type timeSeries struct {
@@ -379,6 +545,35 @@ func convertToTimeSeries(metricFamilies []*dto.MetricFamily, groupingLabels map[
 	return allTimeSeries
 }
 
+// remoteWrite accumulates the remote write request of one push, family by
+// family, with the counts its diagnostics name. Only the encoded series are
+// kept, never the decoded ones.
+type remoteWrite struct {
+	groupingLabels map[string]string
+	millis         int64
+
+	encoded           []byte
+	familyCount       int
+	seriesCount       int
+	familyClassCounts map[string]int
+}
+
+func newRemoteWrite(groupingLabels map[string]string, millis int64) *remoteWrite {
+	return &remoteWrite{
+		groupingLabels:    groupingLabels,
+		millis:            millis,
+		familyClassCounts: map[string]int{},
+	}
+}
+
+func (self *remoteWrite) addFamily(metricFamily *dto.MetricFamily) {
+	self.familyCount += 1
+	self.familyClassCounts[rejectedFamilyClass(metricFamily.GetName())] += 1
+	allTimeSeries := convertToTimeSeries([]*dto.MetricFamily{metricFamily}, self.groupingLabels, self.millis)
+	self.seriesCount += len(allTimeSeries)
+	self.encoded = appendWriteRequest(self.encoded, allTimeSeries)
+}
+
 // encodeWriteRequest encodes the prometheus remote write protobuf,
 // prompb.WriteRequest:
 //
@@ -387,11 +582,19 @@ func convertToTimeSeries(metricFamilies []*dto.MetricFamily, groupingLabels map[
 //	Label { string name = 1, string value = 2 }
 //	Sample { double value = 1, int64 timestamp = 2 }
 func encodeWriteRequest(allTimeSeries []timeSeries) []byte {
-	out := []byte{}
+	return appendWriteRequest([]byte{}, allTimeSeries)
+}
+
+// appendWriteRequest appends the series to an encoded request: the fields of a
+// message concatenate (encodeWriteRequest).
+func appendWriteRequest(out []byte, allTimeSeries []timeSeries) []byte {
+	tsBytes := []byte{}
+	labelBytes := []byte{}
+	sampleBytes := []byte{}
 	for _, ts := range allTimeSeries {
-		tsBytes := []byte{}
+		tsBytes = tsBytes[:0]
 		for _, label := range ts.labels {
-			labelBytes := []byte{}
+			labelBytes = labelBytes[:0]
 			labelBytes = protowire.AppendTag(labelBytes, 1, protowire.BytesType)
 			labelBytes = protowire.AppendString(labelBytes, label.name)
 			labelBytes = protowire.AppendTag(labelBytes, 2, protowire.BytesType)
@@ -400,7 +603,7 @@ func encodeWriteRequest(allTimeSeries []timeSeries) []byte {
 			tsBytes = protowire.AppendTag(tsBytes, 1, protowire.BytesType)
 			tsBytes = protowire.AppendBytes(tsBytes, labelBytes)
 		}
-		sampleBytes := []byte{}
+		sampleBytes = sampleBytes[:0]
 		sampleBytes = protowire.AppendTag(sampleBytes, 1, protowire.Fixed64Type)
 		sampleBytes = protowire.AppendFixed64(sampleBytes, math.Float64bits(ts.value))
 		sampleBytes = protowire.AppendTag(sampleBytes, 2, protowire.VarintType)
