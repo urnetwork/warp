@@ -88,9 +88,10 @@ that gateway's blocks. The test site:
   its public IPv4 address itself and takes its IPv6 address by SLAAC from
   the port; the router proxy-arps for the host on the WAN, routes its /32
   to the port and filters what reaches it.
-- The **lan router** bridges every port but the WAN into the site's private
-  lan, pins the hosts by dhcp, masquerades them and forwards a few declared
-  public ports in.
+- The **lan router** carries the site's private lan on either a software
+  bridge of every port but the WAN (`bridge_interfaces`) or, with `lan_port`,
+  that one port with the hosts behind a hardware switch. It pins the hosts by
+  dhcp, masquerades them and forwards a few declared public ports in.
 - A **gateway router** of ours carries the routers behind it to the ISP:
   the IPv4 block is on-link at the ISP and proxy-arped through; the /48
   arrives over a point to point tunnel and is routed down as one /56 per
@@ -147,7 +148,8 @@ Per class:
 | `wan_ipv4` | own address on the gateway's block | same | own address on the block, on the ISP link | same as gateway |
 | `wan_gateway_ipv4`, `wan_ipv6_prefix`, `wan_gateway_ipv6` | derived from the gateway at load; refused if set by hand | same | derived | derived; `wan_gateway_ipv6` is the ISP's end of `isp_ipv6` |
 | `lan_interfaces` | ≥ 1, `ethP` with single digit P: the host ports | forbidden | forbidden | as edge |
-| `bridge_interfaces` | the management bridge members (optional) | ≥ 1: every port but the WAN | the management port (optional) | as edge |
+| `bridge_interfaces` | the management bridge members (optional) | ≥ 1 unless `lan_port`: every port but the WAN | the management port (optional) | as edge |
+| `lan_port` | forbidden | optional: the lan is that one port, the hosts on a hardware switch behind it, no bridge. It wins over `bridge_interfaces`, which stays listed while a warpctl that predates it still reads the file (it ignores `lan_port`) | forbidden | forbidden |
 | `lan_ipv4` | overrides `192.168.nm.1/24`; required when the id has a letter | same | required with `bridge_interfaces`; convention `192.168.(200+k).1/24` | as edge |
 | `public_ports` | forbidden (ports come from the lb interfaces) | forwards to lan hosts | forbidden | forbidden |
 | `isp_interface`, `block_interfaces` | forbidden | forbidden | required (≥ 1 block port) | forbidden (the ISP link is `wan_interface`; no router behind) |
@@ -606,6 +608,21 @@ the first /64 of the router's /56 with the router itself as the IPv6
 resolver, and dhcp names the router as the IPv4 resolver: the lan hosts
 resolve through the router on both families. The WAN has no proxy-arp: the
 lan holds no public addresses.
+
+With `lan_port: eth7` there is no bridge: the addresses, the advert and the
+resolver's interface are that port's, and no other port is configured. The
+router then bridges nothing between hosts; a hardware switch on the port
+does. by-us-fmt-5-1 runs this way since 2026-12-03: its software bridge could
+not keep up with the lan (~2M pps, 2026-11-30), and the switch took that off it.
+
+```
+ethernet eth7 {
+    address 192.168.51.1/24
+    address 2001:db8:a0:5100::1/64
+    description "Local LAN"
+    ipv6 { router-advert { ... name-server 2001:db8:a0:5100::1; prefix 2001:db8:a0:5100::/64 { ... } } }
+}
+```
 
 ### 7.2 dhcp and `lan_hosts`
 
