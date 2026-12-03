@@ -823,6 +823,87 @@ func TestVyosLanRouter(t *testing.T) {
 	}
 }
 
+// A lan router on one port (lan_port): the lan's addresses and adverts are on
+// that port, no bridge exists and no port is a bridge member; the resolver
+// listens on the port. The rest of the router is the bridged lan router's.
+func TestVyosLanRouterOnOnePort(t *testing.T) {
+	bridged := newVyosTestGenerator(t)
+	single := newVyosTestGeneratorWith(t, func(servicesYaml string) string {
+		out := strings.Replace(servicesYaml, "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n", "        lan_port: eth7\n", 1)
+		if out == servicesYaml {
+			t.Fatal("the lan router fixture has changed: no bridge_interfaces list to replace")
+		}
+		return out
+	})
+	bridgedConfig, err := bridged.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := single.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := config.Root
+	cases := []struct {
+		path []string
+		want []string
+	}{
+		{[]string{"interfaces", "ethernet", "eth7", "address"}, []string{"192.168.51.1/24", "2001:db8:a0:5100::1/64"}},
+		{[]string{"interfaces", "ethernet", "eth7", "description"}, []string{"Local LAN"}},
+		{[]string{"interfaces", "ethernet", "eth7", "ipv6", "router-advert", "prefix", "2001:db8:a0:5100::/64", "valid-lifetime"}, []string{"2592000"}},
+		{[]string{"interfaces", "ethernet", "eth7", "ipv6", "router-advert", "name-server"}, []string{"2001:db8:a0:5100::1"}},
+		{[]string{"interfaces", "ethernet", "eth1", "address"}, []string{"203.0.113.73/27", "2001:db8:a0::51/64"}},
+		{[]string{"service", "dns", "forwarding", "listen-on"}, []string{"eth7"}},
+		{[]string{"service", "dhcp-server", "shared-network-name", "LAN_BR", "subnet", "192.168.51.0/24", "default-router"}, []string{"192.168.51.1"}},
+		{[]string{"service", "dhcp-server", "shared-network-name", "LAN_BR", "subnet", "192.168.51.0/24", "static-mapping", "edge-2", "ip-address"}, []string{"192.168.51.43"}},
+		{[]string{"service", "nat", "rule", "100", "inside-address", "address"}, []string{"192.168.51.43"}},
+		{[]string{"service", "nat", "rule", "5001", "type"}, []string{"masquerade"}},
+	}
+	for _, c := range cases {
+		if got := root.LeafValues(c.path...); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%v = %v, want %v", c.path, got, c.want)
+		}
+	}
+	if root.Lookup("interfaces", "bridge") != nil {
+		t.Error("a lan router on one port has a bridge")
+	}
+	for _, port := range []string{"eth0", "eth2", "eth3", "eth4", "eth5", "eth6", "eth7", "eth8"} {
+		if got := root.LeafValues("interfaces", "ethernet", port, "bridge-group", "bridge"); got != nil {
+			t.Errorf("%s is a bridge member of %v", port, got)
+		}
+	}
+	// with both, lan_port wins and the bridge list is what an older warpctl
+	// renders; the result is the same
+	both := newVyosTestGeneratorWith(t, func(servicesYaml string) string {
+		out := strings.Replace(servicesYaml, "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n", "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n        lan_port: eth7\n", 1)
+		if out == servicesYaml {
+			t.Fatal("the lan router fixture has changed: no bridge_interfaces list to replace")
+		}
+		return out
+	})
+	bothConfig, err := both.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := bothConfig.String(), config.String(); got != want {
+		t.Error("with bridge_interfaces also listed, lan_port does not win")
+	}
+	// everything but the lan's port and the resolver's interface is the bridged
+	// router's: its firewall, dhcp, nat, adverts and system
+	for _, section := range [][]string{{"firewall"}, {"service", "dhcp-server"}, {"service", "nat"}, {"protocols"}, {"system"}} {
+		got, want := root.Lookup(section...), bridgedConfig.Root.Lookup(section...)
+		if got == nil || want == nil {
+			t.Fatalf("%v is missing", section)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%v differs from the bridged lan router's", section)
+		}
+	}
+	if got, want := root.Lookup("interfaces", "ethernet", "eth7", "ipv6"), bridgedConfig.Root.Lookup("interfaces", "bridge", "br0", "ipv6"); !reflect.DeepEqual(got, want) {
+		t.Error("the port's adverts differ from the bridge's")
+	}
+}
+
 // A gateway of ours: the isp link at the upper address of each point to
 // point prefix, the block bridged over the downstream ports at the gateway
 // addresses the routers behind it use, the /56 of each router behind it
