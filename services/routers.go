@@ -173,7 +173,7 @@ func validateRouters(servicesConfig *ServicesConfig) error {
 			if !routerInterfaceNamePattern.MatchString(bridgeInterface) {
 				return fmt.Errorf("router %q bridge interface %q is not an interface name", name, bridgeInterface)
 			}
-			// with a lan_port the list is only for a warpctl that predates it
+			// with a lan_port the list names the router's other ports, unused
 			if router.LanPort != "" {
 				continue
 			}

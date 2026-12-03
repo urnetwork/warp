@@ -96,6 +96,38 @@ func (e *ProtectedPathError) Error() string {
 	return fmt.Sprintf("migration would delete a protected path (%d protected elements, delete depth %d)", len(e.Prefix), len(e.Command.Path))
 }
 
+// PhysicalPortError reports a migration that would delete a physical Ethernet
+// port. EdgeOS refuses that ("Interface 'eth6' can not be deleted") and then
+// fails the whole commit, so the plan is refused before it reaches a router.
+// The desired configuration must list the port, with only its own settings.
+type PhysicalPortError struct {
+	Port string
+}
+
+func (e *PhysicalPortError) Error() string {
+	return fmt.Sprintf("migration would delete the physical port %s, which the router refuses: list it in the desired configuration", e.Port)
+}
+
+// physicalPort returns the port of a path that names a whole Ethernet port, such
+// as `interfaces ethernet eth6`. A path below the port, or a virtual interface
+// (vif), is not one.
+func physicalPort(path []string) (string, bool) {
+	if len(path) != 3 || path[0] != "interfaces" || path[1] != "ethernet" {
+		return "", false
+	}
+	name := path[2]
+	digits := strings.TrimPrefix(name, "eth")
+	if digits == name || digits == "" {
+		return "", false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || '9' < digits[i] {
+			return "", false
+		}
+	}
+	return name, true
+}
+
 // Migrate computes the commands that change live into desired.
 //
 // A container present only in live is deleted with one command for the
@@ -112,6 +144,11 @@ func Migrate(live *Node, desired *Node, opts MigrateOptions) (*Migration, error)
 			if (hasPrefix(command.Path, prefix) || hasPrefix(prefix, command.Path)) && !replacesAddress(command.Path, live, desired) {
 				return nil, &ProtectedPathError{Command: command, Prefix: prefix}
 			}
+		}
+	}
+	for _, command := range migration.Deletes {
+		if port, ok := physicalPort(command.Path); ok {
+			return nil, &PhysicalPortError{Port: port}
 		}
 	}
 	return migration, nil

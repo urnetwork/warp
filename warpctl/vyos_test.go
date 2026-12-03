@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"net/netip"
@@ -872,8 +873,8 @@ func TestVyosLanRouterOnOnePort(t *testing.T) {
 			t.Errorf("%s is a bridge member of %v", port, got)
 		}
 	}
-	// with both, lan_port wins and the bridge list is what an older warpctl
-	// renders; the result is the same
+	// with both, lan_port wins and the bridge list names the other ports, which
+	// stay in the configuration, unused
 	both := newVyosTestGeneratorWith(t, func(servicesYaml string) string {
 		out := strings.Replace(servicesYaml, "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n", "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n        lan_port: eth7\n", 1)
 		if out == servicesYaml {
@@ -885,8 +886,50 @@ func TestVyosLanRouterOnOnePort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := bothConfig.String(), config.String(); got != want {
+	if !strings.Contains(bothConfig.String(), "ethernet eth7") || bothConfig.Root.LeafValues("interfaces", "bridge") != nil || bothConfig.Root.Lookup("interfaces", "bridge") != nil {
 		t.Error("with bridge_interfaces also listed, lan_port does not win")
+	}
+	for _, port := range []string{"eth0", "eth2", "eth3", "eth4", "eth5", "eth6", "eth8"} {
+		unused := bothConfig.Root.Lookup("interfaces", "ethernet", port)
+		if unused == nil {
+			t.Errorf("%s is missing from the configuration: the router cannot delete it", port)
+			continue
+		}
+		if got := unused.LeafNames(); !reflect.DeepEqual(got, []string{"duplex", "speed"}) || len(unused.ContainerKeys()) != 0 {
+			t.Errorf("%s has %v and %v", port, got, unused.ContainerKeys())
+		}
+	}
+	// only the LAN port carries the LAN, and every other listed port is bare
+	if got := bothConfig.Root.LeafValues("interfaces", "ethernet", "eth7", "duplex"); !reflect.DeepEqual(got, []string{"auto"}) {
+		t.Errorf("eth7 duplex = %v", got)
+	}
+	// a plan from a live router that lists the same ports does not delete one
+	liveText := bothConfig.Root.String()
+	liveConfig, err := vyos.Parse(liveText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []string{"eth0", "eth2", "eth3"} {
+		liveConfig.Root.Child("interfaces").Tag("ethernet", port).SetLeaf("description", "Local")
+	}
+	migration, err := vyos.Migrate(liveConfig.Root, bothConfig.Root, vyos.MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range migration.Commands() {
+		if !strings.Contains(command.String(), "description") {
+			t.Errorf("command = %s", command)
+		}
+	}
+	// without the list the other ports are not known, and a plan that would
+	// delete them is refused rather than sent to a router
+	onlyPort, err := single.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var portErr *vyos.PhysicalPortError
+	if _, err := vyos.Migrate(liveConfig.Root, onlyPort.Root, vyos.MigrateOptions{}); !errors.As(err, &portErr) {
+		t.Errorf("err = %v, want a PhysicalPortError", err)
 	}
 	// everything but the lan's port and the resolver's interface is the bridged
 	// router's: its firewall, dhcp, nat, adverts and system
