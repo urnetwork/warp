@@ -870,7 +870,10 @@ type LbConfig struct {
 	// renders and publishes exactly what it did before W9. On, each connect
 	// generation's route file names listen.dns_port, each lb_alt lb unit
 	// carries --lbaltdnstcp=true, and the routers open TCP 53 beside UDP 53.
-	// See LbAltDnsTcp.
+	// Turn it on only once every connect block runs a release whose front
+	// reads listen.dns_port: an older connect refuses a route file naming it,
+	// so its next generation fails to start and its deploy reverts. See
+	// LbAltDnsTcp.
 	LbAltDnsTcp bool `yaml:"lb_alt_dns_tcp,omitempty"`
 }
 
