@@ -149,7 +149,7 @@ Per class:
 | `wan_gateway_ipv4`, `wan_ipv6_prefix`, `wan_gateway_ipv6` | derived from the gateway at load; refused if set by hand | same | derived | derived; `wan_gateway_ipv6` is the ISP's end of `isp_ipv6` |
 | `lan_interfaces` | ≥ 1, `ethP` with single digit P: the host ports | forbidden | forbidden | as edge |
 | `bridge_interfaces` | the management bridge members (optional) | ≥ 1 unless `lan_port`: every port but the WAN | the management port (optional) | as edge |
-| `lan_port` | forbidden | optional: the lan is that one port, the hosts on a hardware switch behind it, no bridge. It wins over `bridge_interfaces`, which stays listed while a warpctl that predates it still reads the file (it ignores `lan_port`) | forbidden | forbidden |
+| `lan_port` | forbidden | optional: the lan is that one port, the hosts on a hardware switch behind it, no bridge. It wins over `bridge_interfaces`, which stays listed: it names the router's other ports, which stay in the configuration unused, and a warpctl that predates `lan_port` renders the bridge from it | forbidden | forbidden |
 | `lan_ipv4` | overrides `192.168.nm.1/24`; required when the id has a letter | same | required with `bridge_interfaces`; convention `192.168.(200+k).1/24` | as edge |
 | `public_ports` | forbidden (ports come from the lb interfaces) | forwards to lan hosts | forbidden | forbidden |
 | `isp_interface`, `block_interfaces` | forbidden | forbidden | required (≥ 1 block port) | forbidden (the ISP link is `wan_interface`; no router behind) |
@@ -610,9 +610,12 @@ resolve through the router on both families. The WAN has no proxy-arp: the
 lan holds no public addresses.
 
 With `lan_port: eth7` there is no bridge: the addresses, the advert and the
-resolver's interface are that port's, and no other port is configured. The
-router then bridges nothing between hosts; a hardware switch on the port
-does. by-us-fmt-5-1 runs this way since 2026-12-03: its software bridge could
+resolver's interface are that port's. The router's other ports stay in the
+configuration, bare (`duplex auto`, `speed auto`): EdgeOS does not delete a
+physical port ("Interface 'eth6' can not be deleted") and a commit that asks for
+it fails whole, so the other ports have to be listed in `bridge_interfaces`,
+and the migration planner refuses a plan that would delete one. The router
+then bridges nothing between hosts; a hardware switch on the port does. by-us-fmt-5-1 runs this way since 2026-12-03: its software bridge could
 not keep up with the lan (~2M pps, 2026-11-30), and the switch took that off it.
 
 ```

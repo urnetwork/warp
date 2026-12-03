@@ -1326,13 +1326,25 @@ func vyosBridge(interfaces *vyos.Node, routerConfig *services.RouterConfig, brid
 }
 
 // vyosLanPort renders the lan on one port: the hosts are on a hardware switch
-// behind it, so nothing is bridged in software.
+// behind it, so nothing is bridged in software. The router's other ports, the
+// rest of bridge_interfaces, stay in the configuration, unused. EdgeOS does not
+// delete a physical port ("Interface 'eth6' can not be deleted"), so a
+// configuration that left them out would make the migration delete them, and the
+// whole commit would fail (2026-12-03).
 func vyosLanPort(interfaces *vyos.Node, routerConfig *services.RouterConfig, addresses ...string) *vyos.Node {
 	ethernet := interfaces.Tag("ethernet", routerConfig.LanPort)
 	ethernet.SetLeaf("address", addresses...)
 	ethernet.SetLeaf("description", "Local LAN")
 	ethernet.SetLeaf("duplex", "auto")
 	ethernet.SetLeaf("speed", "auto")
+	for _, port := range routerConfig.BridgeInterfaces {
+		if port == routerConfig.LanPort || port == routerConfig.WanInterface {
+			continue
+		}
+		unused := interfaces.Tag("ethernet", port)
+		unused.SetLeaf("duplex", "auto")
+		unused.SetLeaf("speed", "auto")
+	}
 	return ethernet
 }
 

@@ -209,9 +209,10 @@ type RouterConfig struct {
 	// lan class only: the single port that carries the router's lan when it
 	// is not bridged, i.e. the hosts are on a hardware switch behind it and
 	// the router bridges no host-to-host traffic. It wins over
-	// bridge_interfaces, which stays listed for a warpctl that predates it
-	// (that one ignores lan_port and renders the bridge) until every warpctl
-	// that reads the vault knows it.
+	// bridge_interfaces, which stays listed: it names the router's other
+	// ports, which stay in the configuration unused (EdgeOS does not delete a
+	// physical port), and a warpctl that predates lan_port renders the bridge
+	// from it.
 	LanPort string `yaml:"lan_port,omitempty"`
 	// overrides the 192.168.nm.1/24 management bridge address. A gateway has
 	// no router id and a router whose m is a letter has no decimal one, so
