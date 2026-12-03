@@ -14,14 +14,24 @@ package main
 //   - tcp 80: service port 80, the front's port-80 handler (listen.http_port);
 //   - tcp 443: service port 443, the tls front (listen.https_port);
 //   - udp 443: service port 443, quic (listen.quic_port);
-//   - udp 4053 and udp 53: service port 4053, whodis (listen.whodis_port).
+//   - udp 4053 and udp 53: service port 4053, whodis (listen.whodis_port);
+//   - tcp 53, only while lb.lb_alt_dns_tcp is on: service port 4053 over tcp,
+//     the dns socket, the zone's edge role's alone (listen.dns_port; sidecar
+//     DESIGN §19.5's W9).
 //
 // Nothing else has a front socket, so no other (protocol, port) is published:
-// not udp 80, and not tcp 53 or 4053. This is where an lb_alt interface
-// differs from an nginx one, whose map (publicPortServiceTargets) publishes
-// every lb port on both protocols and keeps the forward target 4053 private;
-// on an lb_alt interface whodis answers on 4053 as well as on 53, at the host
-// and at the router.
+// not udp 80, not tcp 4053, and not tcp 53 while lb.lb_alt_dns_tcp is off.
+// This is where an lb_alt interface differs from an nginx one, whose map
+// (publicPortServiceTargets) publishes every lb port on both protocols and
+// keeps the forward target 4053 private; on an lb_alt interface whodis
+// answers on 4053 as well as on 53, at the host and at the router.
+//
+// A connect generation has tcp 53's socket only when its route file names
+// listen.dns_port, which warpctl renders only while lb.lb_alt_dns_tcp is on,
+// so its block's chain DNATs tcp 53 only then (lbAltTablePublicPorts), and
+// the split counts a block ready for tcp 53 only where its chain DNATs it
+// (lbalt_split.go's readyBlocks): turning the setting on or off never takes a
+// block down for a generation rendered before the change.
 
 import (
 	"fmt"
@@ -48,25 +58,28 @@ func lbAltCheckPublicPorts(publicPorts map[string][]int) error {
 		}
 		for _, publicPort := range publicPorts[protocol] {
 			if _, ok := services.LbAltPublicPortServicePort(protocol, publicPort); !ok {
-				return fmt.Errorf("lb_alt public %s port %d has no front socket; an lb_alt interface publishes only tcp 80 and 443, and udp 443, 4053 and 53", protocol, publicPort)
+				return fmt.Errorf("lb_alt public %s port %d has no front socket; an lb_alt interface publishes only tcp 80 and 443, udp 443, 4053 and 53, and with lb.lb_alt_dns_tcp tcp 53", protocol, publicPort)
 			}
 		}
 	}
 	return nil
 }
 
-// Every public port of services.LbAltPublicPortTable, by protocol, each
-// sorted: what a connect block's chain DNATs on each interface it binds, and
-// what its generation listens for there, whether lb_alt is in effect on the
-// interface yet or not, so an interface whose override turns lb_alt on later
-// finds each block's chain complete. An lb_alt interface's own public ports
-// (services.LbAltPublicPorts) are a subset, which load checks.
-func lbAltTablePublicPorts() map[string][]int {
+// Every public port of services.LbAltPublicPortTable a generation serves
+// (services.LbAltServedPublicPortTable), by protocol, each sorted: what a
+// connect block's chain DNATs on each interface it binds, and what its
+// generation listens for there, whether lb_alt is in effect on the interface
+// yet or not, so an interface whose override turns lb_alt on later finds each
+// block's chain complete. dnsTcp is whether the generation's route file names
+// listen.dns_port, which adds tcp 53. An lb_alt interface's own public ports
+// (services.LbAltPublicPorts) are a subset of the whole table, which load
+// checks, and tcp 53 among them is counted only where a chain DNATs it.
+func lbAltTablePublicPorts(dnsTcp bool) map[string][]int {
 	publicPorts := map[string][]int{
 		"tcp": {},
 		"udp": {},
 	}
-	for _, publicPortRow := range services.LbAltPublicPortTable() {
+	for _, publicPortRow := range services.LbAltServedPublicPortTable(dnsTcp) {
 		publicPorts[publicPortRow.Protocol] = append(publicPorts[publicPortRow.Protocol], publicPortRow.PublicPort)
 	}
 	for _, ports := range publicPorts {

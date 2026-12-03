@@ -153,6 +153,15 @@ func renderLbAltRouteTable(inputs *lbAltRouteInputs) (*LbAltRouteTable, error) {
 	if err != nil {
 		return nil, err
 	}
+	// the dns socket on tcp (W9), service port 4053's internal port as
+	// whodis's, only while lb.lb_alt_dns_tcp is on: off, the file leaves the
+	// field out and keeps the bytes it had before it
+	dnsPort := 0
+	if services.LbAltDnsTcp(version) {
+		if dnsPort, err = listenPort(services.LbAltDnsServicePort); err != nil {
+			return nil, err
+		}
+	}
 
 	// an address of one family as netip writes it, which is how connect reports
 	// its sockets (X-UR-Front-Sockets); empty stays empty
@@ -550,6 +559,7 @@ func renderLbAltRouteTable(inputs *lbAltRouteInputs) (*LbAltRouteTable, error) {
 			HttpsPort:  httpsPort,
 			QuicPort:   httpsPort,
 			WhodisPort: whodisPort,
+			DnsPort:    dnsPort,
 		},
 		Front: LbAltRouteFront{
 			ConnectService: connectService,
@@ -888,6 +898,18 @@ func validateLbAltRouteTable(table *LbAltRouteTable) error {
 	}
 	if table.Listen.WhodisPort == table.Listen.QuicPort {
 		return fieldErrorf("listen.whodis_port", "must differ from listen.quic_port, since both are udp")
+	}
+	// optional, as connect parses it: zero binds no dns socket
+	if table.Listen.DnsPort != 0 {
+		if err := checkPort("listen.dns_port", table.Listen.DnsPort); err != nil {
+			return err
+		}
+		if table.Listen.DnsPort == table.Listen.HttpPort {
+			return fieldErrorf("listen.dns_port", "must differ from listen.http_port, since both are tcp")
+		}
+		if table.Listen.DnsPort == table.Listen.HttpsPort {
+			return fieldErrorf("listen.dns_port", "must differ from listen.https_port, since both are tcp")
+		}
 	}
 
 	addServiceName := newValuePaths()

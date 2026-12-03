@@ -163,6 +163,12 @@ type LbAltRouteListen struct {
 	QuicPort int `json:"quic_port"`
 	// service port 4053
 	WhodisPort int `json:"whodis_port"`
+	// service port 4053, for tcp: the front's dns socket behind public tcp 53,
+	// the zone's edge role's alone (sidecar DESIGN §19.5's W9). Rendered only
+	// while lb.lb_alt_dns_tcp is on and omitted while off, so a route file
+	// without it keeps its bytes and revision, and a connect that predates the
+	// field, whose parse refuses a key it does not know, still starts.
+	DnsPort int `json:"dns_port,omitempty"`
 }
 
 // The services the front treats specially, and the whodis tlds.

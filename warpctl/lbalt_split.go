@@ -58,7 +58,13 @@ package main
 // Buckets. Buckets go to blocks as services.LbAltBucketBlocks assigns them. A
 // block is ready in a family when its chain exists, holds a DNAT for every
 // public (protocol, port) of the interface to the family's bridge address, and
-// each target has a listener. Only an orphaned bucket, one whose block is not
+// each target has a listener. tcp 53 (W9) counts only where the block's chain
+// DNATs it: a generation rendered before lb.lb_alt_dns_tcp turned on has no
+// dns socket and no such DNAT, and keeps its buckets, its share of tcp 53
+// refused at the host until its next generation, so the setting never takes a
+// block's other ports down (services.IsLbAltDnsTcpPublicPort); where the chain
+// has it, its target needs a listener as every other's does. Only an orphaned
+// bucket, one whose block is not
 // ready, moves, to the ready blocks by weight, and it goes back once its block
 // is ready again. With no ready block the split chain is empty and sends
 // nothing anywhere, so the interface fails its Route53 health check.
@@ -947,7 +953,8 @@ type lbAltPublicSocket struct {
 
 // The blocks ready in the family: each one's chain exists, its first DNAT for
 // every public (protocol, port), the one a packet takes, goes to the family's
-// bridge address, and a socket listens on each target.
+// bridge address, and a socket listens on each target. tcp 53 counts only
+// where the chain DNATs it (W9; see the file header).
 func (self *lbAltInterfacePlan) readyBlocks(family *lbAltFamily, nat *iptablesListing, sockets *listenSockets) map[string]bool {
 	readyBlocks := map[string]bool{}
 	for _, blockWeight := range self.blockWeights {
@@ -977,6 +984,11 @@ func (self *lbAltInterfacePlan) readyBlocks(family *lbAltFamily, nat *iptablesLi
 		for _, protocol := range lbAltProtocols {
 			for _, port := range self.publicPorts[protocol] {
 				target, ok := blockTargets[lbAltPublicSocket{protocol: protocol, port: port}]
+				if !ok && services.IsLbAltDnsTcpPublicPort(protocol, port) {
+					// a generation without the dns socket: its share of tcp 53
+					// is refused, and its other ports serve on
+					continue
+				}
 				if !ok || target.Addr() != family.bridgeAddress || !sockets.holds(protocol, target.Addr(), int(target.Port())) {
 					ready = false
 				}

@@ -90,9 +90,10 @@ versions:
 
 // The lb_alt values of lbAltUnitsServicesYaml's slots; "" leaves a setting
 // out. portHashSources is the yaml value of lb.lb_alt_port_hash_sources, such
-// as [198.51.100.0/27].
+// as [198.51.100.0/27], and dnsTcp sets lb.lb_alt_dns_tcp (W9).
 type lbAltUnitsSettings struct {
 	portHashSources string
+	dnsTcp          bool
 	edgeAEth1       string
 	edgeAEth2       string
 	connect         string
@@ -105,13 +106,16 @@ func lbAltUnitsYaml(settings lbAltUnitsSettings) []byte {
 		}
 		return strings.Repeat(" ", indent) + "lb_alt: " + value
 	}
-	portHashSourcesLine := ""
+	lbLines := []string{}
 	if settings.portHashSources != "" {
-		portHashSourcesLine = "        lb_alt_port_hash_sources: " + settings.portHashSources
+		lbLines = append(lbLines, "        lb_alt_port_hash_sources: "+settings.portHashSources)
+	}
+	if settings.dnsTcp {
+		lbLines = append(lbLines, "        lb_alt_dns_tcp: true")
 	}
 	return []byte(fmt.Sprintf(
 		lbAltUnitsServicesYaml,
-		portHashSourcesLine,
+		strings.Join(lbLines, "\n"),
 		line(20, settings.edgeAEth1),
 		line(20, settings.edgeAEth2),
 		line(12, settings.connect),
@@ -559,7 +563,7 @@ func TestLbAltWorkerParsesItsGeneratedUnits(t *testing.T) {
 	}
 	got := []string{}
 	for _, lbAltInterface := range lbAltInterfaces {
-		split := lbAltInterface.splitInterface()
+		split := lbAltInterface.splitInterface(false)
 		got = append(got, fmt.Sprintf("%s %s %q %q %s %s", split.name, lbAltInterface.dockerNetwork.networkName, split.publicIpv4, split.publicIpv6, split.bridgeIpv4, split.bridgeIpv6))
 	}
 	want := []string{
@@ -632,7 +636,7 @@ func TestLbAltWorkerPicksOneOfSeveralIpv6Addresses(t *testing.T) {
 		addresses := maps.Clone(lbAltFakeEdgeAAddresses)
 		addresses["warpeth1"] = [2][]string{{"192.0.2.1"}, ipv6Addresses}
 		lbAltInterfaces := parseLbAltWorkerInterfaces("eth1:warpeth1", lbAltFakeNetworkInterfaces(addresses))
-		if split := lbAltInterfaces[0].splitInterface(); split.bridgeIpv6 != "2001:db8:f1::1" {
+		if split := lbAltInterfaces[0].splitInterface(false); split.bridgeIpv6 != "2001:db8:f1::1" {
 			t.Fatalf("%v: bridge IPv6 %s, want the lowest", ipv6Addresses, split.bridgeIpv6)
 		}
 	}
@@ -663,7 +667,7 @@ func TestLbAltWorkerParsesItsInterfacesWithoutTheirPublicAddresses(t *testing.T)
 	splitInterfacesOf := func(lbAltInterfaces []*lbAltWorkerInterface) []lbAltSplitInterface {
 		splitInterfaces := []lbAltSplitInterface{}
 		for _, lbAltInterface := range lbAltInterfaces {
-			splitInterfaces = append(splitInterfaces, lbAltInterface.splitInterface())
+			splitInterfaces = append(splitInterfaces, lbAltInterface.splitInterface(false))
 		}
 		return splitInterfaces
 	}

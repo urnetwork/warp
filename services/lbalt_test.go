@@ -850,8 +850,10 @@ func TestLoadServicesConfigComparesLbAltKeepalivesAsNginxAppliesThem(t *testing.
 }
 
 // The public port table (server/LBALT-IMPL.md §2.3): tcp 80 to the port-80
-// handler, tcp 443 to tls and udp 443 to quic on service port 443, and udp
-// 4053 and 53 to whodis. No other (protocol, port) has a connect socket.
+// handler, tcp 443 to tls and udp 443 to quic on service port 443, udp 4053
+// and 53 to whodis, and tcp 53 to the dns socket on service port 4053 over
+// tcp, which a generation has only while lb.lb_alt_dns_tcp is on (W9). No
+// other (protocol, port) has a connect socket.
 func TestLbAltPublicPortTableIsTheContractMap(t *testing.T) {
 	want := []LbAltPublicPort{
 		{Protocol: "tcp", PublicPort: 80, ServicePort: 80},
@@ -859,6 +861,7 @@ func TestLbAltPublicPortTableIsTheContractMap(t *testing.T) {
 		{Protocol: "udp", PublicPort: 443, ServicePort: 443},
 		{Protocol: "udp", PublicPort: 4053, ServicePort: 4053},
 		{Protocol: "udp", PublicPort: 53, ServicePort: 4053},
+		{Protocol: "tcp", PublicPort: 53, ServicePort: 4053, DnsTcp: true},
 	}
 	if got := LbAltPublicPortTable(); !slices.Equal(got, want) {
 		t.Fatalf("table = %v, want %v", got, want)
@@ -873,7 +876,6 @@ func TestLbAltPublicPortTableIsTheContractMap(t *testing.T) {
 		port     int
 	}{
 		{protocol: "udp", port: 80},
-		{protocol: "tcp", port: 53},
 		{protocol: "tcp", port: 4053},
 		{protocol: "tcp", port: 8080},
 		{protocol: "udp", port: 5353},
@@ -884,10 +886,11 @@ func TestLbAltPublicPortTableIsTheContractMap(t *testing.T) {
 		}
 	}
 
-	// main's shape publishes exactly the table's public ports
+	// main's shape publishes exactly the table's public ports but tcp 53,
+	// which lb.lb_alt_dns_tcp adds (lbalt_dns_tcp_test.go)
 	version := loadLbAltVersion(t, lbAltYaml(lbAltSettings{connect: "true"}))
 	tablePorts := map[string][]int{}
-	for _, row := range LbAltPublicPortTable() {
+	for _, row := range LbAltServedPublicPortTable(false) {
 		tablePorts[row.Protocol] = append(tablePorts[row.Protocol], row.PublicPort)
 	}
 	for _, ports := range tablePorts {

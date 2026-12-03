@@ -151,14 +151,16 @@ type RunWorker struct {
 	// across lbAltBlocks, the lb_alt service's blocks in
 	// services.ServiceBlockWeights order, hashing the new tcp flows of
 	// lbAltPortHashSources by source address and port, and every other flow
-	// by source address alone. On a block of the lb_alt service on an lb_alt
-	// host, lbAltInterfaces are every lb interface of the host, which each
-	// generation binds, and lbAltHost is the host's key in services.yml.
+	// by source address alone, and splitting tcp 53 beside udp 53 when
+	// lbAltDnsTcp (--lbaltdnstcp; W9). On a block of the lb_alt service on an
+	// lb_alt host, lbAltInterfaces are every lb interface of the host, which
+	// each generation binds, and lbAltHost is the host's key in services.yml.
 	lbAlt                bool
 	lbAltHost            string
 	lbAltInterfaces      []*lbAltWorkerInterface
 	lbAltBlocks          []services.BlockWeight
 	lbAltPortHashSources []netip.Prefix
+	lbAltDnsTcp          bool
 	lbAltSettings        *lbAltWorkerSettings
 	lbAltOps             *lbAltWorkerOps
 	lbAltState           lbAltWorkerState

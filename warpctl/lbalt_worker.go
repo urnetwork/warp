@@ -7,7 +7,9 @@ package main
 //   - Units. The lb unit of an interface lb_alt is in effect on gets
 //     --lbalt=true and the lb_alt service's blocks (--lbaltblocks), and, when
 //     lb.lb_alt_port_hash_sources lists any, the source prefixes whose tcp
-//     flows the split hashes by source port too (--lbaltporthash). It stays a
+//     flows the split hashes by source port too (--lbaltporthash), and while
+//     lb.lb_alt_dns_tcp is on, --lbaltdnstcp=true, so its split takes tcp 53
+//     beside udp 53 (sidecar DESIGN §19.5's W9). It stays a
 //     non-transparent lb unit, so the host keeps its plain service units and
 //     gets no per-interface ones. The lb_alt service's units on an lb_alt host
 //     (services.IsLbAltHost: connect declares lb_alt, true or false, and is
@@ -57,6 +59,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -180,6 +183,9 @@ type lbAltWorkerState struct {
 	candidateGeneration string
 	candidateRevision   string
 	candidateSockets    []lbAltExpectedSocket
+	// whether that file names listen.dns_port, so the candidate binds tcp
+	// 53's dns socket (W9)
+	candidateDnsTcp bool
 	// the public ports of an lb_alt lb unit's interface, once read from the
 	// services config
 	splitPublicPorts map[string][]int
@@ -189,9 +195,11 @@ type lbAltWorkerState struct {
 	nextSplitRemoval    time.Time
 	// the WARP_PORTS of the generation a connect block's chains point at, the
 	// candidate its latest deploy committed, whose chain ports no later
-	// candidate gets (lbAltWorkerChainPorts); the poll loop rewrites the
+	// candidate gets (lbAltWorkerChainPorts), and whether its route file named
+	// listen.dns_port, so its chains DNAT tcp 53; the poll loop rewrites the
 	// chains at or after nextChainRefresh
 	chainServicePorts map[int]int
+	chainDnsTcp       bool
 	nextChainRefresh  time.Time
 }
 
@@ -234,15 +242,15 @@ type lbAltWorkerInterface struct {
 }
 
 // The interface as the split's block chains take it: its bridge addresses in
-// canonical form, and every public port of the §2.3 table
-// (lbAltTablePublicPorts), whether lb_alt is in effect on the interface yet
-// or not. It has no public address: a block chain DNATs to the bridge
-// address alone, and writeLbAltBlockChains writes a family's chain whatever
-// the interface's public address.
-func (self *lbAltWorkerInterface) splitInterface() lbAltSplitInterface {
+// canonical form, and every public port of the §2.3 table the generation
+// serves (lbAltTablePublicPorts), tcp 53 only with dnsTcp, whether lb_alt is
+// in effect on the interface yet or not. It has no public address: a block
+// chain DNATs to the bridge address alone, and writeLbAltBlockChains writes a
+// family's chain whatever the interface's public address.
+func (self *lbAltWorkerInterface) splitInterface(dnsTcp bool) lbAltSplitInterface {
 	splitInterface := lbAltSplitInterface{
 		name:        self.interfaceName,
-		publicPorts: lbAltTablePublicPorts(),
+		publicPorts: lbAltTablePublicPorts(dnsTcp),
 	}
 	if self.dockerNetwork != nil && self.dockerNetwork.ipv4 != nil {
 		splitInterface.bridgeIpv4 = canonicalLbAltWorkerAddress(self.dockerNetwork.ipv4.interfaceIp)
@@ -460,17 +468,39 @@ func parseLbAltWorkerFlags(
 	return
 }
 
+// --lbaltdnstcp, as serviceRun reads it beside parseLbAltWorkerFlags: true or
+// false, only with --lbalt=true, whether the interface's split takes tcp 53
+// beside udp 53 (lb.lb_alt_dns_tcp; W9). The unit carries it only while the
+// setting is on, so turning it on or off restarts the lb_alt lb units, as a
+// change to --lbaltporthash does. Panics on a malformed or misplaced flag.
+func parseLbAltWorkerDnsTcpFlag(opts docopt.Opts, lbAlt bool) bool {
+	dnsTcpStr, err := opts.String("--lbaltdnstcp")
+	if err != nil {
+		return false
+	}
+	dnsTcp, err := strconv.ParseBool(dnsTcpStr)
+	if err != nil {
+		panic(fmt.Sprintf("--lbaltdnstcp must be true or false (%s)", dnsTcpStr))
+	}
+	if !lbAlt {
+		panic("--lbaltdnstcp needs --lbalt=true")
+	}
+	return dnsTcp
+}
+
 // The lb_alt flags of an lb interface's unit: when lb_alt is in effect on the
 // interface, --lbalt=true and the lb_alt service's blocks (§2.2), block:weight
 // joined by semicolons in services.ServiceBlockWeights order, and, when
 // lb.lb_alt_port_hash_sources lists any, --lbaltporthash with the prefixes
 // joined by semicolons in services.LbAltPortHashSources order; otherwise
 // none, so an nginx interface's unit is what it was, and so is an lb_alt
-// interface's while the list is empty. The unit keeps --transparent=false,
-// its routing table and mark, and its lb port blocks, which a rollback to
-// nginx needs. The list is the same for every lb_alt interface, so a change
-// to it changes every lb_alt interface's unit and no other, and each takes it
-// when its own unit restarts.
+// interface's while the list is empty; and, while lb.lb_alt_dns_tcp is on,
+// --lbaltdnstcp=true, so the split takes tcp 53 beside udp 53 (W9). The unit
+// keeps --transparent=false, its routing table and mark, and its lb port
+// blocks, which a rollback to nginx needs. The list and the setting are the
+// same for every lb_alt interface, so a change to either changes every lb_alt
+// interface's unit and no other, and each takes it when its own unit
+// restarts.
 func (self *SystemdUnits) lbAltLbUnitArgs(host string, interfaceName string) []string {
 	version := self.servicesConfig.Versions[0]
 	if !services.IsLbAltInterface(version, host, interfaceName) {
@@ -500,6 +530,11 @@ func (self *SystemdUnits) lbAltLbUnitArgs(host string, interfaceName string) []s
 			portHashSourceStrs = append(portHashSourceStrs, portHashSource.String())
 		}
 		args = append(args, fmt.Sprintf(`--lbaltporthash="%s"`, strings.Join(portHashSourceStrs, ";")))
+	}
+	// W9's tcp 53, only while lb.lb_alt_dns_tcp is on, so an lb_alt
+	// interface's unit is what it was while it is off
+	if services.LbAltDnsTcp(version) {
+		args = append(args, "--lbaltdnstcp=true")
 	}
 	return args
 }
@@ -557,13 +592,13 @@ func (self *RunWorker) reconcileLbAltWorkerInterface() {
 	// The split as the lb unit reconciles it: the public addresses from the
 	// interface (the routing table's, which picks up a late IPv6), the bridge
 	// addresses from its docker network, the public ports from the host's
-	// services config, the blocks from --lbaltblocks, and the port-hash
-	// sources from --lbaltporthash. The public ports
-	// (services.LbAltPublicPorts) are read once: every input to them is also
-	// an input to the lb unit, whose change restarts the worker. Until the
-	// config loads, and has ports for the interface, which it has only while
-	// lb_alt is in effect on the interface there, an error, and nothing is
-	// kept.
+	// services config, tcp 53 among them by --lbaltdnstcp, the blocks from
+	// --lbaltblocks, and the port-hash sources from --lbaltporthash. The
+	// public ports (services.LbAltPublicPortsWithDnsTcp) are read once: every
+	// input to them is also an input to the lb unit, whose change restarts the
+	// worker. Until the config loads, and has ports for the interface, which it
+	// has only while lb_alt is in effect on the interface there, an error, and
+	// nothing is kept.
 	splitConfig := func() (*lbAltSplitConfig, error) {
 		if self.routingTable == nil {
 			return nil, errors.New("the lb unit has no routing table")
@@ -578,7 +613,7 @@ func (self *RunWorker) reconcileLbAltWorkerInterface() {
 			if err != nil {
 				return nil, err
 			}
-			publicPorts := services.LbAltPublicPorts(servicesConfig.Latest(), host, interfaceName)
+			publicPorts := services.LbAltPublicPortsWithDnsTcp(servicesConfig.Latest(), host, interfaceName, self.lbAltDnsTcp)
 			if len(publicPorts["tcp"]) == 0 && len(publicPorts["udp"]) == 0 {
 				return nil, fmt.Errorf("the services config has no lb_alt public ports for %s %s: lb_alt is not in effect on it there", host, interfaceName)
 			}
@@ -765,6 +800,7 @@ func (self *RunWorker) prepareLbAltWorkerGeneration(containerName string, servic
 	self.lbAltState.candidateGeneration = ""
 	self.lbAltState.candidateRevision = ""
 	self.lbAltState.candidateSockets = nil
+	self.lbAltState.candidateDnsTcp = false
 	if !self.bindsLbAltInterfaces() {
 		return nil, nil, nil
 	}
@@ -835,13 +871,17 @@ func (self *RunWorker) prepareLbAltWorkerGeneration(containerName string, servic
 
 	// The public sockets connect binds from this file (§2.3), as its
 	// X-UR-Front-Sockets reports them: the front's socket for each row of the
-	// table, at the file's listen port for the row's protocol and service port,
-	// on each bridge address the file lists, which it holds in canonical
-	// netip text. In the file's interface order, IPv4 before IPv6; public udp
-	// 53 and 4053 share the whodis socket.
+	// table the file serves, tcp 53's only where it names listen.dns_port, at
+	// the file's listen port for the row's protocol and service port, on each
+	// bridge address the file lists, which it holds in canonical netip text.
+	// In the file's interface order, IPv4 before IPv6; public udp 53 and 4053
+	// share the whodis socket.
+	dnsTcp := routeTable.Listen.DnsPort != 0
 	candidateSockets := func() ([]lbAltExpectedSocket, error) {
 		listenPort := func(publicPortRow services.LbAltPublicPort) (int, error) {
 			switch {
+			case publicPortRow.DnsTcp:
+				return routeTable.Listen.DnsPort, nil
 			case publicPortRow.Protocol == "tcp" && publicPortRow.ServicePort == services.LbAltHttpServicePort:
 				return routeTable.Listen.HttpPort, nil
 			case publicPortRow.Protocol == "tcp" && publicPortRow.ServicePort == services.LbAltHttpsServicePort:
@@ -859,7 +899,7 @@ func (self *RunWorker) prepareLbAltWorkerGeneration(containerName string, servic
 				if address == "" {
 					continue
 				}
-				for _, publicPortRow := range services.LbAltPublicPortTable() {
+				for _, publicPortRow := range services.LbAltServedPublicPortTable(dnsTcp) {
 					port, err := listenPort(publicPortRow)
 					if err != nil {
 						return nil, err
@@ -892,6 +932,7 @@ func (self *RunWorker) prepareLbAltWorkerGeneration(containerName string, servic
 	self.lbAltState.candidateGeneration = containerName
 	self.lbAltState.candidateRevision = revision
 	self.lbAltState.candidateSockets = expectedSockets
+	self.lbAltState.candidateDnsTcp = dnsTcp
 
 	mountArgs := []string{
 		"--mount",
@@ -1012,13 +1053,20 @@ func (self *RunWorker) restoreLbAltPoolOwner(containers ContainerList, activePor
 	if err != nil {
 		return false, err
 	}
-	targets, err := lbAltBlockTargets(lbAltTablePublicPorts(), servicePorts)
+	// the owner binds tcp 53's dns socket only where its file names
+	// listen.dns_port (W9)
+	ownerRouteTable := &LbAltRouteTable{}
+	if err := json.Unmarshal(data, ownerRouteTable); err != nil {
+		return false, fmt.Errorf("lb_alt pool owner's route file: %w", err)
+	}
+	dnsTcp := ownerRouteTable.Listen.DnsPort != 0
+	targets, err := lbAltBlockTargets(lbAltTablePublicPorts(dnsTcp), servicePorts)
 	if err != nil {
 		return false, err
 	}
 	var sockets []lbAltExpectedSocket
 	for _, iface := range self.lbAltInterfaces {
-		bound := iface.splitInterface()
+		bound := iface.splitInterface(dnsTcp)
 		for _, address := range []string{bound.bridgeIpv4, bound.bridgeIpv6} {
 			if address == "" {
 				continue
@@ -1037,7 +1085,7 @@ func (self *RunWorker) restoreLbAltPoolOwner(containers ContainerList, activePor
 	if err := self.pollLbAltGeneration(servicePorts, generation, fmt.Sprintf("%x", sha256.Sum256(data)), sockets); err != nil {
 		return false, err
 	}
-	err = self.writeLbAltWorkerBlockChains(servicePorts)
+	err = self.writeLbAltWorkerBlockChainsFor(servicePorts, dnsTcp)
 	return err == nil, err
 }
 
@@ -1150,7 +1198,8 @@ func (self *RunWorker) lbAltWorkerChainPorts() (map[int]bool, error) {
 
 // Makes the committed candidate the generation the block's chains point at:
 // the deploy writes them next, and the poll loop rewrites them for it between
-// deploys (refreshLbAltWorkerChainsIfDue). A candidate that was never
+// deploys (refreshLbAltWorkerChainsIfDue), tcp 53 among them only where the
+// candidate's route file named listen.dns_port. A candidate that was never
 // committed never gets the chains. Nothing for a worker that binds no lb
 // interfaces.
 func (self *RunWorker) assignLbAltWorkerChains(servicePortsToInternalPort map[int]int) {
@@ -1158,29 +1207,38 @@ func (self *RunWorker) assignLbAltWorkerChains(servicePortsToInternalPort map[in
 		return
 	}
 	self.lbAltState.chainServicePorts = maps.Clone(servicePortsToInternalPort)
+	self.lbAltState.chainDnsTcp = self.lbAltState.candidateDnsTcp
 	self.lbAltState.nextChainRefresh = time.Now().Add(self.getLbAltSettings().chainRefreshTimeout)
 }
 
 // Points the block's own chain on every interface it binds at the
-// generation's listen ports (§2.5): every row of the §2.3 table, to the
-// generation's internal port for the row's service port (lbAltBlockTargets).
-// A deploy writes them once pollLbAltWorkerCandidate accepted the candidate
-// and before the ordinary cutover. Every bound interface gets the chain,
-// lb_alt or not yet, so an interface whose override later turns lb_alt on
-// finds every block's chain in place: that flip changes only the lb unit and
-// redeploys no block (§2.2). Nothing for a worker that binds no lb
-// interfaces.
+// generation's listen ports (§2.5): every row of the §2.3 table the generation
+// serves, tcp 53's as the committed candidate's route file said
+// (assignLbAltWorkerChains), to the generation's internal port for the row's
+// service port (lbAltBlockTargets). A deploy writes them once
+// pollLbAltWorkerCandidate accepted the candidate and before the ordinary
+// cutover. Every bound interface gets the chain, lb_alt or not yet, so an
+// interface whose override later turns lb_alt on finds every block's chain in
+// place: that flip changes only the lb unit and redeploys no block (§2.2).
+// Nothing for a worker that binds no lb interfaces.
 func (self *RunWorker) writeLbAltWorkerBlockChains(servicePortsToInternalPort map[int]int) error {
+	return self.writeLbAltWorkerBlockChainsFor(servicePortsToInternalPort, self.lbAltState.chainDnsTcp)
+}
+
+// writeLbAltWorkerBlockChains for a generation whose route file names
+// listen.dns_port or not, dnsTcp: the pool owner a restarted worker finds
+// (restoreLbAltPoolOwner), whose file it reads.
+func (self *RunWorker) writeLbAltWorkerBlockChainsFor(servicePortsToInternalPort map[int]int, dnsTcp bool) error {
 	if !self.bindsLbAltInterfaces() {
 		return nil
 	}
-	blockTargets, err := lbAltBlockTargets(lbAltTablePublicPorts(), servicePortsToInternalPort)
+	blockTargets, err := lbAltBlockTargets(lbAltTablePublicPorts(dnsTcp), servicePortsToInternalPort)
 	if err != nil {
 		return fmt.Errorf("lb_alt chains of block %s: %w", self.block, err)
 	}
 	splitInterfaces := []lbAltSplitInterface{}
 	for _, lbAltInterface := range self.lbAltInterfaces {
-		splitInterfaces = append(splitInterfaces, lbAltInterface.splitInterface())
+		splitInterfaces = append(splitInterfaces, lbAltInterface.splitInterface(dnsTcp))
 	}
 	if err := self.getLbAltOps().writeBlockChains(
 		self.retirementContext(),

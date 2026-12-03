@@ -100,6 +100,7 @@ Usage:
         [--lbalt=<lbalt>]
         [--lbaltblocks=<lbaltblocks>]
         [--lbaltporthash=<lbaltporthash>]
+        [--lbaltdnstcp=<lbaltdnstcp>]
         [--lbaltnets=<lbaltnets> --lbalthost=<lbalthost>]
         --services_dockernet=<services_dockernet>
         [--mount_vault=<mount_vault_mode>]
@@ -178,6 +179,7 @@ Options:
     --lbalt=<lbalt>            One of: true, false. On an lb block, true means connect fronts the interface (lb_alt): the unit keeps only its routing and the split across --lbaltblocks.
     --lbaltblocks=<lbaltblocks>  With --lbalt=true, the lb_alt service's blocks and weights, block:weight separated by semicolons.
     --lbaltporthash=<lbaltporthash>  With --lbalt=true, the source prefixes whose new tcp flows the split hashes by source address and port, separated by semicolons. Their udp flows, and every other source's flows, hash by source address alone.
+    --lbaltdnstcp=<lbaltdnstcp>  One of: true, false. With --lbalt=true, whether the split takes tcp 53 beside udp 53, to connect's dns socket (lb.lb_alt_dns_tcp, W9).
     --lbaltnets=<lbaltnets>    On a block of the lb_alt service, every lb interface of the host and its docker network, interface:docker_network separated by semicolons.
     --lbalthost=<lbalthost>    With --lbaltnets, the host's key in services.yml, which names its lb interfaces there.
     --rttable=<rttable>
@@ -1381,6 +1383,7 @@ func serviceRun(opts docopt.Opts) {
 	}
 
 	lbAlt, lbAltHost, lbAltInterfaces, lbAltBlocks, lbAltPortHashSources := parseLbAltWorkerFlags(opts, service, routingTable, getNetworkInterfaces)
+	lbAltDnsTcp := parseLbAltWorkerDnsTcpFlag(opts, lbAlt)
 
 	domain, _ := opts.String("--domain")
 
@@ -1572,6 +1575,7 @@ func serviceRun(opts docopt.Opts) {
 		lbAltInterfaces:       lbAltInterfaces,
 		lbAltBlocks:           lbAltBlocks,
 		lbAltPortHashSources:  lbAltPortHashSources,
+		lbAltDnsTcp:           lbAltDnsTcp,
 		lbAltSettings:         defaultLbAltWorkerSettings(),
 		lbAltOps:              defaultLbAltWorkerOps(),
 	}

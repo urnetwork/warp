@@ -47,14 +47,22 @@ const LbAltBucketCount = 100
 
 // The lb_alt service's service ports behind the public ports of an lb_alt
 // interface (server/LBALT-IMPL.md §2.1 listen, §2.3): the front's port-80
-// handler on 80, tls on tcp and quic on udp of 443, and whodis on 4053.
-// connect binds each public socket at the generation's internal port for its
-// service port (WARP_PORTS). These are values of the route file contract.
+// handler on 80, tls on tcp and quic on udp of 443, whodis on 4053, and the
+// dns socket on tcp of 4053 (W9), beside whodis on udp as tls sits beside
+// quic. connect binds each public socket at the generation's internal port
+// for its service port (WARP_PORTS). These are values of the route file
+// contract.
 const (
 	LbAltHttpServicePort   = 80
 	LbAltHttpsServicePort  = 443
 	LbAltWhodisServicePort = 4053
+	LbAltDnsServicePort    = LbAltWhodisServicePort
 )
+
+// DNS's public port: udp 53 reaches whodis, and with lb.lb_alt_dns_tcp tcp 53
+// reaches the front's dns socket, which serves the zone's edge role alone
+// (sidecar DESIGN §19.5's W9; owner decision 808).
+const lbAltDnsPublicPort = 53
 
 // The tokens the lb_alt split's chains carry after the env, in warpctl's
 // WARP-<ENV>-LBA-<IFACE>, the replacement WARP-<ENV>-LBT-<IFACE> and the
@@ -80,23 +88,66 @@ type LbAltPublicPort struct {
 	// the lb_alt service's service port whose internal port connect's socket
 	// for the public port listens on
 	ServicePort int
+	// whether a connect generation has the row's socket only when its route
+	// file names it, as tcp 53's dns socket, listen.dns_port, which warpctl
+	// renders only while lb.lb_alt_dns_tcp is on (W9)
+	DnsTcp bool
 }
 
 // The public port table of an lb_alt interface (server/LBALT-IMPL.md §2.3), in
 // its order: everything an lb_alt interface may publish, and the connect
 // socket each public (protocol, port) reaches. It is the one source of that
 // map: load refuses an lb_alt interface whose public ports (LbAltPublicPorts)
-// are not rows of it, warpctl's block chains DNAT each row to the
-// generation's internal port, and the router opens only rows. Public udp 53
-// reaches whodis on its own service port, so it shares 4053's socket.
+// are not rows of it, warpctl's block chains DNAT each row a generation
+// serves (LbAltServedPublicPortTable) to the generation's internal port, and
+// the router opens only rows. Public udp 53 reaches whodis on its own service
+// port, so it shares 4053's socket. Public tcp 53 reaches the dns socket, the
+// zone's edge role's alone, on service port 4053's internal port over tcp, and
+// only while lb.lb_alt_dns_tcp is on (sidecar DESIGN §19.5's W9; owner
+// decision 808).
 func LbAltPublicPortTable() []LbAltPublicPort {
 	return []LbAltPublicPort{
 		{Protocol: "tcp", PublicPort: 80, ServicePort: LbAltHttpServicePort},
 		{Protocol: "tcp", PublicPort: 443, ServicePort: LbAltHttpsServicePort},
 		{Protocol: "udp", PublicPort: 443, ServicePort: LbAltHttpsServicePort},
 		{Protocol: "udp", PublicPort: 4053, ServicePort: LbAltWhodisServicePort},
-		{Protocol: "udp", PublicPort: 53, ServicePort: LbAltWhodisServicePort},
+		{Protocol: "udp", PublicPort: lbAltDnsPublicPort, ServicePort: LbAltWhodisServicePort},
+		{Protocol: "tcp", PublicPort: lbAltDnsPublicPort, ServicePort: LbAltDnsServicePort, DnsTcp: true},
 	}
+}
+
+// The rows of LbAltPublicPortTable a connect generation serves, in its order:
+// every row, tcp 53's only with dnsTcp, whether the generation's route file
+// names listen.dns_port. A connect block's chain DNATs these on every
+// interface it binds, and its candidate's readiness expects their sockets.
+func LbAltServedPublicPortTable(dnsTcp bool) []LbAltPublicPort {
+	servedRows := []LbAltPublicPort{}
+	for _, publicPortRow := range LbAltPublicPortTable() {
+		if publicPortRow.DnsTcp && !dnsTcp {
+			continue
+		}
+		servedRows = append(servedRows, publicPortRow)
+	}
+	return servedRows
+}
+
+// Whether a public (protocol, port) is tcp 53's row, which a generation serves
+// only on its route file's say (LbAltPublicPort.DnsTcp): the split counts a
+// block ready for it only where the block's chain DNATs it, so turning
+// lb.lb_alt_dns_tcp on never takes a block rendered before the switch down.
+func IsLbAltDnsTcpPublicPort(protocol string, publicPort int) bool {
+	for _, publicPortRow := range LbAltPublicPortTable() {
+		if publicPortRow.Protocol == protocol && publicPortRow.PublicPort == publicPort {
+			return publicPortRow.DnsTcp
+		}
+	}
+	return false
+}
+
+// Whether TCP 53 joins UDP 53 on the version's lb_alt interfaces
+// (lb.lb_alt_dns_tcp; W9). False for a nil version or lb.
+func LbAltDnsTcp(version *ServicesConfigVersion) bool {
+	return version != nil && version.Lb != nil && version.Lb.LbAltDnsTcp
 }
 
 // The service port behind a public (protocol, port) of an lb_alt interface, by
@@ -282,16 +333,26 @@ func EffectivePortServices(lb *LbConfig, lbBlock *LbBlock) map[string]map[int]st
 // The public ports of an lb_alt interface by protocol, each sorted
 // (server/LBALT-IMPL.md §2.3), the one list the host rules and the VyOS
 // generator both open there:
-//   - tcp: the lb's http ports (lb.ports);
+//   - tcp: the lb's http ports (lb.ports), and tcp 53 while lb.lb_alt_dns_tcp
+//     is on and udp 53 is one of the interface's (W9), so TCP 53 joins UDP 53;
 //   - udp: the stream ports in effect on the interface that map to the lb_alt
 //     service, and the udp forward ports whose target maps to it.
 //
-// On main's shape that is tcp 80 and 443, and udp 443, 4053 and 53 (to 4053).
-// Unlike on an nginx interface, the forward target 4053 is public too. The
-// map is empty when the interface is not lb_alt. Each port of a loaded
-// config's lb_alt interface is a row of LbAltPublicPortTable, which load
-// checks, so none is a port no connect socket serves.
+// On main's shape that is tcp 80 and 443, and udp 443, 4053 and 53 (to 4053),
+// and with lb.lb_alt_dns_tcp tcp 53 too. Unlike on an nginx interface, the
+// forward target 4053 is public too. The map is empty when the interface is
+// not lb_alt. Each port of a loaded config's lb_alt interface is a row of
+// LbAltPublicPortTable, which load checks, so none is a port no connect socket
+// serves.
 func LbAltPublicPorts(version *ServicesConfigVersion, host string, interfaceName string) map[string][]int {
+	return LbAltPublicPortsWithDnsTcp(version, host, interfaceName, LbAltDnsTcp(version))
+}
+
+// LbAltPublicPorts with tcp 53 as dnsTcp says in place of the version's
+// lb.lb_alt_dns_tcp: an lb_alt lb unit's split takes its own --lbaltdnstcp,
+// which a change of the setting restarts it with, as it takes
+// --lbaltporthash.
+func LbAltPublicPortsWithDnsTcp(version *ServicesConfigVersion, host string, interfaceName string, dnsTcp bool) map[string][]int {
 	if !IsLbAltInterface(version, host, interfaceName) {
 		return map[string][]int{}
 	}
@@ -310,6 +371,9 @@ func LbAltPublicPorts(version *ServicesConfigVersion, host string, interfaceName
 				udpPorts = append(udpPorts, publicPort)
 			}
 		}
+	}
+	if dnsTcp && slices.Contains(udpPorts, lbAltDnsPublicPort) {
+		tcpPorts = append(tcpPorts, lbAltDnsPublicPort)
 	}
 	slices.Sort(tcpPorts)
 	slices.Sort(udpPorts)

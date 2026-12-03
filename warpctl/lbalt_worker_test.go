@@ -772,7 +772,7 @@ func TestLbAltWorkerRecoversASplitTwoSlotPool(t *testing.T) {
 	write := f.worker.lbAltOps.writeBlockChains
 	applyUpdate := false
 	f.worker.lbAltOps.writeBlockChains = func(ctx context.Context, env, block string, ifaces []lbAltSplitInterface, targets []lbAltBlockTarget) error {
-		want, err := lbAltBlockTargets(lbAltTablePublicPorts(), previousPorts)
+		want, err := lbAltBlockTargets(lbAltTablePublicPorts(false), previousPorts)
 		if err != nil || !reflect.DeepEqual(targets, want) {
 			return fmt.Errorf("unexpected recovery targets %v, want %v", targets, want)
 		}

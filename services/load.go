@@ -569,6 +569,11 @@ func validateForwardPorts(version *ServicesConfigVersion) error {
 // And lb.lb_alt_port_hash_sources holds only prefixes the split can match
 // and list back (ParseLbAltPortHashSources).
 //
+// And lb.lb_alt_dns_tcp is on only where a service declares lb_alt, whose
+// front alone serves tcp 53 (W9). An lb_alt interface publishes tcp 53 then
+// only beside udp 53 (LbAltPublicPorts), so the per-interface checks above
+// hold it to the table and to the host's other services' tcp ports.
+//
 // The lb_alt service's tcp port 443 is checked across versions, by
 // validateLbAltTlsServicePort.
 //
@@ -603,6 +608,9 @@ func validateLbAlt(version *ServicesConfigVersion, env string) error {
 	}
 	if _, err := ParseLbAltPortHashSources(version.Lb.LbAltPortHashSources); err != nil {
 		return err
+	}
+	if version.Lb.LbAltDnsTcp && !declared {
+		return errors.New("lb.lb_alt_dns_tcp is on, but no service declares lb_alt, whose front alone serves tcp 53")
 	}
 
 	hosts := maps.Keys(version.Lb.Interfaces)
@@ -762,7 +770,7 @@ func validateLbAlt(version *ServicesConfigVersion, env string) error {
 			for _, protocol := range []string{"tcp", "udp"} {
 				for _, publicPort := range publicPorts[protocol] {
 					if _, ok := LbAltPublicPortServicePort(protocol, publicPort); !ok {
-						return fmt.Errorf("%s %s is lb_alt, but it would publish the %s port %d, which no connect socket serves; an lb_alt interface publishes only tcp 80 and 443, and udp 443, 4053 and 53", host, interfaceName, protocol, publicPort)
+						return fmt.Errorf("%s %s is lb_alt, but it would publish the %s port %d, which no connect socket serves; an lb_alt interface publishes only tcp 80 and 443, udp 443, 4053 and 53, and with lb.lb_alt_dns_tcp tcp 53", host, interfaceName, protocol, publicPort)
 					}
 				}
 			}

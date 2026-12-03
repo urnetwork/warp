@@ -45,7 +45,9 @@ import (
 // chain and renumbers no rule before them. A port the plain front opens and
 // the list omits (an lb-level stream port) closes instead: its rule is
 // dropped, and each later rule moves up one stride for every dropped rule
-// before it (see generateEdge).
+// before it (see generateEdge). With lb.lb_alt_dns_tcp the list has tcp 53
+// too (W9), which joins udp 53's rule, one tcp_udp rule in udp 53's place, so
+// turning the setting on or off renumbers no rule.
 //
 // A host-pinned service's external_udp_forward_ports are the block's own
 // dnat on the host (public udp 53 to whodis on 4053) on both address
@@ -485,12 +487,13 @@ func (self *VyosGenerator) publicRules(attachment *vyosAttachment) (ipv4Rules []
 			}
 			// an lb_alt interface opens exactly its public ports, the forward
 			// target 4053 included. A listed port the plain front opens keeps
-			// its place; the other listed ports trail every attachment's
-			// rules, and a port the plain front opens that the list omits
-			// gets no rule.
+			// its place, and tcp 53 (W9) takes udp 53's, as one tcp_udp rule;
+			// the other listed ports trail every attachment's rules, and a
+			// port the plain front opens that the list omits gets no rule.
 			for _, protocol := range []string{"tcp", "udp"} {
 				for _, port := range lbAltPublicPorts[protocol] {
-					if frontSet.has(port, protocol) {
+					joinsUdp := services.IsLbAltDnsTcpPublicPort(protocol, port) && frontSet.has(port, "udp")
+					if frontSet.has(port, protocol) || joinsUdp {
 						addWithProtocol(set, port, protocol, fmt.Sprintf("lb %d", port))
 					} else {
 						addWithProtocol(trailingSet, port, protocol, fmt.Sprintf("lb %d", port))

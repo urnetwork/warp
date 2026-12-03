@@ -556,7 +556,7 @@ func lbAltWiringEdgeAEth1() lbAltSplitInterface {
 		publicIpv6:  "2001:db8:1::1",
 		bridgeIpv4:  "192.0.2.1",
 		bridgeIpv6:  "2001:db8:f1::1",
-		publicPorts: lbAltTablePublicPorts(),
+		publicPorts: lbAltTablePublicPorts(false),
 	}
 }
 

@@ -84,7 +84,6 @@ func TestLbAltPublicPortServiceTargetsRefuseWhatNoSocketServes(t *testing.T) {
 	}{
 		{protocol: "udp", publicPorts: map[string][]int{"udp": {80}}, servicePorts: servicePorts, want: "udp port 80 has no front socket"},
 		{protocol: "tcp", publicPorts: map[string][]int{"tcp": {4053}}, servicePorts: servicePorts, want: "tcp port 4053 has no front socket"},
-		{protocol: "tcp", publicPorts: map[string][]int{"tcp": {53}}, servicePorts: servicePorts, want: "tcp port 53 has no front socket"},
 		{protocol: "tcp", publicPorts: map[string][]int{"tcp": {80, 443, 8443}}, servicePorts: servicePorts, want: "tcp port 8443 has no front socket"},
 		{protocol: "udp", publicPorts: map[string][]int{"udp": {53, 8053}}, servicePorts: servicePorts, want: "udp port 8053 has no front socket"},
 		// a bad port on the other protocol still refuses the list
@@ -94,6 +93,8 @@ func TestLbAltPublicPortServiceTargetsRefuseWhatNoSocketServes(t *testing.T) {
 		// whodis is not allocated: neither 53 nor 4053 may be published
 		{protocol: "udp", publicPorts: map[string][]int{"udp": {53}}, servicePorts: map[int]int{80: 7301, 443: 7302}, want: "udp port 53 reaches service port 4053, which the generation does not allocate"},
 		{protocol: "tcp", publicPorts: map[string][]int{"tcp": {443}}, servicePorts: map[int]int{80: 7301}, want: "tcp port 443 reaches service port 443"},
+		// tcp 53's dns socket (W9) is on service port 4053, whodis's
+		{protocol: "tcp", publicPorts: map[string][]int{"tcp": {53}}, servicePorts: map[int]int{80: 7301, 443: 7302}, want: "tcp port 53 reaches service port 4053, which the generation does not allocate"},
 	}
 	for _, c := range cases {
 		targets, err := lbAltPublicPortServiceTargets(c.protocol, c.publicPorts, c.servicePorts)

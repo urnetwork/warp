@@ -864,6 +864,14 @@ type LbConfig struct {
 	// lb unit carries the list (warpctl's --lbaltporthash), so a change
 	// restarts only those units. See ParseLbAltPortHashSources.
 	LbAltPortHashSources []string `yaml:"lb_alt_port_hash_sources,omitempty"`
+	// Whether TCP 53 joins UDP 53 on every lb_alt interface that publishes
+	// UDP 53, served by connect's dns sockets to the zone's edge role alone
+	// (sidecar DESIGN §19.5's W9; owner decision 808). Off, the default,
+	// renders and publishes exactly what it did before W9. On, each connect
+	// generation's route file names listen.dns_port, each lb_alt lb unit
+	// carries --lbaltdnstcp=true, and the routers open TCP 53 beside UDP 53.
+	// See LbAltDnsTcp.
+	LbAltDnsTcp bool `yaml:"lb_alt_dns_tcp,omitempty"`
 }
 
 // The tls edge's service name (§13.5, §19 W7), whose stream ports are only
