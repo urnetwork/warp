@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -360,5 +361,79 @@ func TestVyosLbAltTcp53JoinsUdp53sRule(t *testing.T) {
 	ens1np0Ipv6 := lbAltEdgeInterfaceIpv6(t, generator.servicesConfig, "edge-3.example.com", "ens1np0")
 	if want := "100 tcp_udp " + ens1np0Ipv6 + ":53 warp edge-3 ens1np0 lb 53"; len(ipv6Rules) == 0 || ipv6Rules[0] != want {
 		t.Fatalf("WANv6_IN rules =\n%s\nwant first %s", strings.Join(ipv6Rules, "\n"), want)
+	}
+}
+
+// A restarted worker that finds its pool split restores the chains to the pool
+// owner by that owner's own route file: an owner rendered with
+// lb.lb_alt_dns_tcp on is polled for its dns sockets too, and its chains
+// DNAT tcp 53, as TestLbAltWorkerRecoversASplitTwoSlotPool restores an owner
+// rendered without it.
+func TestLbAltWorkerRestoresAPoolOwnersDnsSocketByItsRouteFile(t *testing.T) {
+	f := newLbAltWorkerFixture(t)
+	f.worker.lbAltOps.renderRouteTable = func(inputs *lbAltRouteInputs) (*LbAltRouteTable, error) {
+		inputs.servicesConfig.Versions[0].Lb.LbAltDnsTcp = true
+		return renderLbAltRouteTable(inputs)
+	}
+	const predecessor = "c0ffee222222"
+	const generation = "test-connect-g1-previous"
+	previousPorts := map[int]int{80: 17011, 443: 17301, 4053: 17401}
+	f.worker.portBlocks = parsePortBlocks("80:7000:17011-17012;443:7001:17301-17302;4053:7002:17401-17402")
+	if _, _, err := f.worker.prepareLbAltWorkerGeneration(generation, previousPorts); err != nil {
+		t.Fatal(err)
+	}
+	expectedSockets := slices.Clone(f.worker.lbAltState.candidateSockets)
+	if !slices.Contains(expectedSockets, lbAltExpectedSocket{protocol: "tcp", address: "192.0.2.1", port: 17401}) {
+		t.Fatalf("the owner's sockets %v have no dns socket", expectedSockets)
+	}
+	f.setRunningContainers(predecessor, lbAltFixtureContainerId)
+	outAndLogFunc = func(cmd *exec.Cmd) ([]byte, error) {
+		if !slices.Contains(cmd.Args, "inspect") {
+			return nil, fmt.Errorf("unexpected Docker output command %v", cmd.Args)
+		}
+		containers := []string{`{"Id":"c0ffee222222","Config":{"Env":["WARP_GENERATION=test-connect-g1-previous","WARP_PORTS=80:17011,443:17301,4053:17401"]}}`}
+		if slices.Contains(cmd.Args, lbAltFixtureContainerId) {
+			containers = append(containers, `{"Id":"c0ffee000001","Config":{"Env":["WARP_PORTS=80:17012,443:17302,4053:17402"]}}`)
+		}
+		return []byte("[" + strings.Join(containers, ",") + "]"), nil
+	}
+	sudo2Func = func(name []string, args ...string) *exec.Cmd {
+		if slices.Equal(args, []string{"-t", "nat", "-L", f.worker.iptablesChainName(), "-n"}) {
+			return exec.Command("/bin/echo", "DNAT tcp -- to:192.0.2.1:17011")
+		}
+		if slices.Equal(args, []string{"-w", "-t", "nat", "-L", "-n"}) {
+			return exec.Command("/bin/echo", "Chain WARP-TEST-LBA-ETH1-G1 (1 references)\nDNAT tcp -- to:[2001:db8::1]:17012")
+		}
+		return exec.Command("sudo", append(slices.Clone(name), args...)...)
+	}
+	recoveryTargets := [][]lbAltBlockTarget{}
+	f.worker.lbAltOps.writeBlockChains = func(ctx context.Context, env, block string, ifaces []lbAltSplitInterface, targets []lbAltBlockTarget) error {
+		recoveryTargets = append(recoveryTargets, slices.Clone(targets))
+		for _, iface := range ifaces {
+			if !slices.Contains(iface.publicPorts["tcp"], 53) {
+				return fmt.Errorf("interface %s takes %v, with no tcp 53", iface.name, iface.publicPorts)
+			}
+		}
+		return nil
+	}
+	// what the deploy then does with the candidate is
+	// TestLbAltWorkerRecoversASplitTwoSlotPool's to check; this checks what it
+	// restored first
+	f.worker.deployContainerOverlap(true, nil)
+	want, err := lbAltBlockTargets(lbAltTablePublicPorts(true), previousPorts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recoveryTargets) == 0 || !reflect.DeepEqual(recoveryTargets[0], want) {
+		t.Fatalf("recovery targets %v, want the owner's with tcp 53 %v", recoveryTargets, want)
+	}
+	poll := f.readinessCalls[0]
+	if poll.generation != generation || len(poll.expected) != len(expectedSockets) {
+		t.Fatalf("unexpected owner probe %+v", poll)
+	}
+	for _, socket := range expectedSockets {
+		if !slices.Contains(poll.expected, socket) {
+			t.Errorf("the owner probe missed %+v", socket)
+		}
 	}
 }
