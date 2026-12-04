@@ -214,7 +214,7 @@ Options:
     --timeout=<timeout>        Convergence timeout as a duration (default 120s).
                                0 promotes the version without polling; negative waits indefinitely.
     --query=<query>            Log query.
-    --set=<set>                The oauth signer key set: mcp (today's mcp and id tokens, no kid prefix), adm (admin tokens), svc (service tokens) or id (edge login), each kid prefixed by its set but mcp [default: mcp].
+    --set=<set>                The oauth signer key set: mcp (mcp and legacy id tokens, no kid prefix), adm (admin tokens), svc (service tokens), id (edge login) or chg (TLS charge grants). The named sets use a kid prefix [default: mcp].
    	--since=<since>            Lookback duration (5m, 2h30m) or start timestamp. A timestamp carrying an offset or Z is read at that offset; one without is read in local time, or utc with --utc. A time with no date is today. Accepted: 2006-01-02T15:04:05.999-07:00, 2006-01-02T15:04:05.999, 2006-01-02 15:04, 2006-01-02, 15:04:05, 15:04
         --until=<until>            Exclusive RFC3339 source timestamp for a bounded Grafana search. A duration given to --since is relative to this end.
    	--limit=<n>                Lookback record count.

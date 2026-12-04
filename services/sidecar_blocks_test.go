@@ -423,6 +423,19 @@ func TestOnlyTheirOwnBlocksMountTheZskAndThePlatformMailKey(t *testing.T) {
 	}
 }
 
+// The TLS edge mounts the public charge grant keys beside its existing scoped files (QD-1501).
+func TestTlsedgeMountsThePublicChargeKeys(t *testing.T) {
+	servicesConfig, _ := applySidecarBlockFragments(t)
+	secretFiles := servicesConfig.Versions[0].Services["tlsedge"].SecretFiles
+	want := []string{
+		"grafana-push-tlsedge.yml", "internal-gate-edge.yml", "internal-gate-tlsedge.yml",
+		"oauth-jwks-chg.json", "pg-tlsedge.yml", "redis.yml",
+	}
+	if !slices.Equal(secretFiles, want) {
+		t.Fatalf("tlsedge mounts %q, want %q", secretFiles, want)
+	}
+}
+
 // A block mounts a Postgres role only where it reads or writes rows, and at most one: dns, the platform
 // listener and compute the platform's pg.yml (§19.7; plan-SMTP-report-intake-home; DESIGN-COMPUTE §14.4); tlsedge and mxedge's router a restricted
 // role in a vault file of their own, pg-<service>.yml, which server's pool reads first (QD-029, QD-992), and so

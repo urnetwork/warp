@@ -219,10 +219,15 @@ leaves only the interfaces that already name the platform listener to it. Before
   MinIO user on the first metadata cluster, reading rev/ alone, which xops/main/ansible/FILE-CLUSTERS.md's playbook
   makes); dns: `internal-gate-dns.yml` for signed projection reads, `internal-verify.yml` with the edge class's and monitors' bearer digests, and
   `dns-key-windows-ur.network.json` from the first key ceremony; tlsedge and the router:
-  `internal-gate-tlsedge.yml`, `internal-gate-mxedge.yml` and `internal-gate-edge.yml` (QD-812); the platform
+  `internal-gate-tlsedge.yml`, `internal-gate-mxedge.yml` and `internal-gate-edge.yml` (QD-812), and tlsedge's
+  public charge grant verifier keys in `oauth-jwks-chg.json` (QD-1501); the platform
   listener: `platform-mail.pem`, `platform-mail.key` and its own `internal-gate-mxedge-platform.yml` (QD-1121),
   with its digest in api's verify file; each service's `grafana-push-<service>.yml`; and the restricted roles,
   `pg-tlsedge.yml` and `pg-mxedge.yml`.
+- **TLS charge grant keys.** Run `warpctl oauth keygen <env> --set=chg` to write `oauth-jwks-chg.json`, deploy api
+  and tlsedge with it, then run `warpctl oauth promote <env> --set=chg`. Keep the retiring public key in the JWKS
+  for 30 days after its successor is promoted. tlsedge reads the file at startup and checks for updates every ten
+  minutes. The verifier refuses charge binds until it can load a key set.
 - **The gate bearers.** Each class's bearer file, `internal-gate-<class>.yml`, and api's verify file,
   `internal-gate-verify.yml` (server/internal_gate.go's `InternalGateVerifyFileName`, not the dns API's
   `internal-verify.yml`), are drawn together by `sidecarctl internal bearer-keygen --class=<class> --out=<file>

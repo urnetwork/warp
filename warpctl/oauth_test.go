@@ -257,13 +257,24 @@ func TestOauthKeygenRequiresAuthYml(t *testing.T) {
 // promote of a prefixed set writes the env's public jwks of that set, the issuer
 // and the set's keys only, which its verifiers mount.
 func TestOauthKeygenPromoteBySet(t *testing.T) {
+	testOauthKeygenPromoteBySet(t, oauthSignerKeySetService)
+}
+
+// Charge key generation publishes the pending verifier key. Promotion keeps the retiring key available.
+func TestOauthChargeKeygenPromote(t *testing.T) {
+	testOauthKeygenPromoteBySet(t, oauthSignerKeySetCharge)
+}
+
+// Exercises the pending and published key sets through key generation, promotion, and rotation.
+func testOauthKeygenPromoteBySet(t *testing.T, set oauthSignerKeySet) {
+	t.Helper()
 	vaultHome := t.TempDir()
 	authYmlPath := filepath.Join(vaultHome, "test", "auth.yml")
 	err := os.MkdirAll(filepath.Dir(authYmlPath), 0700)
 	assert.Equal(t, err, nil)
 	err = os.WriteFile(authYmlPath, []byte(testOauthAuthYml), 0600)
 	assert.Equal(t, err, nil)
-	jwksPath := oauthPublicJwksPath(vaultHome, "test", oauthSignerKeySetService)
+	jwksPath := filepath.Join(vaultHome, "test", "oauth-jwks-"+string(set)+".json")
 
 	readJwks := func() *oauthPublicJwksDocument {
 		t.Helper()
@@ -274,26 +285,26 @@ func TestOauthKeygenPromoteBySet(t *testing.T) {
 		return document
 	}
 
-	serviceKeyPath, err := oauthKeygenSetAt(vaultHome, "test", oauthSignerKeySetService)
+	keyPath, err := oauthKeygenSetAt(vaultHome, "test", set)
 	assert.Equal(t, err, nil)
-	serviceKid := strings.TrimSuffix(filepath.Base(serviceKeyPath), ".key")
-	assert.Equal(t, strings.HasPrefix(serviceKid, "svc-"), true)
-	assert.Equal(t, oauthSignerKeySetOfKid(serviceKid), oauthSignerKeySetService)
+	kid := strings.TrimSuffix(filepath.Base(keyPath), ".key")
+	assert.Equal(t, strings.HasPrefix(kid, string(set)+"-"), true)
+	assert.Equal(t, oauthSignerKeySetOfKid(kid), set)
 
 	// the pending key is already in the set's jwks, so verifiers can be deployed
 	// before the issuer signs with it; the mcp key is not in it
 	document := readJwks()
 	assert.Equal(t, document.Issuer, "https://auth.example.com")
 	assert.Equal(t, len(document.Keys), 1)
-	assert.Equal(t, document.Keys[0].Kid, serviceKid)
+	assert.Equal(t, document.Keys[0].Kid, kid)
 	assert.Equal(t, document.Keys[0].Kty, "EC")
 	assert.Equal(t, document.Keys[0].Crv, "P-256")
 	assert.Equal(t, document.Keys[0].Alg, "ES256")
 	assert.Equal(t, len(document.Keys[0].X), 43)
 	assert.Equal(t, len(document.Keys[0].Y), 43)
 
-	// one pending key per set: a second svc key refuses, an mcp key does not
-	_, err = oauthKeygenSetAt(vaultHome, "test", oauthSignerKeySetService)
+	// one pending key per set, with a separate pending key for mcp
+	_, err = oauthKeygenSetAt(vaultHome, "test", set)
 	assert.Equal(t, err != nil, true)
 	assert.Equal(t, strings.Contains(err.Error(), "already pending"), true)
 	mcpKeyPath, err := oauthKeygenAt(vaultHome, "test")
@@ -306,16 +317,16 @@ func TestOauthKeygenPromoteBySet(t *testing.T) {
 	assert.Equal(t, err != nil, true)
 	assert.Equal(t, strings.Contains(err.Error(), "no pending signer key of the adm set"), true)
 
-	promotion, err := oauthPromoteSetAt(vaultHome, "test", oauthSignerKeySetService)
+	promotion, err := oauthPromoteSetAt(vaultHome, "test", set)
 	assert.Equal(t, err, nil)
-	assert.Equal(t, promotion.kid, serviceKid)
+	assert.Equal(t, promotion.kid, kid)
 	editedAuthYml, err := os.ReadFile(authYmlPath)
 	assert.Equal(t, err, nil)
 	var edited oauthAuthYml
 	assert.Equal(t, yaml.Unmarshal(editedAuthYml, &edited), nil)
 	assert.Equal(t, len(edited.Oauth.SignerKeys), 2)
-	assert.Equal(t, edited.Oauth.SignerKeys[0].Kid, serviceKid)
-	assert.Equal(t, edited.Oauth.SignerKeys[0].Path, "oauth/"+serviceKid+".key")
+	assert.Equal(t, edited.Oauth.SignerKeys[0].Kid, kid)
+	assert.Equal(t, edited.Oauth.SignerKeys[0].Path, "oauth/"+kid+".key")
 	// the mcp key is still pending, untouched
 	_, err = os.Stat(mcpKeyPath)
 	assert.Equal(t, err, nil)
@@ -323,19 +334,19 @@ func TestOauthKeygenPromoteBySet(t *testing.T) {
 	// the jwks now comes from what auth.yml lists
 	document = readJwks()
 	assert.Equal(t, len(document.Keys), 1)
-	assert.Equal(t, document.Keys[0].Kid, serviceKid)
+	assert.Equal(t, document.Keys[0].Kid, kid)
 
-	// a rotation keeps the previous svc key verifying: both are in the jwks,
+	// a rotation keeps the previous key verifying: both are in the jwks,
 	// the newest first
-	nextKeyPath, err := oauthKeygenSetAt(vaultHome, "test", oauthSignerKeySetService)
+	nextKeyPath, err := oauthKeygenSetAt(vaultHome, "test", set)
 	assert.Equal(t, err, nil)
 	nextKid := strings.TrimSuffix(filepath.Base(nextKeyPath), ".key")
-	_, err = oauthPromoteSetAt(vaultHome, "test", oauthSignerKeySetService)
+	_, err = oauthPromoteSetAt(vaultHome, "test", set)
 	assert.Equal(t, err, nil)
 	document = readJwks()
 	assert.Equal(t, len(document.Keys), 2)
 	assert.Equal(t, document.Keys[0].Kid, nextKid)
-	assert.Equal(t, document.Keys[1].Kid, serviceKid)
+	assert.Equal(t, document.Keys[1].Kid, kid)
 
 	// and the mcp set promotes on its own, writing no jwks file of its own
 	promotion, err = oauthPromoteAt(vaultHome, "test")
@@ -345,7 +356,7 @@ func TestOauthKeygenPromoteBySet(t *testing.T) {
 	assert.Equal(t, err != nil, true)
 }
 
-// --set names one of the four sets; anything else refuses.
+// --set names a supported signer set.
 func TestParseOauthSignerKeySet(t *testing.T) {
 	for setName, want := range map[string]oauthSignerKeySet{
 		"":    oauthSignerKeySetMcp,
@@ -353,6 +364,7 @@ func TestParseOauthSignerKeySet(t *testing.T) {
 		"adm": oauthSignerKeySetAdmin,
 		"svc": oauthSignerKeySetService,
 		"id":  oauthSignerKeySetId,
+		"chg": oauthSignerKeySetCharge,
 	} {
 		set, err := parseOauthSignerKeySet(setName)
 		assert.Equal(t, err, nil)

@@ -33,11 +33,11 @@ package main
 // and cannot drift from it.
 //
 // §7.8 keeps the server's oauth keys in disjoint sets, named by a kid prefix:
-// mcp (today's keys, no prefix), adm-, svc- and id-. `--set` names the set a
+// mcp (today's keys, no prefix), adm-, svc-, id- and chg-. `--set` names the set a
 // keygen makes a key for and a promote lists; each set has at most one pending
 // key, and the sets rotate independently. A prefixed set's public keys and the
 // issuer go to <vault_home>/<env>/oauth-jwks-<set>.json at keygen and promote,
-// so the blocks that only verify that set's tokens (evs and gkm for svc, §19.4)
+// so the blocks that only verify that set's tokens (including tlsedge for chg)
 // mount it and never a private key; deploy them before promoting, as for the
 // signers.
 
@@ -91,20 +91,23 @@ const (
 	oauthSignerKeySetAdmin   oauthSignerKeySet = "adm"
 	oauthSignerKeySetService oauthSignerKeySet = "svc"
 	oauthSignerKeySetId      oauthSignerKeySet = "id"
+	oauthSignerKeySetCharge  oauthSignerKeySet = "chg"
 )
 
 // The sets with a kid prefix.
-var prefixedOauthSignerKeySets = []oauthSignerKeySet{oauthSignerKeySetAdmin, oauthSignerKeySetService, oauthSignerKeySetId}
+var prefixedOauthSignerKeySets = []oauthSignerKeySet{
+	oauthSignerKeySetAdmin, oauthSignerKeySetService, oauthSignerKeySetId, oauthSignerKeySetCharge,
+}
 
 // The set --set names, mcp when it names none.
 func parseOauthSignerKeySet(set string) (oauthSignerKeySet, error) {
 	switch oauthSignerKeySet(set) {
 	case "", oauthSignerKeySetMcp:
 		return oauthSignerKeySetMcp, nil
-	case oauthSignerKeySetAdmin, oauthSignerKeySetService, oauthSignerKeySetId:
+	case oauthSignerKeySetAdmin, oauthSignerKeySetService, oauthSignerKeySetId, oauthSignerKeySetCharge:
 		return oauthSignerKeySet(set), nil
 	default:
-		return "", fmt.Errorf("--set=%s is no oauth signer key set; one of mcp, adm, svc, id", set)
+		return "", fmt.Errorf("--set=%s is no oauth signer key set; one of mcp, adm, svc, id, chg", set)
 	}
 }
 
