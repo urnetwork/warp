@@ -203,8 +203,8 @@ func containerIsolationArgs(service string, capNetAdmin bool, containerUser stri
 }
 
 // Resolves regular vault files into read-only mounts while independently
-// rejecting traversal and duplicate inputs from stale hand-written units.
-func scopedSecretMountArgs(vaultHome string, env string, secretFiles []string) ([]string, error) {
+// rejecting traversal and duplicate inputs from stale hand-written units. An optional file is skipped only if absent.
+func scopedSecretMountArgs(vaultHome string, env string, secretFiles []string, optionalSecretFiles ...string) ([]string, error) {
 	args := []string{}
 	seenSecretFiles := map[string]bool{}
 	for _, secretFile := range secretFiles {
@@ -221,6 +221,9 @@ func scopedSecretMountArgs(vaultHome string, env string, secretFiles []string) (
 		if errors.Is(err, os.ErrNotExist) {
 			secretPath = filepath.Join(vaultHome, secretFile)
 			secretInfo, err = os.Lstat(secretPath)
+		}
+		if errors.Is(err, os.ErrNotExist) && slices.Contains(optionalSecretFiles, secretFile) {
+			continue
 		}
 		if err != nil {
 			return nil, fmt.Errorf("stat scoped secret %q: %w", secretFile, err)
@@ -250,6 +253,9 @@ func serviceSecretMountArgs(warpSettings *WarpSettings, env string, service stri
 	secretHome := warpSettings.RequireVaultHome()
 	if services.IsDnsSignerService(service) {
 		secretHome = warpSettings.RequireSignerVaultHome()
+	}
+	if service == "tlsedge" {
+		return scopedSecretMountArgs(secretHome, env, secretFiles, oauthChargePublicJwksFileName)
 	}
 	return scopedSecretMountArgs(secretHome, env, secretFiles)
 }

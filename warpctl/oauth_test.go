@@ -265,6 +265,14 @@ func TestOauthChargeKeygenPromote(t *testing.T) {
 	testOauthKeygenPromoteBySet(t, oauthSignerKeySetCharge)
 }
 
+// The keygen and promote guidance keeps charge verifiers supplied for the full life of issued grants.
+func TestOauthChargeKeyRetirementGuidance(t *testing.T) {
+	guidance := oauthRetiringKeyGuidance(oauthSignerKeySetCharge)
+	if !strings.Contains(guidance, "oauth-jwks-chg.json for 30 days after its successor is promoted") || strings.Contains(guidance, "an hour") {
+		t.Fatalf("incorrect retirement guidance for charge grant keys: %s", guidance)
+	}
+}
+
 // Exercises the pending and published key sets through key generation, promotion, and rotation.
 func testOauthKeygenPromoteBySet(t *testing.T, set oauthSignerKeySet) {
 	t.Helper()

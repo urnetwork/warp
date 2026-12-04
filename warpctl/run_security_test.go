@@ -135,6 +135,52 @@ func TestScopedSecretMountArgsMountsRegularFileReadOnly(t *testing.T) {
 	}
 }
 
+// A TLS edge may start before its public charge keys are provisioned. All other scoped mounts still have to resolve.
+func TestServiceSecretMountArgsAllowOnlyAbsentTlsedgeChargeKeys(t *testing.T) {
+	home := t.TempDir()
+	setTestWarpHome(t, home)
+	vaultHome := filepath.Join(home, "vault")
+	if err := os.Mkdir(vaultHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const requiredFile = "pg-tlsedge.yml"
+	if err := os.WriteFile(filepath.Join(vaultHome, requiredFile), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings := &WarpSettings{}
+	files := []string{oauthChargePublicJwksFileName, requiredFile}
+	args, err := serviceSecretMountArgs(settings, "test", "tlsedge", files)
+	if want := []string{"--mount", "type=bind,source=" + filepath.Join(vaultHome, requiredFile) + ",target=/srv/warp/secrets/" + requiredFile + ",readonly"}; err != nil || !slices.Equal(args, want) {
+		t.Fatalf("regular routing's mounts without charge keys: %v, %v", args, err)
+	}
+	if _, err := serviceSecretMountArgs(settings, "test", "api", files); err == nil {
+		t.Fatal("another service treated the missing charge key file as optional")
+	}
+	if _, err := serviceSecretMountArgs(settings, "test", "tlsedge", []string{"redis.yml"}); err == nil {
+		t.Fatal("tlsedge treated a required secret as optional")
+	}
+	if _, err := serviceSecretMountArgs(settings, "test", "tlsedge", append(files, oauthChargePublicJwksFileName)); err == nil {
+		t.Fatal("a repeated charge key mount was accepted")
+	}
+	keyPath := filepath.Join(vaultHome, oauthChargePublicJwksFileName)
+	if err := os.Symlink("missing", keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serviceSecretMountArgs(settings, "test", "tlsedge", files); err == nil {
+		t.Fatal("an existing symlink was treated as a missing charge key file")
+	}
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte(`{"keys":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args, err = serviceSecretMountArgs(settings, "test", "tlsedge", files)
+	if err != nil || !slices.Contains(args, "type=bind,source="+keyPath+",target=/srv/warp/secrets/"+oauthChargePublicJwksFileName+",readonly") {
+		t.Fatalf("a provisioned public charge key file was not mounted read-only: %v, %v", args, err)
+	}
+}
+
 // Journald tags are the collector's deterministic env/service/block identity.
 func TestContainerLogArgsUseJournaldTag(t *testing.T) {
 	want := []string{"--log-driver=journald", "--log-opt", "tag=warp|main|api|g1"}

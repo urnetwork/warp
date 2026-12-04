@@ -147,9 +147,10 @@ Every new block follows §19.4 and D-OPS-1:
 
 ## Applying them
 
-Before a fragment is applied, every file its `secret_files` names must be in the vault, since warp refuses to
-start a block whose scoped secret is missing, and the edges playbook must have run, which makes each such file
-65532:65532 mode 0400 (xops/main/ansible/playbook-edges.yml), or the block cannot read it. The file clusters'
+Put every required `secret_files` entry in the vault before applying a fragment. tlsedge can start before
+`oauth-jwks-chg.json` is provisioned and refuses charge binds until it loads a key set. Deploy tlsedge after provisioning
+the file so warp mounts it. Run the edges playbook to set 65532:65532 ownership and 0400 mode for these files
+(xops/main/ansible/playbook-edges.yml). The file clusters'
 users are made from the same `file-clusters-<service>.yml` files (xops/main/ansible/FILE-CLUSTERS.md).
 
 `evs.yml` and `gkm.yml` name `internal-gate-evs.yml` and `internal-gate-gkm.yml`, each block's own internal gate
@@ -224,10 +225,14 @@ leaves only the interfaces that already name the platform listener to it. Before
   listener: `platform-mail.pem`, `platform-mail.key` and its own `internal-gate-mxedge-platform.yml` (QD-1121),
   with its digest in api's verify file; each service's `grafana-push-<service>.yml`; and the restricted roles,
   `pg-tlsedge.yml` and `pg-mxedge.yml`.
-- **TLS charge grant keys.** Run `warpctl oauth keygen <env> --set=chg` to write `oauth-jwks-chg.json`, deploy api
-  and tlsedge with it, then run `warpctl oauth promote <env> --set=chg`. Keep the retiring public key in the JWKS
-  for 30 days after its successor is promoted. tlsedge reads the file at startup and checks for updates every ten
-  minutes. The verifier refuses charge binds until it can load a key set.
+- **TLS charge grant keys.** Run `warpctl oauth keygen <env> --set=chg`. Deploy api with the pending private signer
+  and tlsedge with its public `oauth-jwks-chg.json`, then run `warpctl oauth promote <env> --set=chg`. Deploy api
+  again to activate the new signer. Keep the retiring key in api's `auth.yml` and its public key in the JWKS
+  for 30 days after promoting its successor. tlsedge reads the file at startup and checks for updates every
+  ten minutes. Charge binds require a loaded key set.
+- **TLS connection records.** Once the MG5 migration has added the charge columns, apply the `GRANT INSERT` on
+  `tls_connection_record` from `server/db/roles/tlsedge.sql` before rolling out the new tlsedge binary. For an existing
+  role, run the `GRANT` statement by itself.
 - **The gate bearers.** Each class's bearer file, `internal-gate-<class>.yml`, and api's verify file,
   `internal-gate-verify.yml` (server/internal_gate.go's `InternalGateVerifyFileName`, not the dns API's
   `internal-verify.yml`), are drawn together by `sidecarctl internal bearer-keygen --class=<class> --out=<file>

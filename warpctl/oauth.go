@@ -65,6 +65,8 @@ import (
 
 const oauthSignerAlg = "ES256"
 
+const oauthChargePublicJwksFileName = "oauth-jwks-chg.json"
+
 // the `oauth` section of the env vault auth.yml, mirrored by server/oauth
 type oauthAuthYml struct {
 	Oauth *oauthAuthYmlOauth `yaml:"oauth"`
@@ -135,6 +137,15 @@ func oauthPublicJwksPath(vaultHome string, env string, set oauthSignerKeySet) st
 	return filepath.Join(vaultHome, env, fmt.Sprintf("oauth-jwks-%s.json", set))
 }
 
+// An operator can remove a previous key once every credential it signed has expired.
+func oauthRetiringKeyGuidance(set oauthSignerKeySet) string {
+	if set == oauthSignerKeySetCharge {
+		return "TLS charge grants live for 30 days. Keep the retiring key in auth.yml and " + oauthChargePublicJwksFileName +
+			" for 30 days after its successor is promoted."
+	}
+	return "Once every token signed by the previous key has expired (access tokens live an hour), remove that key's block from auth.yml."
+}
+
 func oauthKeygen(opts docopt.Opts) {
 	warpState := getWarpState()
 	env, _ := opts.String("<env>")
@@ -152,22 +163,29 @@ func oauthKeygen(opts docopt.Opts) {
 
 	Out.Printf("Wrote %s\n", keyPath)
 	Out.Printf("\n")
-	Out.Printf("**important**: every host must have this key **before** any host signs\n")
-	Out.Printf("with it. A host that is told to sign with a key it does not have cannot\n")
-	Out.Printf("serve, and a host missing a key another host signs with cannot verify\n")
-	Out.Printf("those tokens.\n")
+	if set == oauthSignerKeySetCharge {
+		Out.Printf("Before promotion, api needs the pending private signer and tlsedge needs its public JWKS.\n")
+	} else {
+		Out.Printf("**important**: every host must have this key **before** any host signs\n")
+		Out.Printf("with it. A host that is told to sign with a key it does not have cannot\n")
+		Out.Printf("serve, and a host missing a key another host signs with cannot verify\n")
+		Out.Printf("those tokens.\n")
+	}
 	Out.Printf("\n")
 	if set != oauthSignerKeySetMcp {
 		Out.Printf("Wrote %s with the pending key, for the blocks that verify %s tokens.\n", oauthPublicJwksPath(vaultHome, env, set), set)
 		Out.Printf("\n")
 	}
 	Out.Printf("Rollout:\n")
-	Out.Printf("  1. deploy (xops edges) so every host has the pending key\n")
+	if set == oauthSignerKeySetCharge {
+		Out.Printf("  1. deploy api with the pending signer and tlsedge with the public %s\n", oauthChargePublicJwksFileName)
+	} else {
+		Out.Printf("  1. deploy (xops edges) so every host has the pending key\n")
+	}
 	Out.Printf("  2. run `warpctl oauth promote %s --set=%s`, which moves the key into all/oauth\n", env, set)
 	Out.Printf("     and lists it first in `oauth.signer_keys` of %s\n", filepath.Join(vaultHome, env, "auth.yml"))
 	Out.Printf("  3. deploy again so hosts begin signing with it\n")
-	Out.Printf("  4. once every token signed by the previous key has expired, remove that\n")
-	Out.Printf("     key's block from auth.yml (access tokens live an hour)\n")
+	Out.Printf("  4. %s\n", oauthRetiringKeyGuidance(set))
 	Out.Printf("\n")
 	Out.Printf("**important**: this key must never be added to jwt.yml tls_key_paths.\n")
 }
@@ -390,9 +408,12 @@ func oauthPromote(opts docopt.Opts) {
 	Out.Printf("   -> %s\n", promotion.toPath)
 	Out.Printf("Listed kid %s first in `oauth.signer_keys` of %s\n", promotion.kid, promotion.authYmlPath)
 	Out.Printf("\n")
-	Out.Printf("Deploy (xops edges) so hosts begin signing with it. Once every token\n")
-	Out.Printf("signed by the previous key has expired (access tokens live an hour),\n")
-	Out.Printf("remove that key's block from auth.yml.\n")
+	if set == oauthSignerKeySetCharge {
+		Out.Printf("Deploy api so it begins signing with the new key.\n")
+	} else {
+		Out.Printf("Deploy (xops edges) so hosts begin signing with it.\n")
+	}
+	Out.Printf("%s\n", oauthRetiringKeyGuidance(set))
 }
 
 type oauthPromotion struct {
