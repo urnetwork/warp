@@ -19,7 +19,7 @@ which runs the same merge on the real file.
 | `connect-dnsedge.yml` | what connect's blocks need for `dnsedge`, the zone's edge role inside them (owner decision 808): W12's run mount for the host's signer, the data volume for each block's snapshot, and the dns API's feed url, `UR_DNS_URL` | M5 |
 | `tlsedge.yml` | tlsedge on every lb host, its four stream ports, and 8443, 8883 and 5671 unsplit on every interface (W7) | M5 |
 | `mxedge-platform.yml` | mxedge's platform listener on `rpt.bringyour.com`'s two hosts, TCP 25 on their two interfaces (W4), the platform-mail key, and its own gate bearer for role mail's notices and the report intake's seal keys, `internal-gate-mxedge-platform.yml` | M5 |
-| `alt.yml` | gkm's url, `UR_GKM_URL`, in alt's environment, as in api's, since alt runs api's installs; nothing else of alt's block, and only in an env that runs alt | M5 |
+| `alt.yml` | Optional `UR_GKM_URL` overlay for an existing block that runs the retired `cli/alt` binary | M5 |
 | `mxedge.yml` | mxedge's router on every lb host, and TCP 25 on every other interface (W4) | M7 |
 | `smtpedge.yml` | smtpedge on the two sending hosts, unexposed, one g1 block, with `cap_net_admin` for its SO_MARK | M9 |
 | `compute.yml` | DESIGN-COMPUTE §14.2's broker and orchestrator, `compute.bringyour.com`, a websocket service for the tunnel, holding Postgres and Redis, the first metadata cluster read-only, the `{cmpa}` instance's credentials and the compute areas' own files | M12 |
@@ -46,11 +46,15 @@ argument:
   registration;
 - `UR_DNS_URL: "https://dns.${WARP_DOMAIN}"`, the dns API block's internal feed, for connect, whose blocks run
   `dnsedge` (server's `connect/dnsedge.go` reads it as `sidecarhost.DnsUrlEnvName`), from `connect-dnsedge.yml`;
-- `UR_GKM_URL: "https://gkm.${WARP_DOMAIN}"`, gkm's drop-key route, for api, whose report key source reads each
-  network's seal key there for the platform listener (server's `controller.SmtpReportKeySource`, read by api's
-  projection install as `sidecarhost.GkmUrlEnvName`), and for alt, which runs the same installs
-  (`controller.InstallApiRoutes`), from `api.yml` and `alt.yml`. alt's front refuses `/internal/gate/`, the source's
-  one route, so alt reads gkm for nothing; the url keeps its install api's own, which says nothing of a missing url.
+- `UR_GKM_URL: "https://gkm.${WARP_DOMAIN}"` from `api.yml` gives the stock `api` block GKM's drop-key route.
+  The API projection reads `sidecarhost.GkmUrlEnvName` so the report key source can obtain each network's
+  seal key for the platform listener.
+
+The checked-in release publishes Server's `cli/api` image for Warp's `api` block. Its main installs the route
+parts through `controller.InstallApiRoutes`. Server's `cli/all` composes those parts directly in
+`operatorInstallParts`. A deployment of `cli/all` requires an operator-supplied image and service block.
+If that image's entrypoint is confirmed to run `cli/all`, add the same `UR_GKM_URL` to its existing service
+block alongside its environment variables and keep its existing ports.
 
 `${WARP_DOMAIN}` is the primary domain warp hands every block as `WARP_DOMAIN`, and `warpctl service create-units`
 writes it out when it renders a block's unit, so no fragment holds a production name and each env's blocks call its
@@ -203,7 +207,7 @@ sidecarctl services apply-fragment <env> warp/services/sidecar-blocks/evs.yml wa
     warp/services/sidecar-blocks/api.yml warp/services/sidecar-blocks/taskworker.yml --out=<new services.yml>
 ```
 
-M5's fragments go in the same way, `mxedge-platform.yml` before M7's `mxedge.yml`, since the router's lb-wide TCP 25
+M5's stock fragments go in the same way, `mxedge-platform.yml` before M7's `mxedge.yml`, since the router's lb-wide TCP 25
 leaves only the interfaces that already name the platform listener to it. Before applying them:
 
 - **The dns signers and connect.** Fill in `dnssigner.yml` with one block for each edge host whose connect blocks
@@ -244,11 +248,10 @@ leaves only the interfaces that already name the platform listener to it. Before
 - **The edges' own Finds.** W2 exempts the edges' Finds from sockets' per-address zones through each lb
   interface's `rate_limit.exclude_subnets`, which name production ranges no fragment holds: each interface's list
   must cover the addresses the edge blocks reach sockets from.
-- **gkm's url.** `api.yml` gives api `UR_GKM_URL` from M5; applied again over a file that holds its earlier parts,
-  it adds only what the file lacks, the variable among them. Apply `alt.yml` with them only in an env whose
-  services.yml runs alt (the proxy hosts' block): its change must read `services.alt.env_vars`, or
-  `services.alt.env_vars.UR_GKM_URL` where alt's block already sets variables. One that reads `services.alt` alone
-  means the env runs no alt, and that output is not moved into the vault: run the command again without `alt.yml`.
+- **GKM's URL.** Reapply `api.yml` to add `UR_GKM_URL` to an existing API block. Apply the optional `alt.yml`
+  overlay only when the target environment already has a block running the retired `cli/alt` binary.
+  A merge into that block reports `services.alt.env_vars`, or `services.alt.env_vars.UR_GKM_URL` when the block
+  already sets variables. If the merge reports `services.alt`, rerun without the overlay.
 
 It reads `<vault>/<env>/services.yml` from the vault warpctl uses, prints what each fragment adds and the ports
 the new version assigns, and writes the merged file to `--out`, which must not exist. The owner reviews it and
@@ -256,7 +259,7 @@ moves it into the vault.
 
 A service joins `staged_services` or `single_pass_services` in build/all/deploy-rollout.zsh with its fragment and
 its image (plan-OPS-small-readings #12), on the `sidecar` branches. `warpctl deploy` stops on a service with no
-blocks, so each fragment in this directory must be applied to the vault before those branches merge to `main`, or
+blocks, so the stock fragments must be applied to the vault before those branches merge to `main`, or
 the first release from `main` stops at that service. That step is the owner's, and each gate reports it open.
 
 ## smtpedge.yml, at M9

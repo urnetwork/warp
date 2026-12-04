@@ -32,7 +32,7 @@
 # api's source has no gkm and answers none for every network, said once at start, so each report's raw bytes are
 # dropped unread and its fields kept. api reaches gkm through the lb from the site's ranges, which each lb
 # interface's rate_limit exclude_subnets must cover (README.md), so its reads stay out of gkm's per-address limit
-# (W2) as the blocks' gate calls stay out of api's. alt.yml gives alt, which runs the same installs, the same url.
+# (W2) as the blocks' gate calls stay out of api's.
 version:
     services:
         api:

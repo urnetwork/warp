@@ -146,7 +146,11 @@ func sidecarBlockFragments(t *testing.T) map[string]*ServicesFragment {
 // which services the fragments added.
 func applySidecarBlockFragments(t *testing.T) (*ServicesConfig, []string) {
 	t.Helper()
-	fragments := sidecarBlockFragments(t)
+	return applySidecarBlockFragmentsTo(t, fragmentBaseYaml, sidecarBlockFragments(t))
+}
+
+func applySidecarBlockFragmentsTo(t *testing.T, baseYaml string, fragments map[string]*ServicesFragment) (*ServicesConfig, []string) {
+	t.Helper()
 	names := []string{}
 	for name := range fragments {
 		names = append(names, name)
@@ -161,7 +165,7 @@ func applySidecarBlockFragments(t *testing.T) (*ServicesConfig, []string) {
 		}
 		ordered = append(ordered, fragments[name])
 	}
-	result, err := ApplyServicesFragments([]byte(fragmentBaseYaml), "services.yml", "test", ordered...)
+	result, err := ApplyServicesFragments([]byte(baseYaml), "services.yml", "test", ordered...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +173,7 @@ func applySidecarBlockFragments(t *testing.T) (*ServicesConfig, []string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := ParseServicesConfig([]byte(fragmentBaseYaml), "services.yml", "test")
+	base, err := ParseServicesConfig([]byte(baseYaml), "services.yml", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,13 +227,8 @@ const (
 	sidecarBlockGkmUrlEnvName     = "UR_GKM_URL"
 )
 
-// gkm's url as api.yml and alt.yml give it: gkm's own name on the deployment's domain.
+// GKM's URL on the deployment's primary domain.
 const sidecarBlockGkmUrl = "https://gkm.${WARP_DOMAIN}"
-
-// The blocks that run api's route set through server's controller.InstallApiRoutes, by their binary in server/cli:
-// api's, and alt's, which serves the set over HTTP/3 on the proxy hosts (connect/EXTENDER.md L1). Its projection
-// reads gkm's url for §14.8's report key source, so api.yml and alt.yml give each the url.
-var sidecarBlockApiRouteBinaryServices = map[string]string{"alt": "alt", "api": "api"}
 
 // Each sidecar block's binary in server/cli that reads a service url, and the services it runs as. The signer reads
 // none, and dnsedge's feed url is connect's (TestConnectFragmentGivesDnsedgeItsMountsAndFeed).
@@ -1572,76 +1571,229 @@ func TestInternalRoutesKeepTheGateAndTheDnsFeedToTheSite(t *testing.T) {
 	}
 }
 
-// api's report key source reads each network's seal key from gkm's drop-key route (§14.8, §19.4's api row;
-// plan-SMTP-report-seal-key), at the url api's projection install reads from the environment itself, taking no flag
-// for it (server's sidecarhost.GkmUrlEnvName). Both blocks that run api's route set through
-// controller.InstallApiRoutes are given it, api by api.yml and alt by alt.yml, as gkm's own name on the deployment's
-// domain, which warpctl writes out when it renders the unit, and no other block is. Where server sits beside this
-// checkout, the variable, its read and the binaries that reach the read are found in server's sources, so a binary
-// that comes to read the variable, or a read that leaves the shared install, fails here until the fragment of each
-// block that runs it gives the url.
+// API route installation reads the GKM URL for the report intake's seal key (§14.8 and §19.4).
+// The stock release runs cli/api in the api block. A sibling Server checkout lets the test also
+// check that cli/api and cli/all reach the environment read through the shared install parts.
 func TestApiRouteBlocksAreGivenGkmsUrl(t *testing.T) {
-	servicesConfig, _ := applySidecarBlockFragments(t)
+	fragments := sidecarBlockFragments(t)
+	delete(fragments, "alt.yml") // The retired alt binary has an opt-in overlay.
+	servicesConfig, _ := applySidecarBlockFragmentsTo(t, fragmentBaseWithoutLegacyAlt(t), fragments)
 	version := servicesConfig.Versions[0]
-	runsApiRoutes := slices.Sorted(maps.Values(sidecarBlockApiRouteBinaryServices))
+	if api := version.Services["api"]; api == nil {
+		t.Error("the stock service configuration is missing api")
+	} else if value := api.EnvVars[sidecarBlockGkmUrlEnvName]; value != sidecarBlockGkmUrl {
+		t.Errorf("stock api's $%s is %q, want %q", sidecarBlockGkmUrlEnvName, value, sidecarBlockGkmUrl)
+	}
+	for _, service := range []string{"all", "alt"} {
+		if _, found := version.Services[service]; found {
+			t.Errorf("the stock service configuration includes %s", service)
+		}
+	}
 	for service, serviceConfig := range version.Services {
-		value, given := serviceConfig.EnvVars[sidecarBlockGkmUrlEnvName]
-		if want := slices.Contains(runsApiRoutes, service); given != want || (given && value != sidecarBlockGkmUrl) {
-			t.Errorf("%s is given $%s %q: %v, want %v", service, sidecarBlockGkmUrlEnvName, value, given, want)
+		if value, given := serviceConfig.EnvVars[sidecarBlockGkmUrlEnvName]; service != "api" && given {
+			t.Errorf("stock service %s gets $%s %q, which only stock api should receive", service, sidecarBlockGkmUrlEnvName, value)
 		}
 	}
-	for _, service := range runsApiRoutes {
-		if version.Services[service] == nil {
-			t.Errorf("the merged file has no %s, which runs api's route set", service)
-		}
-	}
-	// the url names gkm by the name gkm.yml gives it
-	target, ok := strings.CutSuffix(strings.TrimPrefix(sidecarBlockGkmUrl, "https://"), ".${WARP_DOMAIN}")
-	if gkm := version.Services[target]; !ok || target != "gkm" || gkm == nil || !slices.ContainsFunc(gkm.ExposeAliases, func(alias string) bool { return strings.HasPrefix(alias, target+".") }) {
-		t.Errorf("%s names no gkm that the lb serves by gkm.<domain>", sidecarBlockGkmUrl)
+	// Check the hostname rendered for the primary domain that gkm.yml's alias serves.
+	host := strings.TrimPrefix(strings.ReplaceAll(sidecarBlockGkmUrl, "${WARP_DOMAIN}", "bringyour.com"), "https://")
+	if gkm := version.Services["gkm"]; gkm == nil || !gkm.IsExposed() || !gkm.IsLbExposed() || !slices.Contains(gkm.ExposeAliases, host) {
+		t.Errorf("GKM does not serve %s, the hostname from %s on bringyour.com", host, sidecarBlockGkmUrl)
 	}
 
-	serverRoot := filepath.Join("..", "..", "server")
-	urlSource, err := os.ReadFile(filepath.Join(serverRoot, "sidecarhost", "service_url.go"))
-	if err != nil {
-		t.Skipf("server is not beside this checkout: %v", err)
-	}
-	envName := regexp.MustCompile(`(?m)^\s*GkmUrlEnvName = "([^"]+)"$`).FindSubmatch(urlSource)
-	if envName == nil || string(envName[1]) != sidecarBlockGkmUrlEnvName {
-		t.Fatalf("server's sidecarhost names gkm's url variable %q, the fragments give %s", envName, sidecarBlockGkmUrlEnvName)
-	}
-	references := serverSourceReferences(t, serverRoot, map[string]string{
-		"GkmUrlEnvName":           sidecarBlockGkmUrlEnvName,
-		"installApiProjection":    "",
-		"installApiAuthorization": "",
-		"InstallApiRoutes":        "",
+	t.Run("server source", func(t *testing.T) {
+		serverRoot := filepath.Join("..", "..", "server")
+		if _, err := os.Stat(serverRoot); os.IsNotExist(err) {
+			t.Skip("server is not beside this checkout")
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		urlSource, err := os.ReadFile(filepath.Join(serverRoot, "sidecarhost", "service_url.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		envName := regexp.MustCompile(`(?m)^\s*GkmUrlEnvName = "([^"]+)"$`).FindSubmatch(urlSource)
+		if envName == nil || string(envName[1]) != sidecarBlockGkmUrlEnvName {
+			t.Fatalf("server's sidecarhost names GKM's URL variable %q, want %s", envName, sidecarBlockGkmUrlEnvName)
+		}
+		for _, err := range serverApiRouteGkmReferenceErrors(t, serverRoot) {
+			t.Error(err)
+		}
 	})
-	// the variable's one read is the projection's, which the authorization install alone runs, which
-	// InstallApiRoutes alone runs
-	for name, want := range map[string][]string{
+}
+
+// Compare every step from the environment read to both Server binaries' install paths.
+// A caller added at any step can introduce a process that needs the GKM URL.
+func serverApiRouteGkmReferenceErrors(t *testing.T, serverRoot string) []error {
+	t.Helper()
+	wantCallers := map[string][]string{
 		"GkmUrlEnvName":           {"controller/config_log_install.go:installApiProjection"},
 		"installApiProjection":    {"controller/config_log_install.go:installApiAuthorization"},
-		"installApiAuthorization": {"controller/api_routes_install.go:InstallApiRoutes"},
-	} {
-		if !slices.Equal(references[name], want) {
-			t.Errorf("server refers to %s in %q, want %q: a binary that reaches the read another way needs the url as well", name, references[name], want)
+		"installApiAuthorization": {"controller/api_routes_install.go:ApiRoutesInstallParts"},
+		"ApiRoutesInstallParts": {
+			"cli/all/main.go:operatorInstallParts",
+			"controller/api_routes_install.go:InstallApiRoutes",
+		},
+		"InstallApiRoutes": {"cli/api/main.go:main"},
+	}
+	literals := map[string]string{}
+	for name := range wantCallers {
+		literals[name] = ""
+	}
+	literals["GkmUrlEnvName"] = sidecarBlockGkmUrlEnvName
+	references := serverSourceReferences(t, serverRoot, literals)
+	var mismatches []error
+	for _, name := range slices.Sorted(maps.Keys(wantCallers)) {
+		if got, want := references[name], wantCallers[name]; !slices.Equal(got, want) {
+			mismatches = append(mismatches, fmt.Errorf("server refers to %s in %q, want %q", name, got, want))
 		}
 	}
-	// and the binaries whose mains run InstallApiRoutes are those of the blocks given the url
-	wantMains := []string{}
-	for _, binary := range slices.Sorted(maps.Keys(sidecarBlockApiRouteBinaryServices)) {
-		wantMains = append(wantMains, "cli/"+binary+"/main.go:main")
+	return mismatches
+}
+
+func TestApiRouteGkmAuditDetectsCallerChanges(t *testing.T) {
+	const cliSource = `package main
+
+import "github.com/urnetwork/server/controller"
+
+`
+	knownSources := map[string]string{
+		"sidecarhost/service_url.go": "package sidecarhost\n\nconst GkmUrlEnvName = \"UR_GKM_URL\"\n",
+		"controller/config_log_install.go": `package controller
+
+import (
+	"os"
+
+	"github.com/urnetwork/server/sidecarhost"
+)
+
+func installApiProjection() { _ = os.Getenv(sidecarhost.GkmUrlEnvName) }
+func installApiAuthorization() { installApiProjection() }
+`,
+		"controller/api_routes_install.go": `package controller
+
+func ApiRoutesInstallParts() { installApiAuthorization() }
+func InstallApiRoutes() { ApiRoutesInstallParts() }
+`,
+		"cli/api/main.go": cliSource + "func main() { controller.InstallApiRoutes() }\n",
+		"cli/all/main.go": cliSource + `func operatorInstallParts() { controller.ApiRoutesInstallParts() }
+func main() { operatorInstallParts() }
+`,
 	}
-	if !slices.Equal(references["InstallApiRoutes"], wantMains) {
-		t.Errorf("server runs InstallApiRoutes in %q, want %q, whose blocks api.yml and alt.yml give the url", references["InstallApiRoutes"], wantMains)
+	for _, c := range []struct {
+		name         string
+		path         string
+		source       string
+		wantSymbol   string
+		wantLocation string
+	}{
+		{name: "known callers"},
+		{
+			name: "extra literal environment read",
+			path: "other/read.go",
+			source: `package other
+
+import "os"
+
+func read() string { return os.Getenv("UR_GKM_URL") }
+`,
+			wantSymbol:   "GkmUrlEnvName",
+			wantLocation: "other/read.go:read",
+		},
+		{
+			name:         "extra projection caller",
+			path:         "controller/other.go",
+			source:       "package controller\n\nfunc other() { installApiProjection() }\n",
+			wantSymbol:   "installApiProjection",
+			wantLocation: "controller/other.go:other",
+		},
+		{
+			name:         "extra authorization caller",
+			path:         "controller/other.go",
+			source:       "package controller\n\nfunc other() { installApiAuthorization() }\n",
+			wantSymbol:   "installApiAuthorization",
+			wantLocation: "controller/other.go:other",
+		},
+		{
+			name:         "extra parts caller",
+			path:         "cli/other/main.go",
+			source:       cliSource + "func main() { controller.ApiRoutesInstallParts() }\n",
+			wantSymbol:   "ApiRoutesInstallParts",
+			wantLocation: "cli/other/main.go:main",
+		},
+		{
+			name:         "extra wrapper caller",
+			path:         "cli/other/main.go",
+			source:       cliSource + "func main() { controller.InstallApiRoutes() }\n",
+			wantSymbol:   "InstallApiRoutes",
+			wantLocation: "cli/other/main.go:main",
+		},
+		{
+			name: "all stops composing the API parts",
+			path: "cli/all/main.go",
+			source: `package main
+
+func operatorInstallParts() {}
+func main() { operatorInstallParts() }
+`,
+			wantSymbol:   "ApiRoutesInstallParts",
+			wantLocation: "cli/all/main.go:operatorInstallParts",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sources := maps.Clone(knownSources)
+			if c.path != "" {
+				sources[c.path] = c.source
+			}
+			root := t.TempDir()
+			for path, source := range sources {
+				full := filepath.Join(root, filepath.FromSlash(path))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(source), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mismatches := serverApiRouteGkmReferenceErrors(t, root)
+			if c.wantSymbol == "" {
+				if len(mismatches) != 0 {
+					t.Errorf("the known GKM URL callers produced %v", mismatches)
+				}
+				return
+			}
+			if len(mismatches) != 1 || !strings.HasPrefix(mismatches[0].Error(), "server refers to "+c.wantSymbol+" in ") ||
+				!strings.Contains(mismatches[0].Error(), c.wantLocation) {
+				t.Errorf("the GKM URL audit reported %v, want a mismatch for %s at %s", mismatches, c.wantSymbol, c.wantLocation)
+			}
+		})
 	}
 }
 
-// alt.yml extends alt's block with gkm's url alone: it names alt and nothing else, with alt's exposed: false, which
-// alt's block already says, and the one variable. Applied over a file that runs alt, its one change is alt's
-// env_vars, the variable joining any alt already sets, and the rest of alt's block is as it was. Applied over one
-// that runs no alt, its one change reads services.alt, which is how the owner tells that output apart and leaves it
-// out (README.md), and the alt it adds is no block the lb serves by any name or warp gives a port.
+const legacyAltFixtureEntry = "        alt: &alt\n            exposed: false\n"
+
+func fragmentBaseWithoutLegacyAlt(t *testing.T) string {
+	t.Helper()
+	noAlt := fragmentBaseYaml
+	for _, entry := range []string{
+		legacyAltFixtureEntry + "            hosts:\n                - edge-1.example.com\n            ports:\n                - 80\n            external_udp_ports:\n                - 53\n            blocks:\n                - g1: 1\n",
+		"        alt: *alt\n",
+	} {
+		if !strings.Contains(noAlt, entry) {
+			t.Fatalf("the base's alt moved and no longer matches %q", entry)
+		}
+		noAlt = strings.Replace(noAlt, entry, "", 1)
+	}
+	for _, version := range mustParseServicesConfig(t, noAlt).Versions {
+		if _, ok := version.Services["alt"]; ok {
+			t.Fatal("the stock base still has an alt entry")
+		}
+	}
+	return noAlt
+}
+
+// The legacy alt.yml overlay adds GKM's URL to an existing alt block's environment.
+// An explicit merge into a file without alt reports services.alt and creates an inert block,
+// which tells the operator to omit the overlay in that environment (README.md).
 func TestAltFragmentAddsGkmsUrlAlone(t *testing.T) {
 	fragment := sidecarBlockFragments(t)["alt.yml"]
 	if fragment == nil {
@@ -1659,8 +1811,7 @@ func TestAltFragmentAddsGkmsUrlAlone(t *testing.T) {
 	}
 
 	// over a file that runs alt, with no variable of its own and with one
-	altEntry := "        alt: &alt\n            exposed: false\n"
-	withVariable := strings.Replace(fragmentBaseYaml, altEntry, altEntry+"            env_vars:\n                ALT_TEST_VARIABLE: kept\n", 1)
+	withVariable := strings.Replace(fragmentBaseYaml, legacyAltFixtureEntry, legacyAltFixtureEntry+"            env_vars:\n                ALT_TEST_VARIABLE: kept\n", 1)
 	if withVariable == fragmentBaseYaml {
 		t.Fatal("the base's alt moved")
 	}
@@ -1693,21 +1844,7 @@ func TestAltFragmentAddsGkmsUrlAlone(t *testing.T) {
 	}
 
 	// over a file that runs no alt
-	noAlt := fragmentBaseYaml
-	for _, entry := range []string{
-		altEntry + "            hosts:\n                - edge-1.example.com\n            ports:\n                - 80\n            external_udp_ports:\n                - 53\n            blocks:\n                - g1: 1\n",
-		"        alt: *alt\n",
-	} {
-		if !strings.Contains(noAlt, entry) {
-			t.Fatalf("the base's alt moved: it holds no %q", entry)
-		}
-		noAlt = strings.Replace(noAlt, entry, "", 1)
-	}
-	for _, version := range mustParseServicesConfig(t, noAlt).Versions {
-		if _, ok := version.Services["alt"]; ok {
-			t.Fatal("the base without alt still runs alt")
-		}
-	}
+	noAlt := fragmentBaseWithoutLegacyAlt(t)
 	result, err := ApplyServicesFragments([]byte(noAlt), "services.yml", "test", fragment)
 	if err != nil {
 		t.Fatal(err)
