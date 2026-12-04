@@ -1831,6 +1831,12 @@ func logs(opts docopt.Opts) {
 // failed every issuance once `latest` moved to v5 (2026-10-12).
 const legoImage = "goacme/lego:v4.35.2"
 
+// The key type of every certificate certsIssue issues, as lego names it: ECDSA
+// P-384. Let's Encrypt signs a P-384 leaf with the same P-384 intermediates as a
+// P-256 one, so only the leaf's own key changes. P-256 (`ec256`, until
+// 2026-12) is no longer issued.
+const legoKeyType = "ec384"
+
 // The hostnames `certs issue` issues: every hostname of the env, or only the
 // --names given (comma-separated). A listed name must be under one of the
 // env's domains, whose registrar answers its dns challenge, but it need not be
@@ -1995,7 +2001,7 @@ func certsIssue(opts docopt.Opts) {
 				"-v", fmt.Sprintf("%s:/.lego:Z", legoHome),
 				legoImage,
 				"--accept-tos",
-				"--key-type", "ec256",
+				"--key-type", legoKeyType,
 				"--dns", registrar,
 				"--email", adminEmail,
 				// bypass the docker-internal resolver, which can silently
