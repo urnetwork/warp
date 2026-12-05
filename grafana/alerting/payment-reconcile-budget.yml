@@ -1,0 +1,76 @@
+# The hourly payment reconciliation's store API budgets (server
+# controller/payment_reconcile_budget.go). The reconciler is the safety net
+# under the payment webhooks: it credits a payment whose webhook was lost and
+# ends a window the store says is over (a canceled or unpaid trial, a canceled
+# subscription past its paid period). Each leg of each store has its own
+# budget of store API calls per run: the Stripe invoice listing, its open
+# renewals and its gift orders, the Play data plans and purchases, and each
+# other store's one leg. A leg that runs out leaves the rest for later runs,
+# and the paged legs (the Stripe invoices and renewals, the Play renewals)
+# continue from a checkpoint, so everything is still reached, every few runs
+# instead of every run. Each taskworker counts every real run of a leg in
+# urnetwork_payment_reconcile_leg_runs_total{store, leg, budget}, budget
+# exhausted or within, with every series registered at zero.
+#
+# PaymentReconcileBudgetExhausted warns for each store leg that ran out of its
+# budget on every run for three hours: three or more runs out of budget and
+# none within it in the last 3h15m (the runs are about 65 minutes apart). Its
+# work has outgrown its budget. Before 2026-12-05 the Stripe store's legs
+# shared one budget, which ran out on every run from 2026-11-14: its open
+# renewal check reached fewer of the windows it ends each week, none from
+# 2026-12-01, and from 2026-12-03 its invoice listing read only the last day's
+# invoices. Nothing alerted on the budget. The taskworker
+# dashboard's payment reconciliation budgets row draws the runs, calls, cycle
+# backlog and pass age by store and leg, and the run's heartbeat
+# (payment_reconciliation_event, store all) names each leg's budget, calls and
+# exhaustion. The rule resolves once a run of the leg finishes within its
+# budget, and is quiet on missing data: a taskworker that has not run the
+# reconciliation has run out of nothing. The instance!="" matcher reads
+# per-process series only, as the dashboard does.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: payment-reconcile-budget
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: payment-reconcile-budget-exhausted
+        title: PaymentReconcileBudgetExhausted
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 11700, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, store, leg) (increase(urnetwork_payment_reconcile_leg_runs_total{instance!="",budget="exhausted"}[3h15m]))
+                unless on (env, store, leg)
+                (sum by (env, store, leg) (increase(urnetwork_payment_reconcile_leg_runs_total{instance!="",budget="within"}[3h15m])) > 0.5)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: payment-reconcile, severity: warn}
+        annotations:
+          summary: 'The {{ $labels.store }} {{ $labels.leg }} leg of the hourly payment reconciliation in {{ $labels.env }} ran out of its store API budget on every run for three hours ({{ $values.A }} runs): its work has outgrown its budget, so canceled or unpaid windows it would end and lost payments it would credit are reached only every few runs. The run heartbeat (payment_reconciliation_event, store all) names each leg''s calls and budget; see the taskworker dashboard''s payment reconciliation budgets row, and raise the leg''s budget (server PaymentReconcileSettings).'
+        isPaused: false
