@@ -19,18 +19,23 @@ RUN apt-get update \
         build-essential \
         ca-certificates \
         curl \
+        libarchive-tools \
         libpcre2-dev \
         libssl-dev \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# The amd64 stages run under emulation on an arm64 build machine, where Ubuntu
+# 26.04's GNU tar cannot extract ("Cannot mkdir: Function not implemented").
+# libarchive's bsdtar can, so the verified source is extracted with it on both
+# platforms (dockerfile_source_extract_test.go).
 WORKDIR /src
 RUN curl --fail --location --retry 3 \
         --output nginx.tar.gz \
         "https://codeload.github.com/nginx/nginx/tar.gz/${NGINX_COMMIT}" \
     && echo "${NGINX_SOURCE_SHA256}  nginx.tar.gz" | sha256sum --check --strict \
     && mkdir nginx \
-    && tar --extract --gzip --file nginx.tar.gz --directory nginx --strip-components=1 \
+    && bsdtar -xf nginx.tar.gz -C nginx --strip-components 1 \
     && rm nginx.tar.gz
 
 WORKDIR /src/nginx
