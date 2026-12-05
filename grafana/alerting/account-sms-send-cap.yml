@@ -26,6 +26,20 @@
 # pass with no refusal, and is quiet on missing data: a process that has not
 # published the counter has refused nothing. The instance!="" matcher reads
 # per-process series only, as the dashboard does.
+#
+# AccountSmsBlockedCountryDrift (owner, 2026-12-05: blocked countries refused
+# before the caps, with a check against the AWS rules) warns when AWS refused
+# account texts as sent to a blocked country that the server's blocked list
+# does not name (server controller/aws_sms_blocked_country.go). The list
+# mirrors the SMS country rules of the AWS protect configuration, and the
+# server's AWS principal cannot read that configuration, so AWS's own refusals
+# are the check: each process counts the texts refused for a blocked country
+# in urnetwork_account_message_sms_blocked_refusals_total{source}, list for the
+# server's list (before the caps, no AWS call) and aws for AWS's refusal of a
+# country off the list. An aws refusal gives its cap slot back, so the caps
+# stay free, but it means the protect configuration blocks a country the list
+# misses: add the country, logged as "refused by AWS as blocked", to the list.
+# The rule resolves once 15 minutes pass with no such refusal.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -69,4 +83,41 @@ groups:
         labels: {service: account-sms, severity: warn}
         annotations:
           summary: 'The {{ $labels.cap }} send cap refused account texts in {{ $labels.env }} in the last 15 minutes ({{ $values.A }}): some verification or password reset codes were not sent. The api and taskworker logs name each refused text''s template and destination country ("refused by the {{ $labels.cap }} send cap"); see the api dashboard''s account SMS send caps row.'
+        isPaused: false
+      - uid: account-sms-blocked-country-drift
+        title: AccountSmsBlockedCountryDrift
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum by (env) (increase(urnetwork_account_message_sms_blocked_refusals_total{source="aws",instance!=""}[15m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: account-sms, severity: warn}
+        annotations:
+          summary: 'AWS refused account texts in {{ $labels.env }} in the last 15 minutes ({{ $values.A }}) as sent to a blocked country that the server''s blocked list does not name: the AWS protect configuration blocks a country the list misses. Their send cap slots were given back, and the clients were told to use another sign-in method. The api and taskworker logs name each country ("refused by AWS as blocked"); add it to accountSmsBlockedCountries in server controller/aws_sms_blocked_country.go.'
         isPaused: false
