@@ -7,11 +7,12 @@
 # to about 0.14 within two hours and stayed there, and the online and speed
 # provider pools fell by 90% that afternoon. no alert fired; the drop was
 # found three days later from a provider operator's report. every rule here
-# reads series the taskworker already exports (server taskworker/work
-# provider_url_probe_metrics.go, provider_url_probe_dns_metrics.go,
-# extender_probe_metrics.go and the stats gauges of controller
-# stats_collector.go), and each threshold names the Mimir levels it was
-# calibrated on: 2026-10-20 to 2026-12-05, read in 10-minute steps.
+# but EgressProbeStepFailureRise reads series the taskworker already exports
+# (server taskworker/work provider_url_probe_metrics.go,
+# provider_url_probe_dns_metrics.go, extender_probe_metrics.go and the stats
+# gauges of controller stats_collector.go); that one reads the failure step
+# counter the next server roll brings. each threshold names the Mimir levels
+# it was calibrated on: 2026-10-20 to 2026-12-05, read in 10-minute steps.
 # egress_probe_alerts_test.go replays their shapes.
 #
 # the probe's counters are per taskworker process, so a share sums the
@@ -401,6 +402,68 @@ groups:
         annotations:
           summary: "The egress url probe in {{ $labels.env }} held back {{ $values.A }} turns in the last hour because no network's http/3 or ipv6 leg reached its site: the probe's own quic or ipv6 path is broken, and those legs measure nothing while it lasts."
           description: "Look first at urnetwork_url_probe_h3_common_mode_held_total and urnetwork_url_probe_ipv6_common_mode_held_total{transport}, then the taskworkers' egress path for udp 443 and ipv6 (the probe's tunnels through connect)."
+        isPaused: false
+
+      # each step's failure rate: the share of the url probe's scored loads
+      # that failed at that step over 2 hours, against the step's own share
+      # over the 7 days before the last day (the mean of its hourly shares,
+      # so a week the series only partly covers is judged on the hours it
+      # covers). the steps are those of urnetwork_url_probe_failure_steps_total
+      # (server taskworker/work): dns (dial_dns, request_dns_timeout),
+      # connect (dial_tcp, request_dial_timeout, request_connect_timeout),
+      # tls (tls, request_tls_timeout) and first_byte (request_write_timeout,
+      # request_response_timeout, request_eof); response, h3, ipv6 and other
+      # are counted there and not judged here. that series ships with the
+      # taskworker after the server roll that follows 2026-12-05, so this
+      # rule has no data until then and judges from a day after it. the
+      # probe's stored failure stages give the levels: before 12-02 about
+      # 26% of the scored loads failed at dns (a little over half of the
+      # failures, at a 0.5 pass rate), on the morning of 12-02 about half,
+      # and after 14:00Z 72-75%. a rise of 0.15 in one step's share, held
+      # for 30 minutes at 5+ loads a second, is a fleet-wide break of that
+      # step: 12-02's dns rise was 0.25 within the afternoon.
+      - uid: egress-probe-step-failure-rise
+        title: EgressProbeStepFailureRise
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (sum by (env, step) (rate(urnetwork_url_probe_failure_steps_total{job="taskworker",step=~"dns|connect|tls|first_byte"}[2h]))
+                / on (env) group_left () (sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker"}[2h])) > 5))
+                - on (env, step)
+                avg_over_time((sum by (env, step) (rate(urnetwork_url_probe_failure_steps_total{job="taskworker",step=~"dns|connect|tls|first_byte"}[1h]))
+                / on (env) group_left () sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker"}[1h])))[7d:1h] offset 1d)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.15], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "The share of the egress url probe's loads in {{ $labels.env }} that fail at the {{ $labels.step }} step rose more than 0.15 above its level over the previous week (by {{ $values.A }})."
+          description: "Look first at urnetwork_url_probe_failure_steps_total by step and failure_stage in provider_egress_health_history by network: every network alike is the probe's path or a shared dependency (dns: the resolvers, urnetwork_url_probe_dns_attempts_total by resolver; tls: a site's certificate or pins), one network is that network."
         isPaused: false
 
   - orgId: 1

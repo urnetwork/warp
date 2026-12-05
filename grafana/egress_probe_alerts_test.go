@@ -183,6 +183,17 @@ func TestEgressProbeRulesShape(t *testing.T) {
 					`increase({__name__=~"urnetwork_url_probe_(h3|ipv6)_common_mode_held_total",job="taskworker"}[1h])`,
 				},
 			},
+			{
+				uid: "egress-probe-step-failure-rise", title: "EgressProbeStepFailureRise", service: "egress-probe", severity: "warn",
+				forPeriod: "30m", comparison: "gt", threshold: 0.15,
+				exprParts: []string{
+					`sum by (env, step) (rate(urnetwork_url_probe_failure_steps_total{job="taskworker",step=~"dns|connect|tls|first_byte"}[2h]))`,
+					`/ on (env) group_left () (sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker"}[2h])) > 5))`,
+					// the baseline is the mean of hourly shares, so a week the
+					// series only partly covers is not read as a low share
+					`[7d:1h] offset 1d)`,
+				},
+			},
 		},
 		"extender-probe": {
 			{
@@ -632,4 +643,96 @@ func TestProviderQualityPoolCollapsedEvaluate(t *testing.T) {
 		{name: "12-02: down 0.82", series: pools(egressStretch{45, 2400}, egressStretch{3, 432}), evalTime: "48h", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "bucket": "quality"}, cases)
+}
+
+// One url probe process's failure step counters and its outcome counters:
+// loads a second, the share of them passing, and each step's share of them
+// failing there, over the stretches. A step missing from a stretch fails
+// none; hours of the step counters before stepsSince are absent, as before
+// the roll that brings them.
+type egressStepStretch struct {
+	hours      float64
+	passShare  float64
+	stepShares map[string]float64
+}
+
+func egressStepSeries(perSecond float64, stepsFrom float64, stretches ...egressStepStretch) map[string]string {
+	labels := `env="main",job="taskworker",instance="192.0.2.11"`
+	passing := []egressStretch{}
+	failing := []egressStretch{}
+	steps := map[string][]egressStretch{}
+	for _, stretch := range stretches {
+		passing = append(passing, egressStretch{hours: stretch.hours, value: perSecond * stretch.passShare})
+		failing = append(failing, egressStretch{hours: stretch.hours, value: perSecond * (1 - stretch.passShare)})
+	}
+	stepNames := []string{"dns", "connect", "tls", "first_byte", "response", "h3", "ipv6", "other"}
+	for _, step := range stepNames {
+		elapsed := 0.0
+		for _, stretch := range stretches {
+			// the part of the stretch the step counters exist in
+			from := max(elapsed, stepsFrom)
+			to := elapsed + stretch.hours
+			elapsed = to
+			if to <= from {
+				continue
+			}
+			steps[step] = append(steps[step], egressStretch{hours: to - from, value: perSecond * stretch.stepShares[step]})
+		}
+	}
+	series := map[string]string{
+		`urnetwork_url_probe_outcomes_total{` + labels + `,outcome="success"}`: egressCounter(passing...),
+		`urnetwork_url_probe_outcomes_total{` + labels + `,outcome="error"}`:   egressCounter(failing...),
+	}
+	for step, stretches := range steps {
+		samples := egressCounter(stretches...)
+		if 0 < stepsFrom {
+			// the counter's first sample is at stepsFrom
+			gap := int(math.Round(stepsFrom * 3600 / egressProbeSampleSeconds))
+			samples = fmt.Sprintf("_x%d %s", gap, samples)
+		}
+		series[`urnetwork_url_probe_failure_steps_total{`+labels+`,step="`+step+`"}`] = samples
+	}
+	return series
+}
+
+// The step rule on 9 days of 60 loads a second, 0.59 passing, with the dns
+// step failing 0.26 of them, connect 0.05, tls 0.02, first byte 0.03,
+// response 0.04 and other 0.01. 12-02's dns rise to 0.60 warns for dns, and a
+// connect break for connect; a 0.1 rise, a rise in a step it does not judge,
+// and the week after the counters first appear (the baseline is the hours
+// they cover) are quiet.
+func TestEgressProbeStepFailureRiseEvaluate(t *testing.T) {
+	rule := egressProbeRule(t, "egress-probe", "egress-probe-step-failure-rise")
+	usual := map[string]float64{"dns": 0.26, "connect": 0.05, "tls": 0.02, "first_byte": 0.03, "response": 0.04, "other": 0.01}
+	with := func(changes map[string]float64) map[string]float64 {
+		shares := map[string]float64{}
+		for step, share := range usual {
+			shares[step] = share
+		}
+		for step, share := range changes {
+			shares[step] = share
+		}
+		return shares
+	}
+	// 213 usual hours, then 3 hours of tail
+	history := func(stepsFrom float64, tailPass float64, tail map[string]float64) map[string]string {
+		return egressStepSeries(60, stepsFrom,
+			egressStepStretch{hours: 213, passShare: 0.59, stepShares: usual},
+			egressStepStretch{hours: 3, passShare: tailPass, stepShares: tail},
+		)
+	}
+	dnsCases := []promtoolAlertCase{
+		{name: "the usual shares", series: history(0, 0.59, usual), evalTime: "216h"},
+		{name: "dns up 0.1", series: history(0, 0.49, with(map[string]float64{"dns": 0.36})), evalTime: "216h"},
+		{name: "response up 0.3: not a judged step", series: history(0, 0.29, with(map[string]float64{"response": 0.34})), evalTime: "216h"},
+		{name: "the counters 30 hours old, at the usual shares", series: history(186, 0.59, usual), evalTime: "216h"},
+		{name: "the counters 20 hours old, dns up: no baseline yet", series: history(196, 0.25, with(map[string]float64{"dns": 0.60})), evalTime: "216h"},
+		{name: "12-02: dns at 0.60", series: history(0, 0.25, with(map[string]float64{"dns": 0.60})), evalTime: "216h", fires: true},
+		{name: "12-02's dns rise in the counters' second day", series: history(170, 0.25, with(map[string]float64{"dns": 0.60})), evalTime: "216h", fires: true},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "step": "dns"}, dnsCases)
+	connectCases := []promtoolAlertCase{
+		{name: "connect at 0.4", series: history(0, 0.24, with(map[string]float64{"connect": 0.40})), evalTime: "216h", fires: true},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "step": "connect"}, connectCases)
 }
