@@ -29,17 +29,16 @@ func TestBackupArchiveAlertsFailClosedPastTheirObjective(t *testing.T) {
 		"github-urnetwork":    5 * day,
 		"github-urfoundation": 5 * day,
 		"router-config":       5 * day,
-		// the SN25 validator's state (owner, 2026-12-05, Question 58)
-		"sn25-validator": 2 * day,
 	}
 	groups := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")
 	group, ok := groups["planetoid-backup-archives"]
 	if !ok {
 		t.Fatal("planetoid-backup-archives group is missing")
 	}
-	// one freshness rule per archive, and the validator state's replay rule
-	if len(group.Rules) != len(objectives)+1 {
-		t.Fatalf("backup archive alert count = %d, want %d", len(group.Rules), len(objectives)+1)
+	// one freshness rule per archive, and the SN25 validator restore
+	// exports' four (TestBackupArchiveSn25ExportEvaluate)
+	if len(group.Rules) != len(objectives)+4 {
+		t.Fatalf("backup archive alert count = %d, want %d", len(group.Rules), len(objectives)+4)
 	}
 	for archive, objective := range objectives {
 		rule := provisionedAlertRuleByUID(t, group, "backup-archive-"+archive+"-stale")
@@ -64,11 +63,6 @@ func TestBackupArchiveAlertsFailClosedPastTheirObjective(t *testing.T) {
 				` and on() ((time() - max(` + latest + `)) < 1058400))`
 			noData = "OK"
 		}
-		if archive == "sn25-validator" {
-			// a missing series counts from 1970, as pg's does
-			expr = `time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator"}) or vector(0))`
-			noData = "OK"
-		}
 		if got := rule.Data[0].Model.Expr; got != expr {
 			t.Errorf("%s expr = %s, want %s", rule.UID, got, expr)
 		}
@@ -82,7 +76,7 @@ func TestBackupArchiveAlertsFailClosedPastTheirObjective(t *testing.T) {
 		if rule.Labels["service"] != "backup-archive" || rule.Labels["severity"] != "page" || rule.Labels["archive"] != archive {
 			t.Errorf("%s labels = %v", rule.UID, rule.Labels)
 		}
-		days := map[float64]string{2 * day: "two days", 5 * day: "five days", 7 * day: "seven days"}[objective]
+		days := map[float64]string{5 * day: "five days", 7 * day: "seven days"}[objective]
 		if !strings.Contains(rule.Annotations["summary"], days) {
 			t.Errorf("%s summary %q does not say %s", rule.UID, rule.Annotations["summary"], days)
 		}
@@ -195,17 +189,30 @@ func TestBackupArchivePostgresStaleEvaluate(t *testing.T) {
 	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
 }
 
-// The SN25 validator's state (owner, 2026-12-05, Question 58): the newest
-// verified snapshot on either archive host must be under two days old, and a
-// missing series pages; the newest pull's replay check pages when it failed.
-func TestBackupArchiveSn25ValidatorEvaluate(t *testing.T) {
+// The SN25 validator's restore exports (owner, 2026-12-05, Questions 58, 61,
+// 62; sn validator/RESTORE.md). Exports come only from planned validator stops,
+// so the rules follow the copies, not a clock: a set snow holds and no archive
+// host copied for 6 hours pages, a day without a check pages and so does a
+// missing heartbeat, a copy that does not verify pages, and 45 days without
+// any export warns; no export at all yet is quiet.
+func TestBackupArchiveSn25ExportEvaluate(t *testing.T) {
 	groups := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")
 	group := groups["planetoid-backup-archives"]
-	stale := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-validator-stale")
-	invalid := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-validator-invalid")
-	const steps = 80*12 + 1
-	latest := func(host string, publishedHour int) string {
-		return `urnetwork_backup_archive_latest_timestamp_seconds{archive="sn25-validator",env="main",generation="g",host="` + host + `",job="node"}`
+	behind := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-behind")
+	checkStale := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-check-stale")
+	invalid := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-invalid")
+	old := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-old")
+	for _, rule := range []provisionedAlertRule{behind, checkStale, invalid} {
+		if rule.Labels["severity"] != "page" || rule.Labels["archive"] != "sn25-validator-export" {
+			t.Errorf("%s labels = %v", rule.UID, rule.Labels)
+		}
+	}
+	if old.Labels["severity"] != "warn" {
+		t.Errorf("%s severity = %s, want warn", old.UID, old.Labels["severity"])
+	}
+	const steps = 60*24*12 + 1
+	series := func(metric, extra string) string {
+		return metric + `{archive="sn25-validator-export",env="main",host="passenger",job="node"` + extra + `}`
 	}
 	constant := func(value int64) string {
 		values := make([]string, steps)
@@ -214,24 +221,49 @@ func TestBackupArchiveSn25ValidatorEvaluate(t *testing.T) {
 		}
 		return promtoolValues(values)
 	}
-	staleCases := []promtoolAlertCase{
-		{name: "passenger's snapshot 40 hours old", series: map[string]string{latest("passenger", 10): constant(10 * 3600)}, evalTime: "50h"},
-		{name: "passenger's snapshot past two days", series: map[string]string{latest("passenger", 10): constant(10 * 3600)}, evalTime: "60h", fires: true},
-		{name: "no series at all", series: map[string]string{}, evalTime: "50h", fires: true},
-		{name: "planetoid's old series beside passenger's fresh one", series: map[string]string{
-			latest("planetoid", 0):  constant(0),
-			latest("passenger", 40): constant(40 * 3600),
-		}, evalTime: "60h"},
+	// the clock: each sample is 5 minutes, and the heartbeat follows it
+	heartbeat := func(stopHour int) string {
+		values := make([]string, steps)
+		for k := range values {
+			now := int64(k) * 300
+			if stopHour >= 0 && now > int64(stopHour)*3600 {
+				now = int64(stopHour) * 3600
+			}
+			values[k] = strconv.FormatInt(now, 10)
+		}
+		return promtoolValues(values)
 	}
-	evaluateAlertRuleWithPromtool(t, stale, "5m", map[string]string{}, staleCases)
-
+	latest := func(int64) string {
+		return series("urnetwork_backup_archive_latest_timestamp_seconds", `,generation="g"`)
+	}
+	source := series("urnetwork_backup_archive_source_latest_timestamp_seconds", `,generation="s"`)
+	beat := series("urnetwork_backup_archive_heartbeat_timestamp_seconds", "")
+	behindCases := []promtoolAlertCase{
+		{name: "no export taken yet", series: map[string]string{}, evalTime: "30h"},
+		{name: "the newest set copied", series: map[string]string{latest(10): constant(10 * 3600), source: constant(10 * 3600)}, evalTime: "30h"},
+		{name: "a set left uncopied for a day", series: map[string]string{latest(10): constant(10 * 3600), source: constant(20 * 3600)}, evalTime: "30h", fires: true},
+		{name: "the first set never copied", series: map[string]string{source: constant(20 * 3600)}, evalTime: "30h", fires: true},
+	}
+	evaluateAlertRuleWithPromtool(t, behind, "5m", map[string]string{}, behindCases)
+	checkCases := []promtoolAlertCase{
+		{name: "checks every half hour", series: map[string]string{beat: heartbeat(-1)}, evalTime: "50h"},
+		{name: "checks stopped at hour 20", series: map[string]string{beat: heartbeat(20)}, evalTime: "50h", fires: true},
+		{name: "no heartbeat at all", series: map[string]string{}, evalTime: "50h", fires: true},
+	}
+	evaluateAlertRuleWithPromtool(t, checkStale, "5m", map[string]string{}, checkCases)
 	integrity := func(result string) string {
-		return `urnetwork_backup_archive_integrity_checked_timestamp_seconds{archive="sn25-validator",env="main",format="sn25-validator-replay",generation="g",host="passenger",job="node",result="` + result + `"}`
+		return series("urnetwork_backup_archive_integrity_checked_timestamp_seconds", `,format="sn25-validator-restore-export",generation="g",result="`+result+`"`)
 	}
 	invalidCases := []promtoolAlertCase{
-		{name: "the newest pull did not replay", series: map[string]string{integrity("invalid"): constant(3600)}, evalTime: "2h", fires: true},
-		{name: "the newest pull replays", series: map[string]string{integrity("verified"): constant(3600)}, evalTime: "2h"},
-		{name: "no replay check yet", series: map[string]string{}, evalTime: "2h"},
+		{name: "the newest copy does not verify", series: map[string]string{integrity("invalid"): constant(3600)}, evalTime: "2h", fires: true},
+		{name: "the newest copy verifies", series: map[string]string{integrity("verified"): constant(3600)}, evalTime: "2h"},
+		{name: "nothing checked yet", series: map[string]string{}, evalTime: "2h"},
 	}
 	evaluateAlertRuleWithPromtool(t, invalid, "5m", map[string]string{}, invalidCases)
+	oldCases := []promtoolAlertCase{
+		{name: "an export 10 days old", series: map[string]string{latest(0): constant(0)}, evalTime: "240h"},
+		{name: "no planned stop took an export for 50 days", series: map[string]string{latest(0): constant(0)}, evalTime: "1200h", fires: true},
+		{name: "no export yet", series: map[string]string{}, evalTime: "1200h"},
+	}
+	evaluateAlertRuleWithPromtool(t, old, "5m", map[string]string{}, oldCases)
 }

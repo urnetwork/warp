@@ -233,15 +233,17 @@ groups:
           summary: Neither archive host (planetoid, passenger) has a router configuration archive newer than five days.
         isPaused: false
 
-      # The SN25 validator's durable state on snow, pulled nightly to the
-      # archive host into verified snapshots (owner, 2026-12-05, Question 58;
-      # xops sn25-validator-backup-archive.sh). Its time is the newest
-      # verified snapshot's. Two days: one missed night is allowed, a second
-      # is not, since the validator refuses to start without every segment
-      # and artifact. As for pg, the query counts a missing series from 1970,
-      # so no data is OK and a lost textfile still pages.
-      - uid: backup-archive-sn25-validator-stale
-        title: BackupArchiveSn25ValidatorStale
+      # The SN25 validator's restore exports (owner, 2026-12-05, Questions 58,
+      # 61, 62; sn validator/RESTORE.md; xops sn25-validator-export-archive.sh).
+      # An export is taken only at a planned validator stop, so the cadence is
+      # the stops', not a clock's: the archive host checks snow every 30
+      # minutes and copies each complete set. These rules page when a set is
+      # left uncopied for 6 hours, when the checks stop for a day, or when the
+      # newest copy did not verify; and warn when no export has been taken for
+      # 45 days, which means no planned stop took one.
+
+      - uid: backup-archive-sn25-export-behind
+        title: BackupArchiveSn25ExportBehind
         condition: B
         data:
           - refId: A
@@ -249,7 +251,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator"}) or vector(0))'
+              expr: '(max(urnetwork_backup_archive_source_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0)) - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0))'
               instant: true
               range: false
               intervalMs: 1000
@@ -265,25 +267,21 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [172800], type: gt}
+                - evaluator: {params: [0], type: gt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
                   type: query
         noDataState: OK
         execErrState: Error
-        for: 5m
-        labels: {service: backup-archive, severity: page, archive: sn25-validator}
+        for: 6h
+        labels: {service: backup-archive, severity: page, archive: sn25-validator-export}
         annotations:
-          summary: Neither archive host has a verified SN25 validator state snapshot newer than two days.
+          summary: "Snow holds an SN25 validator restore export that no archive host has a verified copy of after six hours."
         isPaused: false
 
-      # The newest pull of the validator's state did not replay: a pinned
-      # segment or a referenced measurement artifact or envelope is missing
-      # or differs on snow. The good snapshots stay, but the live validator
-      # would refuse to start from that state.
-      - uid: backup-archive-sn25-validator-invalid
-        title: BackupArchiveSn25ValidatorStateInvalid
+      - uid: backup-archive-sn25-export-check-stale
+        title: BackupArchiveSn25ExportCheckStale
         condition: B
         data:
           - refId: A
@@ -291,7 +289,45 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'count(urnetwork_backup_archive_integrity_checked_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator",result="invalid"})'
+              expr: 'time() - (max(urnetwork_backup_archive_heartbeat_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [86400], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: page, archive: sn25-validator-export}
+        annotations:
+          summary: "No archive host has checked snow for SN25 validator restore exports for a day."
+        isPaused: false
+
+      - uid: backup-archive-sn25-export-invalid
+        title: BackupArchiveSn25ExportInvalid
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'count(urnetwork_backup_archive_integrity_checked_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export",result="invalid"})'
               instant: true
               range: false
               intervalMs: 1000
@@ -315,7 +351,45 @@ groups:
         noDataState: OK
         execErrState: Error
         for: 5m
-        labels: {service: backup-archive, severity: page, archive: sn25-validator}
+        labels: {service: backup-archive, severity: page, archive: sn25-validator-export}
         annotations:
-          summary: The newest pull of the SN25 validator's state did not replay; snow's state misses or changed a segment, artifact or envelope, so the validator could not restart from it.
+          summary: "The newest SN25 validator restore export copied or rechecked does not verify along its SHA-256 chain."
+        isPaused: false
+
+      - uid: backup-archive-sn25-export-old
+        title: BackupArchiveSn25ExportOld
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3888000], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: warn, archive: sn25-validator-export}
+        annotations:
+          summary: "The newest verified SN25 validator restore export is older than 45 days: no planned stop has taken one."
         isPaused: false
