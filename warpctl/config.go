@@ -989,7 +989,10 @@ func (self *NginxConfig) addNginxConfig() {
 
             keepalive_timeout 1m;
             client_header_buffer_size 4k;
-            large_client_header_buffers 8 8k; 
+            # owner decision 821 (§19): a token carries RSA-3072 and ML-DSA-65
+            # signatures, about 6 KB, so a request line or header field may
+            # reach 16 KiB on every host a sidecar calls
+            large_client_header_buffers 8 16k;
             client_body_buffer_size {{.clientBodyBufferSize}};
             client_max_body_size 16m;
             proxy_buffering off;
