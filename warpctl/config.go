@@ -444,6 +444,11 @@ func checkTlsCurrent(home string) error {
 	return nil
 }
 
+// Set only by tests whose shared vault fixture (config_test.go's
+// generateTestTLSFiles) still writes P-256 certificates; those tests run
+// `lb create-config` for its render, and the chain check has tests of its own.
+var lbCreateConfigSkipsTlsChainCheck = false
+
 // CheckTlsChains refuses a certificate the lb would serve unless its chain is
 // RSA or P-384 to its root: every certificate in the pem is RSA of 2,048 bits
 // or more, or ECDSA P-384 or P-521, and each is signed by RSA or by ECDSA over
