@@ -1,4 +1,8 @@
-FROM ubuntu:24.04 AS nginx-build
+# The lb offers X25519MLKEM768 first (warpctl/config.go's ssl_ecdh_curve),
+# which needs OpenSSL 3.5; Ubuntu 24.04 has 3.0, so both stages are on 26.04
+# (sidecar DESIGN §19, owner decision 821's answer 4; question
+# sig-plan-lb-openssl). Each stage refuses an older OpenSSL.
+FROM ubuntu:26.04 AS nginx-build
 
 # This is the first upstream nginx commit that can emit PROXY protocol v2 to
 # UDP backends. Pin both the immutable commit and the downloaded source bytes;
@@ -14,7 +18,8 @@ RUN apt-get update \
         libpcre2-dev \
         libssl-dev \
         zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && dpkg --compare-versions "$(dpkg-query --showformat='${Version}' --show libssl-dev)" ge 3.5
 
 WORKDIR /src
 RUN curl --fail --location --retry 3 \
@@ -65,7 +70,7 @@ RUN ./auto/configure \
     && strip objs/nginx \
     && objs/nginx -V
 
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ARG TARGETPLATFORM
 ARG warp_env
@@ -102,7 +107,9 @@ COPY --from=nginx-build /src/nginx/LICENSE /usr/share/doc/nginx/copyright
 # Fail the image build if the copied binary or its runtime linkage is broken,
 # and retain the exact build/module list in the build log for provenance.
 RUN ldd /usr/sbin/nginx \
-    && nginx -V
+    && nginx -V \
+    && openssl version \
+    && openssl version | awk '{ split($2, v, "."); exit !(3 < v[1] || (v[1] == 3 && 5 <= v[2])) }'
 
 RUN openssl dhparam -dsaparam -out /etc/nginx/dhparam.pem 4096
 

@@ -5,7 +5,20 @@
 package main
 
 import (
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coreos/go-semver/semver"
 )
@@ -460,6 +474,203 @@ func TestNginxConfigValidationThroughTlsCurrent(t *testing.T) {
 		output, err := runNginxConfigTest(nginxBinary, confPath, tmpDir)
 		if err != nil {
 			t.Errorf("nginx refused block %s: %v\n%s", block, err, output)
+		}
+	}
+}
+
+// A self-signed certificate for the key, or one issued by the given issuer.
+func tlsChainCert(t *testing.T, name string, key crypto.Signer, issuer *x509.Certificate, issuerKey crypto.Signer) *x509.Certificate {
+	t.Helper()
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: name},
+		NotBefore:             time.Unix(0, 0),
+		NotAfter:              time.Unix(0, 0).Add(24 * time.Hour),
+		DNSNames:              []string{name},
+		IsCA:                  issuer == nil,
+		BasicConstraintsValid: true,
+	}
+	if issuer == nil {
+		issuer, issuerKey = template, key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer, key.Public(), issuerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func tlsChainPem(certs ...*x509.Certificate) []byte {
+	var out []byte
+	for _, cert := range certs {
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
+	}
+	return out
+}
+
+func tlsChainEcdsaKey(t *testing.T, curve elliptic.Curve) crypto.Signer {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(curve, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// A chain is served only if it is RSA or P-384 to its root: each certificate's
+// key, and the key that signed each, the last one's root included.
+func TestCheckTlsChainAcceptsOnlyRsaOrP384ToTheRoot(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384Root := tlsChainEcdsaKey(t, elliptic.P384())
+	p384Leaf := tlsChainEcdsaKey(t, elliptic.P384())
+	p256Root := tlsChainEcdsaKey(t, elliptic.P256())
+	p256Leaf := tlsChainEcdsaKey(t, elliptic.P256())
+
+	p384RootCert := tlsChainCert(t, "p384 root", p384Root, nil, nil)
+	rsaRootCert := tlsChainCert(t, "rsa root", rsaKey, nil, nil)
+	p256RootCert := tlsChainCert(t, "p256 root", p256Root, nil, nil)
+
+	for _, c := range []struct {
+		name  string
+		chain []byte
+		ok    bool
+	}{
+		{"p384 leaf under a p384 root", tlsChainPem(tlsChainCert(t, "leaf", p384Leaf, p384RootCert, p384Root), p384RootCert), true},
+		{"p384 leaf under an rsa root, root not sent", tlsChainPem(tlsChainCert(t, "leaf", p384Leaf, rsaRootCert, rsaKey)), true},
+		{"rsa leaf under a p384 root", tlsChainPem(tlsChainCert(t, "leaf", rsaKey, p384RootCert, p384Root)), true},
+		{"p256 leaf", tlsChainPem(tlsChainCert(t, "leaf", p256Leaf, p384RootCert, p384Root)), false},
+		{"p384 leaf under a p256 root, root not sent", tlsChainPem(tlsChainCert(t, "leaf", p384Leaf, p256RootCert, p256Root)), false},
+		{"p384 leaf with a p256 root sent", tlsChainPem(tlsChainCert(t, "leaf", p384Leaf, p384RootCert, p384Root), p256RootCert), false},
+		{"ed25519 leaf", tlsChainPem(tlsChainCert(t, "leaf", ed25519Key, p384RootCert, p384Root)), false},
+		{"no certificate", nil, false},
+	} {
+		err := checkTlsChain(c.chain)
+		if c.ok && err != nil {
+			t.Errorf("%s: refused: %v", c.name, err)
+		}
+		if !c.ok && err == nil {
+			t.Errorf("%s: accepted", c.name)
+		}
+	}
+}
+
+// The check before each deploy reads every pem the lb would serve: the
+// fixture's P-256 certificates are refused, naming the host, and the same vault
+// passes once each pem holds a P-384 chain.
+func TestNginxConfigCheckTlsChainsReadsEveryServedPem(t *testing.T) {
+	env, vaultDir, _ := setupTlsCurrentVault(t)
+	nginxConfig, err := NewNginxConfig(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = nginxConfig.CheckTlsChains()
+	if err == nil {
+		t.Fatal("a P-256 chain was accepted")
+	}
+	if !strings.Contains(err.Error(), "P-256") {
+		t.Errorf("refusal does not name the curve: %v", err)
+	}
+
+	root := tlsChainEcdsaKey(t, elliptic.P384())
+	rootCert := tlsChainCert(t, "root", root, nil, nil)
+	leaf := tlsChainEcdsaKey(t, elliptic.P384())
+	chain := tlsChainPem(tlsChainCert(t, "leaf", leaf, rootCert, root), rootCert)
+	rewritten := 0
+	err = filepath.Walk(filepath.Dir(vaultDir), func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() && strings.HasSuffix(path, ".pem") {
+			rewritten += 1
+			return os.WriteFile(path, chain, 0644)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rewritten == 0 {
+		t.Fatal("the fixture has no pem")
+	}
+	if err := nginxConfig.CheckTlsChains(); err != nil {
+		t.Fatalf("a P-384 chain was refused: %v", err)
+	}
+}
+
+// Every service answer that carries the security headers names the group its
+// TLS negotiated, and a cross-origin page may read it.
+func TestNginxConfigAddsSidecarTlsGroup(t *testing.T) {
+	env, _, _ := setupTlsCurrentVault(t)
+	blockConfigs := generateTlsConfigs(t, env)
+	securityHeaders, groupHeaders, exposed := 0, 0, 0
+	for _, config := range blockConfigs {
+		for _, line := range strings.Split(config, "\n") {
+			line = strings.TrimSpace(line)
+			switch {
+			case strings.HasPrefix(line, "add_header Strict-Transport-Security"):
+				securityHeaders += 1
+			case line == "add_header Sidecar-Tls-Group $ssl_curve always;":
+				groupHeaders += 1
+			case strings.HasPrefix(line, "add_header 'Access-Control-Expose-Headers'"):
+				if !strings.Contains(line, ",Sidecar-Tls-Group,") {
+					t.Errorf("Sidecar-Tls-Group is not exposed: %s", line)
+				}
+				exposed += 1
+			}
+		}
+	}
+	if securityHeaders == 0 || groupHeaders != securityHeaders {
+		t.Errorf("%d answers carry the security headers, %d Sidecar-Tls-Group", securityHeaders, groupHeaders)
+	}
+	if exposed == 0 {
+		t.Error("no cross-origin answer in the fixture")
+	}
+}
+
+// A Go front that answers as the lb does, with the group of the connection it
+// ended: a client offering X25519MLKEM768 gets it, and one offering only an
+// older group gets that one, since the front goes on offering them.
+func TestGoFrontHeaderShowsTheNegotiatedGroup(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Sidecar-Tls-Group", r.TLS.CurveID.String())
+	}))
+	server.TLS = &tls.Config{
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384},
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	for _, c := range []struct {
+		offer []tls.CurveID
+		want  string
+	}{
+		{[]tls.CurveID{tls.X25519MLKEM768, tls.X25519}, "X25519MLKEM768"},
+		{[]tls.CurveID{tls.X25519MLKEM768}, "X25519MLKEM768"},
+		{[]tls.CurveID{tls.X25519}, "X25519"},
+		{[]tls.CurveID{tls.CurveP384}, "CurveP384"},
+	} {
+		client := server.Client()
+		transport := client.Transport.(*http.Transport).Clone()
+		transport.TLSClientConfig.CurvePreferences = c.offer
+		client.Transport = transport
+		response, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if got := response.Header.Get("Sidecar-Tls-Group"); got != c.want {
+			t.Errorf("offering %v: Sidecar-Tls-Group %q, want %q", c.offer, got, c.want)
 		}
 	}
 }
