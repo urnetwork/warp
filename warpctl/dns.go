@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 
@@ -37,6 +38,14 @@ import (
 //     narrows with its one family. With no lb_alt member they derive nothing.
 //   - a top level expose alias `<host>.P` of an lb host: the host's
 //     addresses; `*.<host>.P`: an alias of it
+//   - on route53, the multi answer for the multi-answer countries
+//     (dnsDefaultMultiAnswerCountries): the A answer of every name the
+//     platform's clients dial (dnsMultiAnswerServices) that aliases
+//     `<env>-lb.P` is split by geolocation. Resolvers in those countries get
+//     `<env>-lb-multi.P`, a multivalue answer of every lb set member with its
+//     health check, so up to eight healthy fronts in one answer; every other
+//     location keeps the alias of `<env>-lb.P` (the geolocation default). The
+//     AAAA answer is not split.
 //
 // An lb_alt interface stays an lb set member like any front: lb_alt is never
 // transparent. A dns-only name has exactly one owner: it is refused when any
@@ -65,7 +74,24 @@ const (
 	dnsLbSet
 	// the name is an alias of another derived name in the same domain
 	dnsAliasTo
+	// the name is the lb set's members as one multivalue answer, A only
+	dnsMultiAnswer
 )
+
+// The countries whose resolvers get the names the platform's clients dial as
+// one answer of every healthy lb front, rather than the one weighted front the
+// rest of the world gets. A client there that cannot reach one address races
+// the next (connect's dial race, net_dial_race.go), so one blocked address
+// does not take it down (owner, 2026-12-07, for users in Russia). ISO 3166-1
+// alpha-2 codes, as route53 geolocation takes them.
+func dnsDefaultMultiAnswerCountries() []string {
+	return []string{"RU"}
+}
+
+// The services whose names the platform's clients dial: the api, and connect,
+// whose lb_alt dns aliases (the alt names) are dialed too. Their expose
+// aliases and those dns aliases get the multi answer.
+var dnsMultiAnswerServices = []string{"api", "connect"}
 
 // dnsMember is one weighted member of an lb set: an lb interface.
 type dnsMember struct {
@@ -84,10 +110,14 @@ type dnsName struct {
 	// filtered to the families
 	Ipv4 []string
 	Ipv6 []string
-	// dnsLbSet
+	// dnsLbSet, dnsMultiAnswer
 	Members []dnsMember
 	// dnsAliasTo
 	Target string
+	// dnsAliasTo on route53: the countries whose A answer is
+	// MultiAnswerTarget (a dnsMultiAnswer) instead of Target, sorted
+	MultiAnswerCountries []string
+	MultiAnswerTarget    string
 	// which families the name carries (an alias -v4 name carries only A)
 	HasIpv4 bool
 	HasIpv6 bool
@@ -138,6 +168,47 @@ type dnsPlanInput struct {
 	// derivation still produces: an interface whose ipv6 was dropped from
 	// services.yml while its ipv4 stays. Every other delete is held.
 	OnlyHost string
+	// the countries that get the multi answer; dnsRun passes
+	// dnsDefaultMultiAnswerCountries, and none derives no multi answer
+	MultiAnswerCountries []string
+	// OnlyCountry limits a run to one multi-answer country's answer
+	// (--country): the A sets at the names its answer splits, which replace
+	// whatever A set a name holds, and the multi answer with its health
+	// checks. Every other change is held.
+	OnlyCountry string
+	// with OnlyCountry, where a route53 run writes the change batch that
+	// undoes its changes at the split names, for `aws route53
+	// change-resource-record-sets` (--undo-out)
+	UndoOut string
+}
+
+// The flag that limits a run, for its notes; empty for a full run.
+func (self dnsPlanInput) scope() string {
+	switch {
+	case self.OnlyHost != "":
+		return "--host=" + self.OnlyHost
+	case self.OnlyCountry != "":
+		return "--country=" + self.OnlyCountry
+	}
+	return ""
+}
+
+// The multi-answer countries as route53 geolocation takes them: upper case,
+// sorted, each once. Anything but two letters is refused, the default
+// location `*` included.
+func dnsMultiAnswerCountryCodes(countries []string) ([]string, error) {
+	countryCodes := []string{}
+	for _, country := range countries {
+		countryCode := strings.ToUpper(strings.TrimSpace(country))
+		if len(countryCode) != 2 || countryCode[0] < 'A' || 'Z' < countryCode[0] || countryCode[1] < 'A' || 'Z' < countryCode[1] {
+			return nil, fmt.Errorf("multi-answer country %q is not an ISO 3166-1 alpha-2 code", country)
+		}
+		if !slices.Contains(countryCodes, countryCode) {
+			countryCodes = append(countryCodes, countryCode)
+		}
+	}
+	sort.Strings(countryCodes)
+	return countryCodes, nil
 }
 
 // selectsRoute53 reports whether a desired route53 set is one the run may
@@ -666,6 +737,54 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 			return nil, err
 		}
 	}
+
+	// the multi answer, a route53 geolocation split: the names the platform's
+	// clients dial that alias the env's lb set answer A to resolvers in the
+	// multi-answer countries with every lb set member at once. A name that
+	// is not such an alias (an lb_alt name with its own set, a host-pinned
+	// name, an unmanaged name) is left as it is.
+	if registrar == "route53" && 0 < len(self.input.MultiAnswerCountries) {
+		countryCodes, err := dnsMultiAnswerCountryCodes(self.input.MultiAnswerCountries)
+		if err != nil {
+			return nil, err
+		}
+		clientNames := map[string]bool{}
+		for _, service := range dnsMultiAnswerServices {
+			serviceConfig := latest.Services[service]
+			if serviceConfig == nil {
+				continue
+			}
+			for _, alias := range append(append([]string{}, serviceConfig.ExposeAliases...), serviceConfig.ExposeDomains...) {
+				clientNames[strings.ToLower(alias)] = true
+			}
+			if service == self.lbAltService {
+				for _, alias := range serviceConfig.DnsAliases {
+					clientNames[strings.ToLower(alias)] = true
+				}
+			}
+		}
+		lbName := fmt.Sprintf("%s-lb.%s", self.input.Env, domain)
+		splitNames := []*dnsName{}
+		for _, name := range derived.Names {
+			if clientNames[name.Name] && name.Kind == dnsAliasTo && name.Target == lbName && name.HasIpv4 {
+				splitNames = append(splitNames, name)
+			}
+		}
+		if 0 < len(splitNames) {
+			multiName := fmt.Sprintf("%s-lb-multi.%s", self.input.Env, domain)
+			if err := addDnsOnly(&dnsName{Name: multiName, Kind: dnsMultiAnswer, Members: self.members, HasIpv4: true, Source: "lb multi answer " + strings.Join(countryCodes, ",")}); err != nil {
+				return nil, err
+			}
+			if _, ok := byName[multiName]; ok {
+				for _, name := range splitNames {
+					name.MultiAnswerCountries = countryCodes
+					name.MultiAnswerTarget = multiName
+				}
+			} else {
+				derived.Notes = append(derived.Notes, fmt.Sprintf("%s is unmanaged, so %d names keep one answer for %s", multiName, len(splitNames), strings.Join(countryCodes, ",")))
+			}
+		}
+	}
 	return self.finish(derived, byName)
 }
 
@@ -705,6 +824,11 @@ func dnsResolve(name *dnsName, byName map[string]*dnsName, depth int) (ipv4s []s
 	switch name.Kind {
 	case dnsAddresses:
 		return name.Ipv4, name.Ipv6
+	case dnsMultiAnswer:
+		for _, member := range name.Members {
+			ipv4s = append(ipv4s, member.Ipv4)
+		}
+		return ipv4s, nil
 	case dnsLbSet:
 		for _, member := range name.Members {
 			ipv4s = append(ipv4s, member.Ipv4)
@@ -731,6 +855,9 @@ func dnsResolve(name *dnsName, byName map[string]*dnsName, depth int) (ipv4s []s
 
 func dnsNamesEqual(a *dnsName, b *dnsName) bool {
 	if a.Kind != b.Kind || a.Target != b.Target || a.HasIpv4 != b.HasIpv4 || a.HasIpv6 != b.HasIpv6 {
+		return false
+	}
+	if a.MultiAnswerTarget != b.MultiAnswerTarget || !stringsEqual(a.MultiAnswerCountries, b.MultiAnswerCountries) {
 		return false
 	}
 	if !stringsEqual(a.Ipv4, b.Ipv4) || !stringsEqual(a.Ipv6, b.Ipv6) || len(a.Members) != len(b.Members) {
