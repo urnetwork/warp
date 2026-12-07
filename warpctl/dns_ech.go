@@ -47,14 +47,15 @@ type dnsEchKeyFile struct {
 // vault's ech/ech.yml for env: the list the front sends as retry configs and
 // in its api responses, so the HTTPS records publish no key a front does not
 // advertise. Empty without the file or with no advertised key. The file is
-// the env's, else the shared one, else the vault root's, as the front
-// resolves it.
+// found as the front resolves a vault resource (server env.go): the vault
+// root's, as a host's merged vault holds it, else the env's, else the
+// shared one, as a vault checkout holds it.
 func dnsEchConfigList(vaultHome string, env string) (string, error) {
 	var raw []byte
 	for _, path := range []string{
+		filepath.Join(vaultHome, dnsEchKeyFileResource),
 		filepath.Join(vaultHome, env, dnsEchKeyFileResource),
 		filepath.Join(vaultHome, "all", dnsEchKeyFileResource),
-		filepath.Join(vaultHome, dnsEchKeyFileResource),
 	} {
 		fileBytes, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
