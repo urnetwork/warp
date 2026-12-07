@@ -1370,8 +1370,8 @@ func (self *NginxConfig) addNginxConfig() {
             # see https://syslink.pl/cipherlist/
 
             # TLS 1.3 only, as on the Go front. The TLS 1.2 lines below apply only
-            # where a server block sets its own ssl_protocols TLSv1.2 TLSv1.3
-            # for a sender without TLS 1.3 (the front's TlsSettings.Tls12Names)
+            # where a server block sets its own ssl_protocols TLSv1.2 TLSv1.3:
+            # the api's env name, for senders without TLS 1.3
             ssl_protocols TLSv1.3;
             ssl_prefer_server_ciphers on;
             ssl_dhparam /etc/nginx/dhparam.pem; # openssl dhparam -out /etc/nginx/dhparam.pem 4096
@@ -2262,6 +2262,25 @@ func (self *NginxConfig) addLbBlock() {
 	}
 }
 
+// Whether the lb still takes TLS 1.2 on a service host, besides TLS 1.3:
+// only on the api service's env host in each domain, <env>-api.<domain>, the
+// name a sender without TLS 1.3 is given, such as the App Store's
+// notifications. The Go front keeps TLS 1.2 on the same names (server
+// nginx/tls.go, tls12NamesOf) and answers only the partner notification
+// paths over it; nginx, the way back, keeps it for the whole name. Every
+// other name takes TLS 1.3 only.
+func (self *NginxConfig) serviceHostTakesTls12(service string, serviceHost string) bool {
+	if service != lbAltApiService {
+		return false
+	}
+	for _, domain := range self.servicesConfig.DomainNames() {
+		if serviceHost == fmt.Sprintf("%s-%s.%s", self.env, service, domain) {
+			return true
+		}
+	}
+	return false
+}
+
 // The hosts the lb serves a service on, in server_name order: the service's
 // env host in every domain, each followed by its env aliases' hosts, then the
 // service's expose aliases and expose domains as listed.
@@ -2382,6 +2401,13 @@ func (self *NginxConfig) addServiceBlocks() {
 						"relativeTlsPemPath": serviceTlsKey.relativeTlsPemPath,
 						"relativeTlsKeyPath": serviceTlsKey.relativeTlsKeyPath,
 					})
+
+					if self.serviceHostTakesTls12(service, serviceHost) {
+						self.raw(`
+                        # TLS 1.2 as well, for senders without TLS 1.3: the api's env name alone
+                        ssl_protocols TLSv1.2 TLSv1.3;
+                        `)
+					}
 
 					if redirectHost, ok := serviceConfig.RedirectAliases[serviceHost]; ok {
 						self.raw(`
