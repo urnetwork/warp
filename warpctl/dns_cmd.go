@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/docopt/docopt-go"
+
+	"github.com/urnetwork/warp/services"
 )
 
-// warpctl dns plan <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--cloudflare-token-file=<path>]
-// warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--cloudflare-token-file=<path>]
+// warpctl dns plan <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--country=<country>] [--undo-out=<path>] [--cloudflare-token-file=<path>]
+// warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--country=<country>] [--undo-out=<path>] [--cloudflare-token-file=<path>]
 //
 // plan prints the records each registrar would change; sync applies them.
 // Both read the vault's ech/ech.yml for the HTTPS records of the dns
@@ -23,6 +26,14 @@ import (
 // edge can be published while other changes wait for review. It deletes
 // nothing and skips the cloudflare zones, whose round robin sets carry no
 // member names. A plan's note counts the changes it held back.
+//
+// --country limits both to one multi-answer country's answer in the route53
+// zones: the A sets of the names the multi answer splits, which replace the A
+// sets each name holds, and the multi answer with its health checks. It
+// splits only a name whose A answer today is the lb set's, so no other
+// location's answer changes, deletes only the A sets it replaces, and skips
+// the cloudflare zones. --undo-out writes the change batch that undoes it at
+// those names, for `aws route53 change-resource-record-sets`.
 func dnsPlan(opts docopt.Opts) {
 	if err := dnsRun(opts, false); err != nil {
 		panic(err)
@@ -57,17 +68,22 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 	}
 	onlyDomain, _ := opts.String("--domain")
 	onlyHost, _ := opts.String("--host")
+	onlyCountry, _ := opts.String("--country")
+	undoOut, _ := opts.String("--undo-out")
 	tokenFile, _ := opts.String("--cloudflare-token-file")
 	if tokenFile == "" {
 		tokenFile = defaultCloudflareTokenFile()
 	}
 
 	servicesConfig := getServicesConfig(env)
-	echConfigList, err := dnsEchConfigList(getWarpState().warpSettings.RequireVaultHome(), env)
+	input, err := newDnsRunInput(env, envAliases, servicesConfig, onlyHost, onlyCountry, undoOut)
 	if err != nil {
 		return err
 	}
-	input := dnsPlanInput{Env: env, EnvAliases: envAliases, ServicesConfig: servicesConfig, OnlyHost: onlyHost, EchConfigList: echConfigList}
+	input.EchConfigList, err = dnsEchConfigList(getWarpState().warpSettings.RequireVaultHome(), env)
+	if err != nil {
+		return err
+	}
 	domains, err := dnsDerive(input)
 	if err != nil {
 		return err
@@ -123,8 +139,8 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 			role = "primary domain"
 		}
 		Out.Printf("== %s (%s, %s) %s\n", domain.Domain, domain.Registrar, role, verb)
-		if onlyHost != "" && domain.Registrar != "route53" {
-			Out.Printf("   skipped: --host=%s changes route53 zones only\n", onlyHost)
+		if scope := input.scope(); scope != "" && domain.Registrar != "route53" {
+			Out.Printf("   skipped: %s changes route53 zones only\n", scope)
 			continue
 		}
 		registrar, err := provider(domain.Registrar)
@@ -170,6 +186,37 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 	return nil
 }
 
+// The input of a dns run from its flags: the multi-answer countries every run
+// derives (dnsDefaultMultiAnswerCountries), and --country, which names one of
+// them, combines with no --host and is the one --undo-out needs.
+func newDnsRunInput(env string, envAliases []string, servicesConfig *services.ServicesConfig, onlyHost string, onlyCountry string, undoOut string) (dnsPlanInput, error) {
+	input := dnsPlanInput{
+		Env:                  env,
+		EnvAliases:           envAliases,
+		ServicesConfig:       servicesConfig,
+		OnlyHost:             onlyHost,
+		MultiAnswerCountries: dnsDefaultMultiAnswerCountries(),
+		UndoOut:              undoOut,
+	}
+	if onlyCountry != "" {
+		countryCodes, err := dnsMultiAnswerCountryCodes([]string{onlyCountry})
+		if err != nil {
+			return dnsPlanInput{}, fmt.Errorf("--country: %w", err)
+		}
+		if !slices.Contains(input.MultiAnswerCountries, countryCodes[0]) {
+			return dnsPlanInput{}, fmt.Errorf("--country=%s: not a multi-answer country (%s)", countryCodes[0], strings.Join(input.MultiAnswerCountries, ", "))
+		}
+		if onlyHost != "" {
+			return dnsPlanInput{}, fmt.Errorf("--country and --host limit a run each their own way; give one")
+		}
+		input.OnlyCountry = countryCodes[0]
+	}
+	if undoOut != "" && input.OnlyCountry == "" {
+		return dnsPlanInput{}, fmt.Errorf("--undo-out undoes a --country run; give --country")
+	}
+	return input, nil
+}
+
 // dnsNameSummary is one line per derived name for the plan.
 func dnsNameSummary(name *dnsName) string {
 	summary := dnsAddressSummary(name)
@@ -195,7 +242,16 @@ func dnsAddressSummary(name *dnsName) string {
 			members = append(members, fmt.Sprintf("%s=%d", member.Id, member.Weight))
 		}
 		return fmt.Sprintf("%s: lb set %s [%s]", name.Name, strings.Join(families, "+"), strings.Join(members, " "))
+	case dnsMultiAnswer:
+		members := []string{}
+		for _, member := range name.Members {
+			members = append(members, member.Id)
+		}
+		return fmt.Sprintf("%s: multi answer A [%s]", name.Name, strings.Join(members, " "))
 	case dnsAliasTo:
+		if 0 < len(name.MultiAnswerCountries) {
+			return fmt.Sprintf("%s: alias %s -> %s, A in %s -> %s", name.Name, strings.Join(families, "+"), name.Target, strings.Join(name.MultiAnswerCountries, ","), name.MultiAnswerTarget)
+		}
 		return fmt.Sprintf("%s: alias %s -> %s", name.Name, strings.Join(families, "+"), name.Target)
 	default:
 		addresses := append(append([]string{}, name.Ipv4...), name.Ipv6...)
