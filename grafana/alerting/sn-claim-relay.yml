@@ -152,7 +152,7 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [0.03], type: lt}
+                - evaluator: {params: [0.15], type: lt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
@@ -162,7 +162,7 @@ groups:
         for: 10m
         labels: {service: sn-claim-relay, severity: warn}
         annotations:
-          summary: "The claim relayer holds under 0.03 TAO, three days of the daily cap. Funding it is an on-chain step for the owner."
+          summary: "The claim relayer holds under 0.15 TAO, three days of the daily cap (0.05 TAO a day since 2026-12-07). Funding it is an on-chain step for the owner."
         isPaused: false
 
       - uid: sn-claim-relay-cap-reached
