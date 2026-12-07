@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -47,7 +48,7 @@ func TestSnClaimRelayAlertsCoverEachStop(t *testing.T) {
 		severity  string
 	}{
 		"sn-claim-relay-griefing-stop":  {`urnetwork_sn_claim_relay_state{env="main",service="taskworker",instance!="",state="griefing_stop"}`, "gt", 0, "page"},
-		"sn-claim-relay-overspend":      {`urnetwork_sn_claim_relay_spent_today_tao{`, "gt", 0.01, "page"},
+		"sn-claim-relay-overspend":      {`urnetwork_sn_claim_relay_spent_today_tao{`, "gt", snClaimRelayDailyCapTao, "page"},
 		"sn-claim-relay-no-pass":        {`time() - max(urnetwork_sn_claim_relay_last_pass_timestamp_seconds{`, "gt", 3600, "warn"},
 		"sn-claim-relay-low-balance":    {`urnetwork_sn_claim_relay_relayer_balance_tao{`, "lt", 0.15, "warn"},
 		"sn-claim-relay-cap-reached":    {`state="cap_reached"`, "gt", 0.5, "warn"},
@@ -92,6 +93,32 @@ func TestSnClaimRelayAlertsCoverEachStop(t *testing.T) {
 	if len(required) != 0 {
 		t.Errorf("missing rules: %v", required)
 	}
+}
+
+// The relay's daily gas cap in TAO: 0.05 since 2026-12-07 (owner; server
+// controller/sn_claim_relay.go snClaimRelayDailyCapWei), 0.01 before. The relay
+// plans every send inside what is left of it, so a day's spend that passes it
+// is the overspend page, and a day that only reaches it is not.
+const snClaimRelayDailyCapTao = 0.05
+
+// The overspend page fires above the cap the relay runs with, and its summary
+// names that cap: at the old 0.01 it paged on every ordinary day under the new
+// one.
+func TestSnClaimRelayOverspendIsAboveTheDailyCap(t *testing.T) {
+	for _, rule := range snClaimRelayRules(t) {
+		if rule.UID != "sn-claim-relay-overspend" {
+			continue
+		}
+		conditions := rule.Data[1].Model.Conditions
+		if len(conditions) != 1 || conditions[0].Evaluator.Type != "gt" || len(conditions[0].Evaluator.Params) != 1 || conditions[0].Evaluator.Params[0] != snClaimRelayDailyCapTao {
+			t.Errorf("the overspend page fires at %+v, want above the %v TAO daily cap", conditions, snClaimRelayDailyCapTao)
+		}
+		if summary := rule.Annotations["summary"]; !strings.Contains(summary, fmt.Sprintf("its %v TAO cap", snClaimRelayDailyCapTao)) {
+			t.Errorf("the overspend summary does not name the %v TAO cap: %q", snClaimRelayDailyCapTao, summary)
+		}
+		return
+	}
+	t.Fatal("no overspend rule")
 }
 
 // With no relayer key the balance reads zero, which is not an alert: a relay that
