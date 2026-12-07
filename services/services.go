@@ -96,6 +96,28 @@ type DnsConfig struct {
 	// (the web service); every other domain carries nothing else but the
 	// lb set
 	OtherDomainServices []string `yaml:"other_domain_services,omitempty"`
+	// the names whose HTTPS record publishes the edge's encrypted client
+	// hello configs (server nginx/ech.go, connect/ECH.md §4), such as the
+	// api and connect names: each a name the derivation produces on a
+	// route53 domain that resolves to the lb set. The configs are the
+	// advertised keys of the vault's ech/ech.yml. While it advertises none,
+	// or an lb set member is not lb_alt (nginx serves no ECH), no name
+	// carries a record, and a sync removes the ones there.
+	EchNames []string `yaml:"ech_names,omitempty"`
+}
+
+// DnsEchNames returns the names whose HTTPS record publishes the edge's ECH
+// configs, lowercase without a trailing dot, sorted and without repeats.
+func (self *ServicesConfig) DnsEchNames() []string {
+	if self.Dns == nil {
+		return nil
+	}
+	names := []string{}
+	for _, name := range self.Dns.EchNames {
+		names = append(names, strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), "."))
+	}
+	sort.Strings(names)
+	return slices.Compact(names)
 }
 
 // DnsOtherDomainServices returns the services whose aliases the other

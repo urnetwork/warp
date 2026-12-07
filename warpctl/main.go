@@ -135,9 +135,11 @@ Usage:
         --desired=<desired_dir> --in=<indir>
     warpctl dns plan <env>
         [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
+        [--country=<country>] [--undo-out=<path>]
         [--cloudflare-token-file=<path>]
     warpctl dns sync <env>
         [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
+        [--country=<country>] [--undo-out=<path>]
         [--cloudflare-token-file=<path>]
     warpctl logs <env> <service> [<blocks>...]
         [--query=<query>] [--since=<since>] [--until=<until>] [--limit=<n>] [-f]
@@ -192,6 +194,8 @@ Options:
     --desired=<desired_dir>    Use the already-rendered <router>-config.boot in this dir for migration and protection, without reloading configuration. Requires an explicit router.
     --commit-confirm=<minutes>  Commit the vyos migration with commit-confirm, so the router reboots into its saved configuration unless the change is confirmed within this many minutes.
     --domain=<domain>          Only this registrar domain. For dns plan and sync.
+    --country=<country>        Only this multi-answer country's answer in the route53 zones (e.g. RU): the A sets of the names it splits and the multi answer with its health checks. For dns plan and sync.
+    --undo-out=<path>          With --country, write the route53 change batch that undoes the run at the names it splits, for aws route53 change-resource-record-sets. For dns plan and sync.
     --names=<names>            Comma-separated hostnames for certs issue, in place of every hostname of the env, e.g. new expose aliases, whose certificates must exist before they are added. Each must be under one of the env's domains.
     --cloudflare-token-file=<path>  The file holding the cloudflare api token, else CLOUDFLARE_API_TOKEN or <WARP_HOME>/root/servers/cloudflare.
     --arg=<arg>                Arg to pass to the service binary.
@@ -1831,6 +1835,12 @@ func logs(opts docopt.Opts) {
 // failed every issuance once `latest` moved to v5 (2026-10-12).
 const legoImage = "goacme/lego:v4.35.2"
 
+// The key type of every certificate certsIssue issues, as lego names it: ECDSA
+// P-384. Let's Encrypt signs a P-384 leaf with the same P-384 intermediates as a
+// P-256 one, so only the leaf's own key changes. P-256 (`ec256`, until
+// 2026-12) is no longer issued.
+const legoKeyType = "ec384"
+
 // The hostnames `certs issue` issues: every hostname of the env, or only the
 // --names given (comma-separated). A listed name must be under one of the
 // env's domains, whose registrar answers its dns challenge, but it need not be
@@ -1864,6 +1874,79 @@ func certsIssueHostnames(allHostnames []string, domains []string, names string) 
 		return nil, errors.New("--names lists no hostname")
 	}
 	return hostnames, nil
+}
+
+// The lego `docker run` that issues one domain's hostnames, answering the dns
+// challenge through the domain's registrar: route53 (credentials from the
+// mounted ~/.aws) or cloudflare (cloudflareDnsApiToken, the domain's dns api
+// token; unused for route53). Certificates land in legoHome.
+// The token goes by name only (`-e CF_DNS_API_TOKEN`), its value in the docker
+// client's environment (withSecretEnv), so no argv, ps listing, sudo log or
+// runAndLog line holds it. The container is removed when lego exits, since an
+// exited container keeps its environment, the token included, in docker's
+// store (docker inspect).
+func certsIssueLegoCommand(
+	registrar string,
+	hostnames []string,
+	adminEmail string,
+	legoHome string,
+	userHome string,
+	cloudflareDnsApiToken string,
+) (*exec.Cmd, error) {
+	args := []string{"--rm"}
+	secretEnvValues := map[string]string{}
+	// registrar-specific lego flags, placed after the image name
+	var legoArgs []string
+	switch registrar {
+	case "route53":
+		args = append(args, []string{
+			// see https://go-acme.github.io/lego/dns/route53/
+			"-e", "AWS_PROPAGATION_TIMEOUT=600",
+			"-e", "AWS_POLLING_INTERVAL=30",
+			"-e", "AWS_MAX_RETRIES=8",
+			"-v", fmt.Sprintf("%s/.aws:/root/.aws:z", userHome),
+		}...)
+		legoArgs = append(legoArgs,
+			// route53 gates on INSYNC, so skip the authoritative recheck
+			"--dns.propagation-disable-ans",
+		)
+	case "cloudflare":
+		args = append(args, []string{
+			// see https://go-acme.github.io/lego/dns/cloudflare/
+			"-e", "CF_DNS_API_TOKEN",
+		}...)
+		secretEnvValues["CF_DNS_API_TOKEN"] = cloudflareDnsApiToken
+		legoArgs = append(legoArgs,
+			// cloudflare's api returns before its anycast edge converges;
+			// a checkless flat wait avoids validating one attempt behind
+			"--dns.propagation-wait", "20s",
+		)
+	default:
+		return nil, fmt.Errorf(
+			"unsupported registrar %q in services.yml domains (expected route53 or cloudflare)",
+			registrar,
+		)
+	}
+	args = append(args, []string{
+		"-v", fmt.Sprintf("%s:/.lego:Z", legoHome),
+		legoImage,
+		"--accept-tos",
+		"--key-type", legoKeyType,
+		"--dns", registrar,
+		"--email", adminEmail,
+		// bypass the docker-internal resolver, which can silently
+		// drop TXT queries and stall propagation checks
+		"--dns.resolvers", "1.1.1.1:53",
+	}...)
+	args = append(args, legoArgs...)
+	for _, host := range hostnames {
+		args = append(args, []string{
+			"--domains", host,
+		}...)
+	}
+	args = append(args, "run")
+
+	return withSecretEnv(docker("run", args...), secretEnvValues), nil
 }
 
 func certsIssue(opts docopt.Opts) {
@@ -1940,23 +2023,8 @@ func certsIssue(opts docopt.Opts) {
 		Out.Printf("[%s]issue certs for %s (%s)...\n", domain, strings.Join(hostnames, ","), adminEmail)
 
 		err := retry(4, func() error {
-			var args []string
-			// registrar-specific lego flags, placed after the image name
-			var legoArgs []string
-			switch registrar {
-			case "route53":
-				args = append(args, []string{
-					// see https://go-acme.github.io/lego/dns/route53/
-					"-e", "AWS_PROPAGATION_TIMEOUT=600",
-					"-e", "AWS_POLLING_INTERVAL=30",
-					"-e", "AWS_MAX_RETRIES=8",
-					"-v", fmt.Sprintf("%s/.aws:/root/.aws:z", userHome),
-				}...)
-				legoArgs = append(legoArgs,
-					// route53 gates on INSYNC, so skip the authoritative recheck
-					"--dns.propagation-disable-ans",
-				)
-			case "cloudflare":
+			var cloudflareDnsApiToken string
+			if registrar == "cloudflare" {
 				cfCredentialsPath := fmt.Sprintf("%s/.cloudflare/credentials", userHome)
 				data, err := os.ReadFile(cfCredentialsPath)
 				if err != nil {
@@ -1976,41 +2044,12 @@ func certsIssue(opts docopt.Opts) {
 						domain, domain, cfCredentialsPath,
 					))
 				}
-				args = append(args, []string{
-					// see https://go-acme.github.io/lego/dns/cloudflare/
-					"-e", fmt.Sprintf("CF_DNS_API_TOKEN=%s", cfCredentials.DnsApiTokens[domain]),
-				}...)
-				legoArgs = append(legoArgs,
-					// cloudflare's api returns before its anycast edge converges;
-					// a checkless flat wait avoids validating one attempt behind
-					"--dns.propagation-wait", "20s",
-				)
-			default:
-				panic(fmt.Errorf(
-					"[%s]unsupported registrar %q in services.yml domains (expected route53 or cloudflare)",
-					domain, registrar,
-				))
+				cloudflareDnsApiToken = cfCredentials.DnsApiTokens[domain]
 			}
-			args = append(args, []string{
-				"-v", fmt.Sprintf("%s:/.lego:Z", legoHome),
-				legoImage,
-				"--accept-tos",
-				"--key-type", "ec256",
-				"--dns", registrar,
-				"--email", adminEmail,
-				// bypass the docker-internal resolver, which can silently
-				// drop TXT queries and stall propagation checks
-				"--dns.resolvers", "1.1.1.1:53",
-			}...)
-			args = append(args, legoArgs...)
-			for _, host := range hostnames {
-				args = append(args, []string{
-					"--domains", host,
-				}...)
+			cmd, err := certsIssueLegoCommand(registrar, hostnames, adminEmail, legoHome, userHome, cloudflareDnsApiToken)
+			if err != nil {
+				panic(fmt.Errorf("[%s]%w", domain, err))
 			}
-			args = append(args, "run")
-
-			cmd := docker("run", args...)
 			// lego's output is the only diagnostic for a failed issuance
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr

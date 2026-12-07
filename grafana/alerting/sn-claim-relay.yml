@@ -51,6 +51,10 @@ groups:
           summary: "The claim relay stopped: a claim's gas jumped, which is what third parties filling vault2's staking-hotkey list looks like. Nothing is sent until the estimates come back, and not for the rest of a UTC day after a finalized claim jumped. Claims wait; apps offer self-claiming."
         isPaused: false
 
+      # The relay's daily cap: 0.05 TAO since 2026-12-07 (owner; server
+      # controller/sn_claim_relay.go snClaimRelayDailyCapWei, 0.01 before).
+      # It plans each send at its worst case inside what is left of the cap, so
+      # a day's spend reaches the cap at most and this pages only above it.
       - uid: sn-claim-relay-overspend
         title: SnClaimRelayOverspend
         condition: B
@@ -76,7 +80,7 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [0.01], type: gt}
+                - evaluator: {params: [0.05], type: gt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
@@ -86,7 +90,7 @@ groups:
         for: 0s
         labels: {service: sn-claim-relay, severity: page}
         annotations:
-          summary: "The claim relay's spend this UTC day is over its 0.01 TAO cap, which it should never be."
+          summary: "The claim relay's spend this UTC day is over its 0.05 TAO cap, which it should never be."
         isPaused: false
 
       - uid: sn-claim-relay-no-pass
@@ -152,7 +156,7 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [0.03], type: lt}
+                - evaluator: {params: [0.15], type: lt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
@@ -162,7 +166,7 @@ groups:
         for: 10m
         labels: {service: sn-claim-relay, severity: warn}
         annotations:
-          summary: "The claim relayer holds under 0.03 TAO, three days of the daily cap. Funding it is an on-chain step for the owner."
+          summary: "The claim relayer holds under 0.15 TAO, three days of the daily cap (0.05 TAO a day since 2026-12-07). Funding it is an on-chain step for the owner."
         isPaused: false
 
       - uid: sn-claim-relay-cap-reached
