@@ -38,6 +38,14 @@ import (
 //     narrows with its one family. With no lb_alt member they derive nothing.
 //   - a top level expose alias `<host>.P` of an lb host: the host's
 //     addresses; `*.<host>.P`: an alias of it
+//   - for each name in dns `ech_names`, an HTTPS record `1 . ech=<configs>`
+//     beside its address records, publishing the advertised encrypted
+//     client hello configs of the vault's ech/ech.yml (server
+//     connect/ECH.md §4) to browsers and other standard clients. Only a name
+//     that resolves to the lb set carries one, and only while every lb set
+//     member is lb_alt: connect's front serves ECH and nginx does not, and a
+//     browser that read a record and reached nginx would fail its
+//     handshake. While the file advertises no key, no name carries one.
 //   - on route53, the multi answer for the multi-answer countries
 //     (dnsDefaultMultiAnswerCountries): the A answer of every name the
 //     platform's clients dial (dnsMultiAnswerServices) that aliases
@@ -46,6 +54,11 @@ import (
 //     (dnsMultiAnswerMembers), each with its health check, so up to eight
 //     healthy fronts in one answer; every other location keeps the alias of
 //     `<env>-lb.P` (the geolocation default). The AAAA answer is not split.
+//
+// An HTTPS record at a derived name is owned like its address records: a
+// sync writes the one the derivation produces and removes any other, which
+// is how removing the advertised keys, or a member moving back to nginx,
+// takes the records down.
 //
 // An lb_alt interface stays an lb set member like any front: lb_alt is never
 // transparent. A dns-only name has exactly one owner: it is refused when any
@@ -152,6 +165,9 @@ type dnsName struct {
 	// which families the name carries (an alias -v4 name carries only A)
 	HasIpv4 bool
 	HasIpv6 bool
+	// the ECH config list, standard base64, an HTTPS record of the name
+	// publishes; empty for no record
+	Ech string
 	// where the name comes from, for the plan
 	Source string
 }
@@ -199,6 +215,10 @@ type dnsPlanInput struct {
 	// derivation still produces: an interface whose ipv6 was dropped from
 	// services.yml while its ipv4 stays. Every other delete is held.
 	OnlyHost string
+	// the edge's advertised ECH config list, standard base64, from the
+	// vault's ech/ech.yml (dnsEchConfigList), which the dns ech_names
+	// publish; empty while it advertises no key
+	EchConfigList string
 	// the countries that get the multi answer; dnsRun passes
 	// dnsDefaultMultiAnswerCountries, and none derives no multi answer
 	MultiAnswerCountries []string
@@ -426,6 +446,19 @@ func dnsDerive(input dnsPlanInput) ([]*dnsDomain, error) {
 	}
 
 	registrars := servicesConfig.DomainRegistrars()
+	// an ech name under no registrar domain would be skipped by every
+	// domain's derivation, silently
+	for _, echName := range servicesConfig.DnsEchNames() {
+		under := false
+		for _, domain := range servicesConfig.DomainNames() {
+			if registrars[domain] != "" && dnsUnderDomain(echName, domain) {
+				under = true
+			}
+		}
+		if !under {
+			return nil, fmt.Errorf("dns ech_names: %s is under no registrar domain", echName)
+		}
+	}
 	domains := []*dnsDomain{}
 	for _, domain := range servicesConfig.DomainNames() {
 		registrar := registrars[domain]
@@ -556,6 +589,9 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 					return nil, err
 				}
 			}
+		}
+		if err := self.addEch(derived, byName); err != nil {
+			return nil, err
 		}
 		return self.finish(derived, byName)
 	}
@@ -768,6 +804,9 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 			return nil, err
 		}
 	}
+	if err := self.addEch(derived, byName); err != nil {
+		return nil, err
+	}
 
 	// the multi answer, a route53 geolocation split: the names the platform's
 	// clients dial that alias the env's lb set answer A to resolvers in the
@@ -817,6 +856,58 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 		}
 	}
 	return self.finish(derived, byName)
+}
+
+// Gives each dns ech_names name under the domain the advertised ECH config
+// list, for its HTTPS record. A name must be one the domain derives, on
+// route53, resolving to the lb set; anything else is refused. While an lb set
+// member is not lb_alt, or nothing is advertised, no name carries one, noted.
+func (self *dnsDerivation) addEch(derived *dnsDomain, byName map[string]*dnsName) error {
+	for _, echName := range self.input.ServicesConfig.DnsEchNames() {
+		if !dnsUnderDomain(echName, derived.Domain) {
+			continue
+		}
+		if derived.Registrar != "route53" {
+			return fmt.Errorf("dns ech_names: %s is under %s, a %s domain, and only route53 domains carry its HTTPS record", echName, derived.Domain, derived.Registrar)
+		}
+		name, ok := byName[echName]
+		if !ok {
+			return fmt.Errorf("dns ech_names: %s is not a name the derivation produces (unmanaged, or no service's)", echName)
+		}
+		if !self.resolvesToLbSet(name, byName) {
+			return fmt.Errorf("dns ech_names: %s does not resolve to the lb set (%s)", echName, name.Source)
+		}
+		if len(self.lbAltMembers) != len(self.members) {
+			derived.Notes = append(derived.Notes, fmt.Sprintf("%s: an lb set member is not lb_alt, and nginx serves no ECH: no HTTPS record", echName))
+			continue
+		}
+		if self.input.EchConfigList == "" {
+			derived.Notes = append(derived.Notes, fmt.Sprintf("%s: the vault's ech/ech.yml advertises no key: no HTTPS record", echName))
+			continue
+		}
+		name.Ech = self.input.EchConfigList
+	}
+	return nil
+}
+
+// Whether name is an lb set of the env or its aliases, or an alias that
+// leads to one.
+func (self *dnsDerivation) resolvesToLbSet(name *dnsName, byName map[string]*dnsName) bool {
+	for range 8 {
+		switch name.Kind {
+		case dnsLbSet:
+			return true
+		case dnsAliasTo:
+			target, ok := byName[name.Target]
+			if !ok {
+				return false
+			}
+			name = target
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // finish resolves the aliases' addresses (a registrar without aliases
@@ -885,7 +976,7 @@ func dnsResolve(name *dnsName, byName map[string]*dnsName, depth int) (ipv4s []s
 }
 
 func dnsNamesEqual(a *dnsName, b *dnsName) bool {
-	if a.Kind != b.Kind || a.Target != b.Target || a.HasIpv4 != b.HasIpv4 || a.HasIpv6 != b.HasIpv6 {
+	if a.Kind != b.Kind || a.Target != b.Target || a.HasIpv4 != b.HasIpv4 || a.HasIpv6 != b.HasIpv6 || a.Ech != b.Ech {
 		return false
 	}
 	if a.MultiAnswerTarget != b.MultiAnswerTarget || !stringsEqual(a.MultiAnswerCountries, b.MultiAnswerCountries) {
