@@ -578,8 +578,11 @@ func TestDnsCountryRunChangesOnlyTheCountrysAnswer(t *testing.T) {
 	notes := strings.Join(com.Notes, "\n")
 	// what the country run holds: the full sync's changes that are not its
 	// own. A full sync before the multi answer is published leaves the RU
-	// answer to this run, so its changes at the split names' A sets are not
-	// this run's to hold either.
+	// answer to this run and keeps each split name's one A answer, so its A
+	// changes at the split names are not the country run's to hold. A name
+	// the country run holds whole (here the CNAME name, which holds no A set)
+	// it holds with the A sets of its split: the default location's and one
+	// per country.
 	held := 0
 	for _, change := range full {
 		atSplitName := false
@@ -588,6 +591,11 @@ func TestDnsCountryRunChangesOnlyTheCountrysAnswer(t *testing.T) {
 		}
 		if !atSplitName && !slices.Contains(plan, change.String()) {
 			held++
+		}
+	}
+	for _, name := range com.Names {
+		if 0 < len(name.MultiAnswerCountries) && strings.Contains(notes, "--country=RU: "+name.Name+" ") {
+			held += 1 + len(name.MultiAnswerCountries)
 		}
 	}
 	if held <= 0 || !strings.Contains(notes, fmt.Sprintf("--country=RU: %d other changes held back", held)) {
