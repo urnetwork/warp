@@ -435,27 +435,69 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 	}
 
 	// with --country, the country's answer: the A sets at the names it
-	// splits (their geolocation sets, which replace whatever A set a name
-	// holds) and the multi answer they alias. A name that holds a CNAME is
-	// held whole: its answer follows the CNAME's target, and replacing the
-	// CNAME would leave the name's AAAA unanswered until a full sync.
+	// splits (their geolocation sets, which replace the A sets a name holds)
+	// and the multi answer they alias. The run changes no other location's
+	// answer, so it splits only a name whose A answer in the zone today is
+	// the lb set's: every A set an alias of the lb set, of the multi answer
+	// (a split already made), or of a name whose A sets all alias the lb set
+	// (the api's own name). Any other name is held whole, with a note: one
+	// with no A set (the run would publish it), one that holds a CNAME (its
+	// answer follows the CNAME's target, and replacing the CNAME would leave
+	// its AAAA unanswered), and one that answers otherwise.
 	countryNames := map[string]bool{}
 	splitNames := map[string]bool{}
 	if input.OnlyCountry != "" {
+		lbName := fmt.Sprintf("%s-lb.%s", input.Env, domain.Domain)
+		multiName := ""
 		for _, name := range domain.Names {
 			switch {
 			case name.Kind == dnsMultiAnswer:
 				countryNames[name.Name] = true
+				multiName = name.Name
 			case slices.Contains(name.MultiAnswerCountries, input.OnlyCountry):
 				countryNames[name.Name] = true
 				splitNames[name.Name] = true
 			}
 		}
+		nameObserved := map[string][]*route53Rrset{}
 		for _, rrset := range observed {
-			if rrset.Type == "CNAME" && splitNames[rrset.Name] {
-				delete(countryNames, rrset.Name)
-				delete(splitNames, rrset.Name)
-				domain.Notes = append(domain.Notes, fmt.Sprintf("--country=%s: %s holds %s, so its answer follows that name's; held for a full sync", input.OnlyCountry, rrset.Name, rrset))
+			if rrset.Type == "A" || rrset.Type == "CNAME" {
+				nameObserved[rrset.Name] = append(nameObserved[rrset.Name], rrset)
+			}
+		}
+		// whether an alias of target answers what the lb set answers
+		answersLb := func(target string) bool {
+			if target == lbName || (target != "" && target == multiName) {
+				return true
+			}
+			targetSets := nameObserved[target]
+			for _, targetSet := range targetSets {
+				if targetSet.Type != "A" || targetSet.AliasTarget != lbName {
+					return false
+				}
+			}
+			return 0 < len(targetSets)
+		}
+		for _, name := range domain.Names {
+			if !splitNames[name.Name] {
+				continue
+			}
+			reason := ""
+			if len(nameObserved[name.Name]) == 0 {
+				reason = "holds no A set, so the run would publish it"
+			}
+			for _, rrset := range nameObserved[name.Name] {
+				switch {
+				case rrset.Type == "CNAME":
+					reason = fmt.Sprintf("holds %s, so its answer follows that name's", rrset)
+				case reason == "" && !answersLb(rrset.AliasTarget):
+					reason = fmt.Sprintf("answers otherwise today (%s)", rrset)
+				}
+			}
+			if reason != "" {
+				delete(countryNames, name.Name)
+				delete(splitNames, name.Name)
+				domain.Notes = append(domain.Notes, fmt.Sprintf("--country=%s: %s %s; held for a full sync", input.OnlyCountry, name.Name, reason))
 			}
 		}
 	}

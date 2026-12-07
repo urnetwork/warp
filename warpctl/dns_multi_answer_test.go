@@ -2,10 +2,10 @@ package main
 
 // Tests of the multi answer (dns.go, dns_route53.go): to resolvers in a
 // multi-answer country, route53 answers the names the platform's clients dial
-// with every lb front at once (a multivalue answer, each front with its own
-// health check), and with the weighted lb set everywhere else. A --country run
-// changes that answer and nothing else, and its undo puts back what the names
-// held.
+// with the heaviest lb fronts at once, up to eight (a multivalue answer, each
+// front with its own health check), and with the weighted lb set everywhere
+// else. A --country run changes that answer and nothing else, and its undo
+// puts back what the names held.
 
 import (
 	"context"
@@ -91,12 +91,12 @@ func dnsMultiAnswerDesired(t *testing.T, domain *dnsDomain, input dnsPlanInput) 
 	return byKey
 }
 
-// The RU answer of every name clients dial is one multivalue answer of every
-// lb front: as many A sets as the lb set has members, each with its front's
-// address and the very health check its weighted lb member has, so route53
-// answers with up to eight healthy fronts. Every other location keeps the
-// alias of the weighted lb set.
-func TestDnsMultiAnswerGivesRussiaEveryLbFront(t *testing.T) {
+// The RU answer of every name clients dial is one multivalue answer of the lb
+// fronts, here all five (dnsMultiAnswerMembers keeps the eight heaviest): one
+// A set per front, each with its front's address and the very health check
+// its weighted lb member has, so route53 answers with every healthy one. Every
+// other location keeps the alias of the weighted lb set.
+func TestDnsMultiAnswerGivesRussiaTheLbFrontsInOneAnswer(t *testing.T) {
 	input, com := newDnsMultiAnswerTestInput(t, []string{"ru"})
 	env := input.Env
 	lbName := env + "-lb.example.com"
@@ -271,6 +271,42 @@ func TestDnsMultiAnswerSplitsTheAltNamesThatAliasTheLbSet(t *testing.T) {
 		if hasMulti != allLbAlt {
 			t.Errorf("all lb_alt %v: multi answer derived %v", allLbAlt, hasMulti)
 		}
+	}
+}
+
+// The multi answer carries the fronts at least as heavy as the eighth
+// heaviest, in the lb set's order. Main's twelve (two of 150, six of 50, four
+// 1G links of 10 behind an EdgeRouter 4) give the eight heavy ones, so every
+// answer holds all eight and the lowest address of an answer, which takes
+// connect's first dial, is never a 1G link. Ties at the cut all stay, and a
+// set of eight or fewer is kept whole.
+func TestDnsMultiAnswerMembersAreTheHeaviestFronts(t *testing.T) {
+	members := func(weights ...int) []dnsMember {
+		lbMembers := []dnsMember{}
+		for i, weight := range weights {
+			lbMembers = append(lbMembers, dnsMember{Id: fmt.Sprintf("m%02d", i), Ipv4: fmt.Sprintf("192.0.2.%d", i+1), Weight: weight})
+		}
+		return lbMembers
+	}
+	ids := func(lbMembers []dnsMember) []string {
+		memberIds := []string{}
+		for _, member := range lbMembers {
+			memberIds = append(memberIds, member.Id)
+		}
+		return memberIds
+	}
+	mainFronts := members(10, 10, 150, 150, 10, 10, 50, 50, 50, 50, 50, 50)
+	if got := ids(dnsMultiAnswerMembers(mainFronts)); !reflect.DeepEqual(got, []string{"m02", "m03", "m06", "m07", "m08", "m09", "m10", "m11"}) {
+		t.Errorf("main's fronts give %v, want the eight of weight 50 and 150", got)
+	}
+	if got := ids(dnsMultiAnswerMembers(members(100, 100, 100, 100, 100, 100, 100, 100, 100, 10))); len(got) != 9 || slices.Contains(got, "m09") {
+		t.Errorf("nine tied at the cut give %v, want all nine of 100", got)
+	}
+	if got := ids(dnsMultiAnswerMembers(members(10, 100, 100))); !reflect.DeepEqual(got, []string{"m00", "m01", "m02"}) {
+		t.Errorf("three fronts give %v, want all three", got)
+	}
+	if got := dnsMultiAnswerMembers(nil); len(got) != 0 {
+		t.Errorf("no fronts give %v", got)
 	}
 }
 
@@ -777,6 +813,62 @@ func TestDnsCountryRunUndoRestoresTheNames(t *testing.T) {
 	}
 	if notes := strings.Join(com.Notes, "\n"); !strings.Contains(notes, "--undo-out: no changes at the names --country=RU splits") {
 		t.Errorf("notes:\n%s", notes)
+	}
+}
+
+// A --country run changes no other location's answer, so it splits only the
+// names whose A answer in the zone today is the lb set's. A name with no A
+// set (the run would publish it), one that is a CNAME, one that holds
+// addresses of its own and one that aliases a name that is not the lb set's
+// are each held whole with a note; the rest are traded as usual.
+func TestDnsCountryRunSplitsOnlyNamesThatAnswerTheLbSetToday(t *testing.T) {
+	input, com := newDnsMultiAnswerTestInput(t, []string{"RU"})
+	statusPath, err := dnsStatusPath(input.ServicesConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := newExactRoute53InMainShape(statusPath, input.Env)
+	kept := []types.ResourceRecordSet{}
+	for _, set := range fake.rrsets {
+		switch name := route53Name(aws.ToString(set.Name)); {
+		case name == "connect-v4.example.com":
+			// no A set
+		case name == "connect.example.com" && set.Type == types.RRTypeA:
+			kept = append(kept, types.ResourceRecordSet{Name: set.Name, Type: types.RRTypeA, TTL: aws.Int64(300), ResourceRecords: []types.ResourceRecord{{Value: aws.String("192.0.2.7")}}})
+		case name == "api-v4.example.com":
+			kept = append(kept, types.ResourceRecordSet{Name: set.Name, Type: types.RRTypeA, AliasTarget: &types.AliasTarget{DNSName: aws.String("vpn-0.example.com."), HostedZoneId: aws.String("Z1")}})
+		default:
+			kept = append(kept, set)
+		}
+	}
+	fake.rrsets = kept
+	provider := &route53Provider{api: fake, ctx: context.Background()}
+	input.OnlyCountry = "RU"
+	planned, err := provider.Plan(com, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := strings.Join(com.Notes, "\n")
+	for _, want := range []string{
+		"--country=RU: connect-v4.example.com holds no A set, so the run would publish it; held for a full sync",
+		"--country=RU: auth.example.com holds CNAME auth.example.com api.example.com ttl=300, so its answer follows that name's; held for a full sync",
+		"--country=RU: connect.example.com answers otherwise today (A connect.example.com 192.0.2.7 ttl=300); held for a full sync",
+		"--country=RU: api-v4.example.com answers otherwise today (A api-v4.example.com -> vpn-0.example.com); held for a full sync",
+	} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("notes lack %q:\n%s", want, notes)
+		}
+	}
+	traded := map[string]bool{}
+	for _, change := range planned {
+		for _, name := range dnsMultiAnswerSplitNames {
+			if strings.HasPrefix(change.What, "A "+name+" ") {
+				traded[name] = true
+			}
+		}
+	}
+	if !reflect.DeepEqual(traded, map[string]bool{"api.example.com": true, "*.connect.example.com": true}) {
+		t.Errorf("traded %v, want the api name and the wildcard alone", traded)
 	}
 }
 

@@ -26,10 +26,11 @@ import (
 //
 // --country limits both to one multi-answer country's answer in the route53
 // zones: the A sets of the names the multi answer splits, which replace the A
-// set each name holds, and the multi answer with its health checks. It
-// deletes only the A sets it replaces, and skips the cloudflare zones.
-// --undo-out writes the change batch that undoes it at those names, for
-// `aws route53 change-resource-record-sets`.
+// sets each name holds, and the multi answer with its health checks. It
+// splits only a name whose A answer today is the lb set's, so no other
+// location's answer changes, deletes only the A sets it replaces, and skips
+// the cloudflare zones. --undo-out writes the change batch that undoes it at
+// those names, for `aws route53 change-resource-record-sets`.
 func dnsPlan(opts docopt.Opts) {
 	if err := dnsRun(opts, false); err != nil {
 		panic(err)

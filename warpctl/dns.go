@@ -42,10 +42,10 @@ import (
 //     (dnsDefaultMultiAnswerCountries): the A answer of every name the
 //     platform's clients dial (dnsMultiAnswerServices) that aliases
 //     `<env>-lb.P` is split by geolocation. Resolvers in those countries get
-//     `<env>-lb-multi.P`, a multivalue answer of every lb set member with its
-//     health check, so up to eight healthy fronts in one answer; every other
-//     location keeps the alias of `<env>-lb.P` (the geolocation default). The
-//     AAAA answer is not split.
+//     `<env>-lb-multi.P`, a multivalue answer of the heaviest lb set members
+//     (dnsMultiAnswerMembers), each with its health check, so up to eight
+//     healthy fronts in one answer; every other location keeps the alias of
+//     `<env>-lb.P` (the geolocation default). The AAAA answer is not split.
 //
 // An lb_alt interface stays an lb set member like any front: lb_alt is never
 // transparent. A dns-only name has exactly one owner: it is refused when any
@@ -74,16 +74,17 @@ const (
 	dnsLbSet
 	// the name is an alias of another derived name in the same domain
 	dnsAliasTo
-	// the name is the lb set's members as one multivalue answer, A only
+	// the name is the heaviest lb set members as one multivalue answer, A
+	// only (dnsMultiAnswerMembers)
 	dnsMultiAnswer
 )
 
 // The countries whose resolvers get the names the platform's clients dial as
-// one answer of every healthy lb front, rather than the one weighted front the
-// rest of the world gets. A client there that cannot reach one address races
-// the next (connect's dial race, net_dial_race.go), so one blocked address
-// does not take it down (owner, 2026-12-07, for users in Russia). ISO 3166-1
-// alpha-2 codes, as route53 geolocation takes them.
+// one answer of several healthy lb fronts, rather than the one weighted front
+// the rest of the world gets. A client there that cannot reach one address
+// races the next (connect's dial race, net_dial_race.go), so one blocked
+// address does not take it down (owner, 2026-12-07, for users in Russia).
+// ISO 3166-1 alpha-2 codes, as route53 geolocation takes them.
 func dnsDefaultMultiAnswerCountries() []string {
 	return []string{"RU"}
 }
@@ -92,6 +93,36 @@ func dnsDefaultMultiAnswerCountries() []string {
 // whose lb_alt dns aliases (the alt names) are dialed too. Their expose
 // aliases and those dns aliases get the multi answer.
 var dnsMultiAnswerServices = []string{"api", "connect"}
+
+// The most records route53 puts in one multivalue answer: it answers with up
+// to eight healthy records, picked at random when more are healthy.
+const route53MultiValueAnswerSize = 8
+
+// The lb set members the multi answer carries, in the lb set's order: those
+// at least as heavy as the eighth heaviest, so ties at the cut all stay. The
+// multi answer carries no weights, and connect dials an answer's addresses in
+// ascending order (orderDialAddrs), so the lowest address in an answer takes
+// nearly every first dial. A light front (a 1G link behind an EdgeRouter 4
+// carries 10) whose address sorts low would take a country's whole load; with
+// eight heavier fronts it stays out, and every answer holds them all.
+func dnsMultiAnswerMembers(members []dnsMember) []dnsMember {
+	if len(members) == 0 {
+		return nil
+	}
+	weights := []int{}
+	for _, member := range members {
+		weights = append(weights, member.Weight)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(weights)))
+	minWeight := weights[min(len(weights), route53MultiValueAnswerSize)-1]
+	selected := []dnsMember{}
+	for _, member := range members {
+		if minWeight <= member.Weight {
+			selected = append(selected, member)
+		}
+	}
+	return selected
+}
 
 // dnsMember is one weighted member of an lb set: an lb interface.
 type dnsMember struct {
@@ -772,7 +803,7 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 		}
 		if 0 < len(splitNames) {
 			multiName := fmt.Sprintf("%s-lb-multi.%s", self.input.Env, domain)
-			if err := addDnsOnly(&dnsName{Name: multiName, Kind: dnsMultiAnswer, Members: self.members, HasIpv4: true, Source: "lb multi answer " + strings.Join(countryCodes, ",")}); err != nil {
+			if err := addDnsOnly(&dnsName{Name: multiName, Kind: dnsMultiAnswer, Members: dnsMultiAnswerMembers(self.members), HasIpv4: true, Source: "lb multi answer " + strings.Join(countryCodes, ",")}); err != nil {
 				return nil, err
 			}
 			if _, ok := byName[multiName]; ok {
