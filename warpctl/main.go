@@ -1870,6 +1870,11 @@ func certsIssueHostnames(allHostnames []string, domains []string, names string) 
 // challenge through the domain's registrar: route53 (credentials from the
 // mounted ~/.aws) or cloudflare (cloudflareDnsApiToken, the domain's dns api
 // token; unused for route53). Certificates land in legoHome.
+// The token goes by name only (`-e CF_DNS_API_TOKEN`), its value in the docker
+// client's environment (withSecretEnv), so no argv, ps listing, sudo log or
+// runAndLog line holds it. The container is removed when lego exits, since an
+// exited container keeps its environment, the token included, in docker's
+// store (docker inspect).
 func certsIssueLegoCommand(
 	registrar string,
 	hostnames []string,
@@ -1878,7 +1883,8 @@ func certsIssueLegoCommand(
 	userHome string,
 	cloudflareDnsApiToken string,
 ) (*exec.Cmd, error) {
-	var args []string
+	args := []string{"--rm"}
+	secretEnvValues := map[string]string{}
 	// registrar-specific lego flags, placed after the image name
 	var legoArgs []string
 	switch registrar {
@@ -1897,8 +1903,9 @@ func certsIssueLegoCommand(
 	case "cloudflare":
 		args = append(args, []string{
 			// see https://go-acme.github.io/lego/dns/cloudflare/
-			"-e", fmt.Sprintf("CF_DNS_API_TOKEN=%s", cloudflareDnsApiToken),
+			"-e", "CF_DNS_API_TOKEN",
 		}...)
+		secretEnvValues["CF_DNS_API_TOKEN"] = cloudflareDnsApiToken
 		legoArgs = append(legoArgs,
 			// cloudflare's api returns before its anycast edge converges;
 			// a checkless flat wait avoids validating one attempt behind
@@ -1929,7 +1936,7 @@ func certsIssueLegoCommand(
 	}
 	args = append(args, "run")
 
-	return docker("run", args...), nil
+	return withSecretEnv(docker("run", args...), secretEnvValues), nil
 }
 
 func certsIssue(opts docopt.Opts) {

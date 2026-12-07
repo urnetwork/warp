@@ -731,7 +731,8 @@ func (self *RunWorker) inspectServiceBlockContainers(containerIds []string) (Con
 		return nil, nil
 	}
 	inspectCmd := docker("inspect", containerIds...)
-	out, err := outAndLog(inspectCmd)
+	// the output is each container's environment, which stays out of the log
+	out, err := outAndLogWithoutOutput(inspectCmd)
 	if err != nil {
 		return nil, err
 	}
@@ -2387,8 +2388,17 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 	for key, value := range lbAltEnv {
 		env[key] = value
 	}
+	// an env var named like a secret goes by name only (`-e NAME`), its value
+	// in the docker client's environment (withSecretEnv), so no argv, sudo log
+	// or run log line holds it
+	secretEnvValues := map[string]string{}
 	for name, value := range env {
-		args = append(args, []string{"-e", fmt.Sprintf("%s=%s", name, value)}...)
+		if secretNameRegex.MatchString(name) {
+			args = append(args, []string{"-e", name}...)
+			secretEnvValues[name] = value
+		} else {
+			args = append(args, []string{"-e", fmt.Sprintf("%s=%s", name, value)}...)
+		}
 	}
 
 	// Host-managed Fluent Bit reads the journal without exposing the Docker API
@@ -2410,7 +2420,7 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 
 	args = append(args, self.runArgs...)
 
-	runCmd := docker("run", args...)
+	runCmd := withSecretEnv(docker("run", args...), secretEnvValues)
 
 	// Pulling and inspecting the image can take longer than the lease wait.
 	// A second bounded read closes that interval before creating a candidate.
