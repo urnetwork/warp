@@ -124,7 +124,7 @@ groups:
         for: 1h
         labels: {service: ech, severity: warn}
         annotations:
-          summary: "{{ $labels.env }}: the newest ECH key a front loaded is {{ $values.A }} days old. Rotate it: echctl generate, deploy connect, publish, deploy, and retire the old key after the overlap (connect/ECH.md)."
+          summary: "{{ $labels.env }}: the newest ECH key a front loaded is {{ $values.A }} days old. Rotate it: echctl generate, deploy connect, echctl publish --newest, deploy, warpctl dns sync, and echctl retire --older after the week's overlap (connect/ECH.md)."
         isPaused: false
 
       - uid: ech-certificate-expiring
@@ -162,7 +162,7 @@ groups:
         for: 1h
         labels: {service: ech, severity: warn}
         annotations:
-          summary: "{{ $labels.env }}: an ECH public name certificate lapses in {{ $values.A }} days. Renew it into the vault's ech/<name>.pem and .key and deploy connect; never with warpctl certs issue, which reissues every certificate (connect/ECH.md)."
+          summary: "{{ $labels.env }}: an ECH public name certificate lapses in {{ $values.A }} days. Renew it: warpctl certs issue <env> --names=<name> (that name alone), echctl certificate into the vault's ech/, echctl check, deliver ech/ and deploy connect (connect/ECH.md)."
         isPaused: false
 
       - uid: ech-keys-uneven
