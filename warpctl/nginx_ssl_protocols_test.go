@@ -51,13 +51,15 @@ func TestNginxConfigOffersTls13Only(t *testing.T) {
 	}
 }
 
-// The api's env names, test-api.service.example and test-api.other.example in
-// the parity config, are the one place the lb still takes TLS 1.2: each of
-// their 443 server blocks sets ssl_protocols TLSv1.2 TLSv1.3, as the Go front
-// keeps TLS 1.2 on them (server nginx/tls.go, tls12NamesOf), and every other
-// block inherits the http block's TLSv1.3. The api's own name, api.service.example,
-// takes TLS 1.3 only. Before the change no block took TLS 1.2.
-func TestNginxConfigKeepsTls12OnTheApiEnvNamesOnly(t *testing.T) {
+// The api's names, in the parity config its env names test-api.service.example
+// and test-api.other.example, its own name api.service.example and its
+// redirect alias old-api.service.example, are the one place the lb still
+// takes TLS 1.2 for now (lbApiTakesTls12): each of their 443 server blocks
+// sets ssl_protocols TLSv1.2 TLSv1.3, as the Go front keeps TLS 1.2 on them
+// (server nginx/tls.go, tls12NamesOf), and every other block, connect's and
+// mcp's included, inherits the http block's TLSv1.3. Before the change no
+// block took TLS 1.2, then only the api's env names did.
+func TestNginxConfigKeepsTls12OnTheApiNamesOnly(t *testing.T) {
 	servicesYaml, err := os.ReadFile(filepath.Join("testdata", "lbalt_parity_services.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +79,10 @@ func TestNginxConfigKeepsTls12OnTheApiEnvNamesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wantTls12ServerNames := []string{"test-api.service.example", "test-api.other.example"}
+	if !lbApiTakesTls12 {
+		t.Fatal("the lb no longer keeps TLS 1.2 on the api's names; the owner's 2026-12-07 decision keeps it for now")
+	}
+	wantTls12ServerNames := []string{"test-api.service.example", "test-api.other.example", "api.service.example", "old-api.service.example"}
 	blockConfigs := nginxConfig.Generate()
 	if len(blockConfigs) == 0 {
 		t.Fatal("the generator wrote no config")
@@ -114,6 +119,35 @@ func TestNginxConfigKeepsTls12OnTheApiEnvNamesOnly(t *testing.T) {
 		}
 		if !slices.Equal(tls12ServerNames, wantTls12ServerNames) {
 			t.Errorf("block %s: TLS 1.2 is taken on %q, want %q", blockName, tls12ServerNames, wantTls12ServerNames)
+		}
+	}
+}
+
+// The rule itself: while the api takes TLS 1.2, every host of the api
+// service does; otherwise only its env host in each domain, the carve-out a
+// sender without TLS 1.3 is given; and never a host of another service.
+func TestLbServiceHostTakesTls12(t *testing.T) {
+	domains := []string{"service.example", "other.example"}
+	cases := []struct {
+		service       string
+		serviceHost   string
+		apiTakesTls12 bool
+		want          bool
+	}{
+		{service: "api", serviceHost: "api.service.example", apiTakesTls12: true, want: true},
+		{service: "api", serviceHost: "test-api.other.example", apiTakesTls12: true, want: true},
+		{service: "api", serviceHost: "old-api.service.example", apiTakesTls12: true, want: true},
+		{service: "api", serviceHost: "test-api.service.example", apiTakesTls12: false, want: true},
+		{service: "api", serviceHost: "test-api.other.example", apiTakesTls12: false, want: true},
+		{service: "api", serviceHost: "api.service.example", apiTakesTls12: false, want: false},
+		{service: "api", serviceHost: "beta-api.service.example", apiTakesTls12: false, want: false},
+		{service: "connect", serviceHost: "connect.service.example", apiTakesTls12: true, want: false},
+		{service: "connect", serviceHost: "test-connect.service.example", apiTakesTls12: false, want: false},
+		{service: "mcp", serviceHost: "test-mcp.service.example", apiTakesTls12: true, want: false},
+	}
+	for _, c := range cases {
+		if got := lbServiceHostTakesTls12("test", domains, c.service, c.serviceHost, c.apiTakesTls12); got != c.want {
+			t.Errorf("%s %s with apiTakesTls12 %t: %t, want %t", c.service, c.serviceHost, c.apiTakesTls12, got, c.want)
 		}
 	}
 }
