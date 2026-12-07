@@ -600,7 +600,19 @@ groups:
           summary: "Snow's validator state filesystem has under 10% free."
         isPaused: false
 
-      # It grows about 80 KB per native epoch against a 64 MiB bound.
+      # The live intent file grows about 80 KB per native epoch (72 minutes)
+      # against a 64 MiB bound, about 0.0012 of it, and the validator keeps it
+      # under half the bound itself: when it begins an intent that would take
+      # the live file past half the bound, it first moves all but the last
+      # eight history entries into a sealed segment (sn validator
+      # intent_history_v2.go, sealHistoryV2; the check is size <= limit/2).
+      # Only a begin seals, so the current intent's own growth can carry the
+      # file past half the bound by at most one epoch's bytes until the next
+      # begin. Snow's file reached 0.499 of the bound on 2026-11-20 and fell to
+      # 0.022 when it sealed; it read 0.39 on 2026-12-05, so the next seal is
+      # due about 2026-12-08. A file past 0.51, eight epochs' growth beyond the
+      # seal point, means the seal did not happen: a failed seal fails its
+      # begin, so look at the validator's intent errors and its segments.
       - uid: sn-validator-intents-file-large
         title: SnValidatorIntentsFileLarge
         condition: B
@@ -626,7 +638,7 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [0.5], type: gt}
+                - evaluator: {params: [0.51], type: gt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
@@ -636,9 +648,12 @@ groups:
         for: 15m
         labels: {service: sn-validator, severity: warn}
         annotations:
-          summary: "The SN25 validator's retained intent file is past half its bound; it needs a history checkpoint."
+          summary: "The SN25 validator's live intent file is past 51% of its bound: over the seal point (half the bound), where the validator moves its older intents into a sealed segment as it begins the next one, so that seal did not happen. Look at the validator's intent errors and its intent segments; nothing needs to be done by hand while the file stays under half the bound."
         isPaused: false
 
+      # Near the cap: the seal has not happened for days (0.8 is about ten
+      # days of growth past the seal point), and a live file the bound cannot
+      # hold is never written, so the validator could begin no intent.
       - uid: sn-validator-intents-file-critical
         title: SnValidatorIntentsFileCritical
         condition: B
@@ -674,7 +689,7 @@ groups:
         for: 15m
         labels: {service: sn-validator, severity: page}
         annotations:
-          summary: "The SN25 validator's retained intent file is past 80% of its bound."
+          summary: "The SN25 validator's live intent file is past 80% of its bound, near the cap: it has not sealed its history since passing the seal point at half the bound, and a file the bound cannot hold is never written, so new intents would fail."
         isPaused: false
 
       # Four hours spans more than three native epochs.

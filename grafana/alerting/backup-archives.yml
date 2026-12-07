@@ -1,8 +1,12 @@
-# Planetoid backup freshness rules. Keep the boundaries, 604800 seconds for pg
-# and 432000 for the others, in sync with
+# Archive host backup freshness rules. Keep the boundaries,
+# 604800 seconds for pg and 432000 for the others, in sync with
 # server/grafana/dashboards/backup-archives.json and the monitor's SIGNALS.md
 # §11.22. Each archive has its own rule so missing telemetry for one archive
 # fails closed even when the other four continue reporting.
+#
+# The archive jobs move from planetoid to passenger, one job at a time (owner,
+# 2026-12-05), so every rule reads the newest copy on either host: max() over
+# both. A host whose job is off keeps exporting its last copy, which only ages.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -43,12 +47,12 @@ groups:
             model:
               editorMode: code
               expr: >-
-                (time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host="planetoid",archive="pg"}) or vector(0)))
+                (time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="pg"}) or vector(0)))
                 unless on() ((((max(urnetwork_backup_onsite_in_progress{env="main",host="by-us-fmt-5-edge-6",archive="pg"}) == 1)
                 and on() (max(max_over_time(node_filesystem_avail_bytes{env="main",host="by-us-fmt-5-edge-6",mountpoint="/mnt/archive"}[3h]) - min_over_time(node_filesystem_avail_bytes{env="main",host="by-us-fmt-5-edge-6",mountpoint="/mnt/archive"}[3h])) > 1000000000))
                 or on() ((time() - max(urnetwork_backup_onsite_last_success_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="pg"})) < 187200))
-                and on() (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host="planetoid",archive="pg"}) >= max(max_over_time(urnetwork_backup_onsite_last_success_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="pg"}[1h] offset 52h)) - 43200)
-                and on() ((time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host="planetoid",archive="pg"})) < 1058400))
+                and on() (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="pg"}) >= max(max_over_time(urnetwork_backup_onsite_last_success_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="pg"}[1h] offset 52h)) - 43200)
+                and on() ((time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="pg"})) < 1058400))
               instant: true
               range: false
               intervalMs: 1000
@@ -74,7 +78,7 @@ groups:
         for: 5m
         labels: {service: backup-archive, severity: page, archive: pg}
         annotations:
-          summary: "Planetoid has no PostgreSQL archive newer than seven days, and edge-6 is not making the next: no run of its is in progress and moving, none succeeded in the last 52 hours, planetoid lacks an older generation, or the age is past the 12.25-day ceiling."
+          summary: "Neither archive host (planetoid, passenger) has a PostgreSQL archive newer than seven days, and edge-6 is not making the next: no run of its is in progress and moving, none succeeded in the last 52 hours, the archive hosts lack an older generation, or the age is past the 12.25-day ceiling."
         isPaused: false
 
       - uid: backup-archive-redis-stale
@@ -86,7 +90,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host="planetoid",archive="redis"})'
+              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="redis"})'
               instant: true
               range: false
               intervalMs: 1000
@@ -112,7 +116,7 @@ groups:
         for: 5m
         labels: {service: backup-archive, severity: page, archive: redis}
         annotations:
-          summary: Planetoid has no Redis archive newer than five days.
+          summary: Neither archive host (planetoid, passenger) has a Redis archive newer than five days.
         isPaused: false
 
       - uid: backup-archive-github-urnetwork-stale
@@ -124,7 +128,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host="planetoid",archive="github-urnetwork"})'
+              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="github-urnetwork"})'
               instant: true
               range: false
               intervalMs: 1000
@@ -150,7 +154,7 @@ groups:
         for: 5m
         labels: {service: backup-archive, severity: page, archive: github-urnetwork}
         annotations:
-          summary: Planetoid has no urnetwork.tar.xz archive newer than five days.
+          summary: Neither archive host (planetoid, passenger) has a urnetwork.tar.xz archive newer than five days.
         isPaused: false
 
       - uid: backup-archive-github-urfoundation-stale
@@ -162,7 +166,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host="planetoid",archive="github-urfoundation"})'
+              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="github-urfoundation"})'
               instant: true
               range: false
               intervalMs: 1000
@@ -188,7 +192,7 @@ groups:
         for: 5m
         labels: {service: backup-archive, severity: page, archive: github-urfoundation}
         annotations:
-          summary: Planetoid has no urfoundation.tar.xz archive newer than five days.
+          summary: Neither archive host (planetoid, passenger) has a urfoundation.tar.xz archive newer than five days.
         isPaused: false
 
       - uid: backup-archive-router-config-stale
@@ -200,7 +204,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host="planetoid",archive="router-config"})'
+              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="router-config"})'
               instant: true
               range: false
               intervalMs: 1000
@@ -226,5 +230,5 @@ groups:
         for: 5m
         labels: {service: backup-archive, severity: page, archive: router-config}
         annotations:
-          summary: Planetoid has no router configuration archive newer than five days.
+          summary: Neither archive host (planetoid, passenger) has a router configuration archive newer than five days.
         isPaused: false

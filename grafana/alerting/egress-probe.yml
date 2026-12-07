@@ -1,0 +1,668 @@
+# egress probe, extender and provider pool rules: fleet-wide health checks
+# that had no alert, file provisioned into grafana unified alerting (written
+# to <runDir>/provisioning/alerting by main.go at container start).
+#
+# from 2026-12-02 about 14:00Z the egress url probe's dns step failed for
+# most providers: the share of probe loads that passed fell from 0.45-0.60
+# to about 0.14 within two hours and stayed there, and the online and speed
+# provider pools fell by 90% that afternoon. no alert fired; the drop was
+# found three days later from a provider operator's report. every rule here
+# but EgressProbeStepFailureRise reads series the taskworker already exports
+# (server taskworker/work provider_url_probe_metrics.go,
+# provider_url_probe_dns_metrics.go, extender_probe_metrics.go and the stats
+# gauges of controller stats_collector.go); that one reads the failure step
+# counter the next server roll brings. each threshold names the Mimir levels
+# it was calibrated on: 2026-10-20 to 2026-12-05, read in 10-minute steps.
+# egress_probe_alerts_test.go replays their shapes.
+#
+# the probe's counters are per taskworker process, so a share sums the
+# processes' rates. the stats gauges (provider pools, online extenders) are
+# published identically by every taskworker, so they take the largest copy
+# (max), never the sum. alert exprs carry no env filter, as in
+# api-user-impact.yml, so each env is judged by itself.
+#
+# the group evaluates every 5 minutes: every rule reads windows of 30 minutes
+# or more, and a grafana roll leaves recent data unreadable for 5-10 minutes,
+# which none of these windows notices. a missing series is not these rules'
+# to report (noDataState OK): with no taskworker exporting, other rules see
+# the outage.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: egress-probe
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # the share of the url probe's scored loads that passed over the last
+      # 2 hours, against the same share over the 7 days before the last day.
+      # 10-28 to 12-02 12:00Z the 2-hour share stayed at 0.38-0.68 and never
+      # fell below 0.63 of its baseline (0.67 on 11-05 14-15Z, 0.68 during the
+      # 11-13 post-quantum regression, 0.63 on the morning of 12-02). on 12-02
+      # it fell to 0.58 of its baseline at 14:30Z, 0.48 at 15:00Z and 0.2 by
+      # 19:00Z (share 0.40 -> 0.12, baseline 0.60), so the rule pages at
+      # 15:00Z. it would also have paged on 12-01 at 18:30Z: share 0.31-0.35
+      # against 0.61 from 18:00 to 19:30Z, while the probe's load rate fell
+      # from about 60 to 31-37 a second. a prober doing fewer than 5 loads a second
+      # (usually 50-75) is not judged: a stalled prober is
+      # EgressProbeTurnsStalled's. after a week at a lower level the baseline
+      # follows it and the rule resolves.
+      - uid: egress-probe-pass-rate-dropped
+        title: EgressProbePassRateDropped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker",outcome="success"}[2h]))
+                / sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker"}[2h])))
+                / (sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker",outcome="success"}[7d] offset 1d))
+                / sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker"}[7d] offset 1d)))
+                and on (env) sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker"}[2h])) > 5
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.6], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: egress-probe, severity: page}
+        annotations:
+          summary: "The egress url probe's pass rate in {{ $labels.env }} over the last 2 hours fell below 60% of its level over the previous week (ratio {{ $values.A }}): providers fail the probe fleet-wide and drop out of the provider pools."
+          description: "Look first at where the failed loads stop: urnetwork_url_probe_failure_steps_total by step (EgressProbeStepFailureRise), the dns attempts by resolver (urnetwork_url_probe_dns_attempts_total; EgressProbeDnsAttemptsFailing), and failure_stage in provider_egress_health_history. A fall spread over every network is the probe's path or a shared dependency (a resolver, a site); one network's is that network. Then check the provider pools (ProviderPoolCollapsed)."
+        isPaused: false
+
+      # the url probe's accepted turns over the last 30 minutes against their
+      # median over the day before the last hour. usually 50-75 a second;
+      # 0 on 10-23 11:30-20:20Z and 10-25 07:30-14:50Z, 0 on 11-29
+      # 12:10-14:00Z (the network stall and the empty location list), and
+      # 0.07 of the median on 12-02 23:30Z (the lan outage). outside those the
+      # 30-minute rate stayed above 0.25 of the median (0.25 on 10-22 00:10Z,
+      # 0.42-0.5 in short dips on 10-21, 10-29, 11-06, 11-25 and 12-01).
+      # below 0.2 for 15 minutes means providers are no longer measured, and
+      # the pools keep their last results until they age out. a taskworker
+      # that exports nothing at all is no data here.
+      - uid: egress-probe-turns-stalled
+        title: EgressProbeTurnsStalled
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                avg_over_time((sum by (env) (rate(urnetwork_url_probe_turns_total{job="taskworker",outcome="accepted"}[10m])))[30m:5m])
+                / quantile_over_time(0.5, (sum by (env) (rate(urnetwork_url_probe_turns_total{job="taskworker",outcome="accepted"}[10m])))[1d:10m] offset 1h)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.2], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "The egress url probe in {{ $labels.env }} accepted fewer than 20% of its usual turns over the last 30 minutes (ratio {{ $values.A }}): providers are not being measured."
+          description: "Look first at the taskworkers' url probe passes (urnetwork_url_probe_shard_passes_total, urnetwork_url_probe_scheduler_stops_total) and their logs, then the api's provider-egress-due claims (urnetwork_egress_due_requests_total) and the connect path the probe's tunnels take."
+        isPaused: false
+
+      # the dns step: the share of the resolver servers the url probe's dns
+      # phases asked that never answered (error, timeout, reset, unsent),
+      # every server and the cached and plain lookups together, over an hour.
+      # a phase asks the default dns over https servers at once and counts
+      # one attempt for each, so the share follows the share of dns phases
+      # that got no answer. the series exists since 12-03 19:00Z, in the
+      # failing state only: 0.70-0.86 in 2-hour steps to 12-05 07:00Z.
+      # before 12-02 about 26% of the scored loads failed at their dns
+      # lookup (the probe's stored failure stages: a little over half of the
+      # failures, at a 0.5 pass rate), so a healthy share sits near 0.3.
+      # above 0.5 for 30 minutes, at least one attempt a second, the dns
+      # step fails for half of the probe's lookups fleet-wide.
+      - uid: egress-probe-dns-attempts-failing
+        title: EgressProbeDnsAttemptsFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (rate(urnetwork_url_probe_dns_attempts_total{job="taskworker",outcome=~"error|timeout|reset|unsent"}[1h]))
+                / (sum by (env) (rate(urnetwork_url_probe_dns_attempts_total{job="taskworker",outcome!="canceled"}[1h])) > 1)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "More than half of the egress url probe's dns attempts in {{ $labels.env }} got no answer over the last hour (share {{ $values.A }}): the probe's dns step fails fleet-wide, and every load that needs a lookup fails with it."
+          description: "Look first at urnetwork_url_probe_dns_attempts_total by resolver and outcome: every resolver failing alike is the path through the providers (resets, timeouts) or the probe's own dns phase; one resolver is that resolver (EgressProbeDnsResolverDiverged). Then failure_stage dial_dns in provider_egress_health_history by network."
+        isPaused: false
+
+      # one default dns over https server fails where the others answer: its
+      # failed-attempt share over an hour exceeds the share of all of them
+      # together by more than 0.25. 12-03 20:00Z to 12-05 07:00Z, with every
+      # server failing alike at 0.7-0.86, no server stood more than 0.041
+      # above the rest. a server that resets or drops the probe's lookups
+      # alone (one operator, or a middlebox that singles out one address)
+      # stands about 0.5 above them. servers asked less than once in ten
+      # seconds are not judged.
+      - uid: egress-probe-dns-resolver-diverged
+        title: EgressProbeDnsResolverDiverged
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, resolver) (rate(urnetwork_url_probe_dns_attempts_total{job="taskworker",resolver!~"none|plain|other",outcome=~"error|timeout|reset|unsent"}[1h]))
+                / (sum by (env, resolver) (rate(urnetwork_url_probe_dns_attempts_total{job="taskworker",resolver!~"none|plain|other",outcome!="canceled"}[1h])) > 0.1)
+                - on (env) group_left ()
+                (sum by (env) (rate(urnetwork_url_probe_dns_attempts_total{job="taskworker",resolver!~"none|plain|other",outcome=~"error|timeout|reset|unsent"}[1h]))
+                / sum by (env) (rate(urnetwork_url_probe_dns_attempts_total{job="taskworker",resolver!~"none|plain|other",outcome!="canceled"}[1h])))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.25], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "The egress url probe's dns server {{ $labels.resolver }} in {{ $labels.env }} failed a larger share of its attempts than the other default servers over the last hour (by {{ $values.A }}): that server, or something on the way to it, refuses the probe's lookups."
+          description: "Look first at urnetwork_url_probe_dns_attempts_total{resolver=\"{{ $labels.resolver }}\"} by outcome and country: reset is a refused connection, timeout an unanswered one. Then try a lookup to that server with and without the TLS server name through a few providers."
+        isPaused: false
+
+      # the http/3 legs: the share of the url probe's measured ipv4 http/3
+      # legs that heard nothing (silent) over 2 hours, against the same share
+      # over the 7 days before the last day. the share was 0.26-0.29 in
+      # mid-november and fell to 0.07-0.09 by december as providers left old
+      # builds that carry no udp; it never stood more than 0.012 above its
+      # baseline from 11-20 to 12-02 12:00Z, and 0.06 above it on 12-02 (a
+      # dns break, not a udp one). a rise of 0.15 is a fleet-wide udp break
+      # or a large fleet that carries no udp, not one network's. fewer than
+      # one http/3 leg a second (usually 20-30) is not judged. a break that
+      # silences every network's http/3 legs at once is held back by the
+      # probe's own guard instead (EgressProbeCommonModeHeld).
+      - uid: egress-probe-h3-silent-rise
+        title: EgressProbeHttp3SilentRise
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (sum by (env) (rate(urnetwork_url_probe_transport_outcomes_total{job="taskworker",transport="udp",family="ipv4",outcome="silent"}[2h]))
+                / (sum by (env) (rate(urnetwork_url_probe_transport_outcomes_total{job="taskworker",transport="udp",family="ipv4",outcome=~"success|answered|silent"}[2h])) > 1))
+                - on (env)
+                (sum by (env) (rate(urnetwork_url_probe_transport_outcomes_total{job="taskworker",transport="udp",family="ipv4",outcome="silent"}[7d] offset 1d))
+                / sum by (env) (rate(urnetwork_url_probe_transport_outcomes_total{job="taskworker",transport="udp",family="ipv4",outcome=~"success|answered|silent"}[7d] offset 1d)))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.15], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "The share of the egress url probe's http/3 legs in {{ $labels.env }} that heard nothing rose more than 0.15 above its level over the previous week (by {{ $values.A }}): providers fail the probe's udp check fleet-wide."
+          description: "Look first at urnetwork_url_probe_transport_outcomes_total{transport=\"udp\"} by outcome, then the silent legs by network and build in provider_egress_health_history (url_probe_evidence h3 udp): one network or build is that fleet; every network is the probe's quic path."
+        isPaused: false
+
+      # the ipv6 legs of dual-stack providers' loads: the https leg's error
+      # share and the http/3 leg's silent share over 2 hours, each against
+      # its own share over the 7 days before the last day. from 11-20 to
+      # 12-05 the https share stayed at 0.009-0.03 and the http/3 share at
+      # 0-0.012, never more than 0.015 above their baselines. a rise of 0.1
+      # is a fleet-wide ipv6 break. legs below one in twenty seconds
+      # (usually 1-1.5 a second) are not judged.
+      - uid: egress-probe-ipv6-legs-failing
+        title: EgressProbeIpv6LegsFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (sum by (env, transport) (rate(urnetwork_url_probe_transport_outcomes_total{job="taskworker",family="ipv6",outcome=~"error|silent"}[2h]))
+                / (sum by (env, transport) (rate(urnetwork_url_probe_transport_outcomes_total{job="taskworker",family="ipv6",outcome=~"success|error|answered|silent"}[2h])) > 0.05))
+                - on (env, transport)
+                (sum by (env, transport) (rate(urnetwork_url_probe_transport_outcomes_total{job="taskworker",family="ipv6",outcome=~"error|silent"}[7d] offset 1d))
+                / sum by (env, transport) (rate(urnetwork_url_probe_transport_outcomes_total{job="taskworker",family="ipv6",outcome=~"success|error|answered|silent"}[7d] offset 1d)))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.1], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "The egress url probe's ipv6 {{ $labels.transport }} legs in {{ $labels.env }} fail more than 0.1 more often than over the previous week (by {{ $values.A }}): dual-stack providers fail the probe's ipv6 check fleet-wide."
+          description: "Look first at urnetwork_url_probe_ipv6_destination_legs_total by destination (one site's ipv6, or every site's), then urnetwork_url_probe_transport_outcomes_total{family=\"ipv6\"} by outcome."
+        isPaused: false
+
+      # turns the probe's common-mode guards held back from provider history
+      # over the last hour: the only failure was a silent http/3 leg, or an
+      # ipv6 leg, while no recently measured network's leg of that kind
+      # reached its site. that is the probe's own quic or ipv6 path, and
+      # while it lasts those legs measure nothing. none was held from 11-12
+      # (when the guards and the series began) to 12-05. a break holds
+      # nearly every turn with such a leg, hundreds an hour; more than 50 an
+      # hour for 15 minutes warns.
+      - uid: egress-probe-common-mode-held
+        title: EgressProbeCommonModeHeld
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (increase({__name__=~"urnetwork_url_probe_(h3|ipv6)_common_mode_held_total",job="taskworker"}[1h]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [50], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "The egress url probe in {{ $labels.env }} held back {{ $values.A }} turns in the last hour because no network's http/3 or ipv6 leg reached its site: the probe's own quic or ipv6 path is broken, and those legs measure nothing while it lasts."
+          description: "Look first at urnetwork_url_probe_h3_common_mode_held_total and urnetwork_url_probe_ipv6_common_mode_held_total{transport}, then the taskworkers' egress path for udp 443 and ipv6 (the probe's tunnels through connect)."
+        isPaused: false
+
+      # each step's failure rate: the share of the url probe's scored loads
+      # that failed at that step over 2 hours, against the step's own share
+      # over the 7 days before the last day (the mean of its hourly shares,
+      # so a week the series only partly covers is judged on the hours it
+      # covers). the steps are those of urnetwork_url_probe_failure_steps_total
+      # (server taskworker/work): dns (dial_dns, request_dns_timeout),
+      # connect (dial_tcp, request_dial_timeout, request_connect_timeout),
+      # tls (tls, request_tls_timeout) and first_byte (request_write_timeout,
+      # request_response_timeout, request_eof); response, h3, ipv6 and other
+      # are counted there and not judged here. that series ships with the
+      # taskworker after the server roll that follows 2026-12-05, so this
+      # rule has no data until then and judges from a day after it. the
+      # probe's stored failure stages give the levels: before 12-02 about
+      # 26% of the scored loads failed at dns (a little over half of the
+      # failures, at a 0.5 pass rate), on the morning of 12-02 about half,
+      # and after 14:00Z 72-75%. a rise of 0.15 in one step's share, held
+      # for 30 minutes at 5+ loads a second, is a fleet-wide break of that
+      # step: 12-02's dns rise was 0.25 within the afternoon.
+      - uid: egress-probe-step-failure-rise
+        title: EgressProbeStepFailureRise
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (sum by (env, step) (rate(urnetwork_url_probe_failure_steps_total{job="taskworker",step=~"dns|connect|tls|first_byte"}[2h]))
+                / on (env) group_left () (sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker"}[2h])) > 5))
+                - on (env, step)
+                avg_over_time((sum by (env, step) (rate(urnetwork_url_probe_failure_steps_total{job="taskworker",step=~"dns|connect|tls|first_byte"}[1h]))
+                / on (env) group_left () sum by (env) (rate(urnetwork_url_probe_outcomes_total{job="taskworker"}[1h])))[7d:1h] offset 1d)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.15], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "The share of the egress url probe's loads in {{ $labels.env }} that fail at the {{ $labels.step }} step rose more than 0.15 above its level over the previous week (by {{ $values.A }})."
+          description: "Look first at urnetwork_url_probe_failure_steps_total by step and failure_stage in provider_egress_health_history by network: every network alike is the probe's path or a shared dependency (dns: the resolvers, urnetwork_url_probe_dns_attempts_total by resolver; tls: a site's certificate or pins), one network is that network."
+        isPaused: false
+
+  - orgId: 1
+    name: extender-probe
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # the share of the uptime prober's checks of active extenders that
+      # failed over the last hour, both families. usually 0.02 (99th
+      # percentile 0.21 from 11-20 to 12-05); above 0.3 only on 11-20
+      # 05:40-06:30Z (0.47) and 12-02 17:20-18:50Z (0.57). the prober's own
+      # control check already holds failures that are the prober's path, so
+      # what is left is the extenders'. fewer than one check in five seconds
+      # (usually 8-20 a second) is not judged.
+      - uid: extender-probe-failures-high
+        title: ExtenderProbeFailuresHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (rate(urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active",result="failed"}[1h]))
+                / (sum by (env) (rate(urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active"}[1h])) > 0.2)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.3], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: extender, severity: warn}
+        annotations:
+          summary: "More than 30% of the prober's checks of active extenders in {{ $labels.env }} failed over the last hour (share {{ $values.A }}): extenders fail fleet-wide, and the prober will revoke them."
+          description: "Look first at urnetwork_taskworker_extender_probe_results_total by ip_version, then the prober's control checks (urnetwork_taskworker_extender_probe_control_total) and revocations (urnetwork_taskworker_extender_probe_revocations_total); one network's extenders or one family point at that network or that family's path."
+        isPaused: false
+
+      # online extenders over the last 30 minutes against their median over
+      # the day before the last hour. 5,000-7,000 since 11-26, with spikes
+      # (9,641 at 12-02 17:40Z) that a median ignores and a 20% slide over
+      # 12-03 and 12-04; since 11-16 the fall never passed 0.14. it was 0.43
+      # on 11-02, when about 300 extenders fell to 165. a fall of a quarter
+      # within a day, held for 30 minutes, warns. a median below 50 is not
+      # judged.
+      - uid: extenders-online-dropped
+        title: ExtendersOnlineDropped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                1 - avg_over_time((max by (env) (urnetwork_stats_online_extenders{job="taskworker"}))[30m:5m])
+                / (quantile_over_time(0.5, (max by (env) (urnetwork_stats_online_extenders{job="taskworker"}))[1d:10m] offset 1h) > 50)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.25], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: extender, severity: warn}
+        annotations:
+          summary: "Online extenders in {{ $labels.env }} fell more than a quarter below their median of the day before (fall {{ $values.A }})."
+          description: "Look first at urnetwork_stats_online_extenders_by_country and urnetwork_stats_online_extenders_by_ip_family, then the prober's revocations (urnetwork_taskworker_extender_probe_revocations_total; ExtenderProbeFailuresHigh) and the extenders' networks (urnetwork_stats_extender_top_network_extenders)."
+        isPaused: false
+
+  - orgId: 1
+    name: provider-pool
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # the online and speed provider pools (connected public providers by
+      # egress index, every index summed) over the last 30 minutes against
+      # their median over the day before the last hour. from 10-29 to 12-05
+      # the fall stayed under 0.5 outside the two incidents below: 0.41 on
+      # 11-01, 0.44-0.46 on 11-05, 0.48-0.49 during the 11-29 network stall
+      # and empty location list, and 0.44 on 12-04 after the 12-03 jump in
+      # online. on 12-01 18:00-23:20Z the pools fell 0.6 (online 34.7k to
+      # 13.7k), and on 12-02 from 14:30Z 0.9 (online 21.9k to 2.2k, speed 20k
+      # to 1.8k). half of a pool gone for 30 minutes pages.
+      - uid: provider-pool-collapsed
+        title: ProviderPoolCollapsed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                1 - avg_over_time((sum by (env, bucket) (max by (env, bucket, index) (urnetwork_stats_provider_egress_index{job="taskworker",bucket=~"online|speed",index!="none"})))[30m:5m])
+                / quantile_over_time(0.5, (sum by (env, bucket) (max by (env, bucket, index) (urnetwork_stats_provider_egress_index{job="taskworker",bucket=~"online|speed",index!="none"})))[1d:10m] offset 1h)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: provider-pool, severity: page}
+        annotations:
+          summary: "The {{ $labels.bucket }} provider pool in {{ $labels.env }} fell more than half below its median of the day before (fall {{ $values.A }}): clients have far fewer providers to connect through."
+          description: "Look first at why providers left the pool: urnetwork_stats_provider_excluded by reason (low_success and no_success are the egress probe: EgressProbePassRateDropped; health; reliability), then client-key registrations and connect's connected clients (a platform outage takes providers offline)."
+        isPaused: false
+
+      # the quality pool, the same way. it moves more than the others: it
+      # fell 0.5-0.68 below its median on 11-03, 11-04, 11-11 (the http/3
+      # gate), 11-13 (the post-quantum turns), 11-21 and 11-25, and 0.82 on
+      # 12-02 14:20-17:30Z (2,194 to 397). a fall of three quarters warns.
+      - uid: provider-quality-pool-collapsed
+        title: ProviderQualityPoolCollapsed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                1 - avg_over_time((sum by (env, bucket) (max by (env, bucket, index) (urnetwork_stats_provider_egress_index{job="taskworker",bucket="quality",index!="none"})))[30m:5m])
+                / quantile_over_time(0.5, (sum by (env, bucket) (max by (env, bucket, index) (urnetwork_stats_provider_egress_index{job="taskworker",bucket="quality",index!="none"})))[1d:10m] offset 1h)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.75], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: provider-pool, severity: warn}
+        annotations:
+          summary: "The quality provider pool in {{ $labels.env }} fell more than three quarters below its median of the day before (fall {{ $values.A }})."
+          description: "Look first at urnetwork_stats_provider_excluded by reason and the egress probe's pass rate (EgressProbePassRateDropped), then the probe's http/3 and post-quantum legs (urnetwork_url_probe_transport_outcomes_total, urnetwork_url_probe_e2e_outcomes_total)."
+        isPaused: false
