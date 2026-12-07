@@ -35,8 +35,10 @@ func TestBackupArchiveAlertsFailClosedPastTheirObjective(t *testing.T) {
 	if !ok {
 		t.Fatal("planetoid-backup-archives group is missing")
 	}
-	if len(group.Rules) != len(objectives) {
-		t.Fatalf("backup archive alert count = %d, want %d", len(group.Rules), len(objectives))
+	// one freshness rule per archive, and the SN25 validator restore
+	// exports' five (TestBackupArchiveSn25ExportEvaluate)
+	if len(group.Rules) != len(objectives)+5 {
+		t.Fatalf("backup archive alert count = %d, want %d", len(group.Rules), len(objectives)+5)
 	}
 	for archive, objective := range objectives {
 		rule := provisionedAlertRuleByUID(t, group, "backup-archive-"+archive+"-stale")
@@ -185,4 +187,142 @@ func TestBackupArchivePostgresStaleEvaluate(t *testing.T) {
 		{name: "neither archive host's series", series: merge(planetoidPgHistory{noSeries: true}, thursday, planetoidPgHistory{noSeries: true, host: "passenger"}), evalTime: "190h", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
+}
+
+// The SN25 validator's restore exports (owner, 2026-12-05, Questions 58, 61,
+// 62; sn validator/RESTORE.md). Exports come only from planned validator stops,
+// so the rules follow the copies, not a clock: a set snow holds and no archive
+// host copied for 6 hours pages, a day without a check pages and so does a
+// missing heartbeat, a copy that does not verify pages, and 45 days without
+// any export warns; no export at all yet is quiet. The job had not run when
+// these rules landed (2026-12-07), and a job that never reported pages
+// nothing: the check page needs a heartbeat from the last 30 days, and
+// without one BackupArchiveSn25ExportNeverRan warns.
+func TestBackupArchiveSn25ExportEvaluate(t *testing.T) {
+	groups := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")
+	group := groups["planetoid-backup-archives"]
+	behind := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-behind")
+	checkStale := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-check-stale")
+	invalid := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-invalid")
+	old := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-old")
+	neverRan := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-never-ran")
+	for _, rule := range []provisionedAlertRule{behind, checkStale, invalid} {
+		if rule.Labels["severity"] != "page" || rule.Labels["archive"] != "sn25-validator-export" {
+			t.Errorf("%s labels = %v", rule.UID, rule.Labels)
+		}
+	}
+	for _, rule := range []provisionedAlertRule{old, neverRan} {
+		if rule.Labels["severity"] != "warn" || rule.Labels["archive"] != "sn25-validator-export" {
+			t.Errorf("%s labels = %v, want severity warn", rule.UID, rule.Labels)
+		}
+	}
+	const steps = 60*24*12 + 1
+	series := func(metric, extra string) string {
+		return metric + `{archive="sn25-validator-export",env="main",host="passenger",job="node"` + extra + `}`
+	}
+	constant := func(value int64) string {
+		values := make([]string, steps)
+		for k := range values {
+			values[k] = strconv.FormatInt(value, 10)
+		}
+		return promtoolValues(values)
+	}
+	// the clock: each sample is 5 minutes, and the heartbeat follows it
+	heartbeat := func(stopHour int) string {
+		values := make([]string, steps)
+		for k := range values {
+			now := int64(k) * 300
+			if stopHour >= 0 && now > int64(stopHour)*3600 {
+				now = int64(stopHour) * 3600
+			}
+			values[k] = strconv.FormatInt(now, 10)
+		}
+		return promtoolValues(values)
+	}
+	// the heartbeat until stopHour, then no series: the textfile or its
+	// shipper is gone
+	vanished := func(stopHour int) string {
+		values := make([]string, steps)
+		for k := range values {
+			values[k] = "_"
+			if now := int64(k) * 300; now <= int64(stopHour)*3600 {
+				values[k] = strconv.FormatInt(now, 10)
+			}
+		}
+		return promtoolValues(values)
+	}
+	latest := func(int64) string {
+		return series("urnetwork_backup_archive_latest_timestamp_seconds", `,generation="g"`)
+	}
+	source := series("urnetwork_backup_archive_source_latest_timestamp_seconds", `,generation="s"`)
+	beat := series("urnetwork_backup_archive_heartbeat_timestamp_seconds", "")
+	behindCases := []promtoolAlertCase{
+		{name: "no export taken yet", series: map[string]string{}, evalTime: "30h"},
+		{name: "the newest set copied", series: map[string]string{latest(10): constant(10 * 3600), source: constant(10 * 3600)}, evalTime: "30h"},
+		{name: "a set left uncopied for a day", series: map[string]string{latest(10): constant(10 * 3600), source: constant(20 * 3600)}, evalTime: "30h", fires: true},
+		{name: "the first set never copied", series: map[string]string{source: constant(20 * 3600)}, evalTime: "30h", fires: true},
+	}
+	evaluateAlertRuleWithPromtool(t, behind, "5m", map[string]string{}, behindCases)
+	checkCases := []promtoolAlertCase{
+		{name: "checks every half hour", series: map[string]string{beat: heartbeat(-1)}, evalTime: "50h"},
+		{name: "checks stopped at hour 20", series: map[string]string{beat: heartbeat(20)}, evalTime: "50h", fires: true},
+		{name: "the heartbeat gone since hour 20", series: map[string]string{beat: vanished(20)}, evalTime: "50h", fires: true},
+		{name: "the heartbeat gone for over 30 days", series: map[string]string{beat: vanished(20)}, evalTime: "780h"},
+		{name: "no heartbeat ever", series: map[string]string{}, evalTime: "50h"},
+	}
+	evaluateAlertRuleWithPromtool(t, checkStale, "5m", map[string]string{}, checkCases)
+	// absent_over_time keeps the selector's equality labels
+	neverRanLabels := map[string]string{"archive": "sn25-validator-export", "env": "main"}
+	neverRanCases := []promtoolAlertCase{
+		{name: "no heartbeat ever", series: map[string]string{}, evalTime: "50h", fires: true},
+		{name: "checks every half hour", series: map[string]string{beat: heartbeat(-1)}, evalTime: "50h"},
+		{name: "the heartbeat gone since hour 20", series: map[string]string{beat: vanished(20)}, evalTime: "50h"},
+		{name: "the heartbeat gone for over 30 days", series: map[string]string{beat: vanished(20)}, evalTime: "780h", fires: true},
+	}
+	evaluateAlertRuleWithPromtool(t, neverRan, "5m", neverRanLabels, neverRanCases)
+	integrity := func(result string) string {
+		return series("urnetwork_backup_archive_integrity_checked_timestamp_seconds", `,format="sn25-validator-restore-export",generation="g",result="`+result+`"`)
+	}
+	invalidCases := []promtoolAlertCase{
+		{name: "the newest copy does not verify", series: map[string]string{integrity("invalid"): constant(3600)}, evalTime: "2h", fires: true},
+		{name: "the newest copy verifies", series: map[string]string{integrity("verified"): constant(3600)}, evalTime: "2h"},
+		{name: "nothing checked yet", series: map[string]string{}, evalTime: "2h"},
+	}
+	evaluateAlertRuleWithPromtool(t, invalid, "5m", map[string]string{}, invalidCases)
+	oldCases := []promtoolAlertCase{
+		{name: "an export 10 days old", series: map[string]string{latest(0): constant(0)}, evalTime: "240h"},
+		{name: "no planned stop took an export for 50 days", series: map[string]string{latest(0): constant(0)}, evalTime: "1200h", fires: true},
+		{name: "no export yet", series: map[string]string{}, evalTime: "1200h"},
+	}
+	evaluateAlertRuleWithPromtool(t, old, "5m", map[string]string{}, oldCases)
+
+	// Every SN25 export rule on two histories. Never reported: nothing
+	// pages, and only NeverRan warns. Reported, then stale (a set copied and
+	// verified at hour 10, the checks stopped at hour 20): the check page
+	// fires and the warning is quiet.
+	reportedThenStale := map[string]string{
+		beat:                  heartbeat(20),
+		latest(10):            constant(10 * 3600),
+		source:                constant(10 * 3600),
+		integrity("verified"): constant(10 * 3600),
+	}
+	scenarios := []struct {
+		name   string
+		series map[string]string
+		firing string
+	}{
+		{name: "never reported", series: map[string]string{}, firing: neverRan.UID},
+		{name: "reported, then stale", series: reportedThenStale, firing: checkStale.UID},
+	}
+	for _, rule := range []provisionedAlertRule{behind, checkStale, invalid, old, neverRan} {
+		firingLabels := map[string]string{}
+		if rule.UID == neverRan.UID {
+			firingLabels = neverRanLabels
+		}
+		cases := []promtoolAlertCase{}
+		for _, scenario := range scenarios {
+			cases = append(cases, promtoolAlertCase{name: scenario.name, series: scenario.series, evalTime: "50h", fires: rule.UID == scenario.firing})
+		}
+		evaluateAlertRuleWithPromtool(t, rule, "5m", firingLabels, cases)
+	}
 }
