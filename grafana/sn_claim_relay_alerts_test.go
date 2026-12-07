@@ -49,7 +49,7 @@ func TestSnClaimRelayAlertsCoverEachStop(t *testing.T) {
 		"sn-claim-relay-griefing-stop":  {`urnetwork_sn_claim_relay_state{env="main",service="taskworker",instance!="",state="griefing_stop"}`, "gt", 0, "page"},
 		"sn-claim-relay-overspend":      {`urnetwork_sn_claim_relay_spent_today_tao{`, "gt", 0.01, "page"},
 		"sn-claim-relay-no-pass":        {`time() - max(urnetwork_sn_claim_relay_last_pass_timestamp_seconds{`, "gt", 3600, "warn"},
-		"sn-claim-relay-low-balance":    {`urnetwork_sn_claim_relay_relayer_balance_tao{`, "lt", 0.03, "warn"},
+		"sn-claim-relay-low-balance":    {`urnetwork_sn_claim_relay_relayer_balance_tao{`, "lt", 0.15, "warn"},
 		"sn-claim-relay-cap-reached":    {`state="cap_reached"`, "gt", 0.5, "warn"},
 		"sn-claim-relay-refused":        {`urnetwork_sn_claim_relay_claims_total{env="main",service="taskworker",instance!="",result="refused"}`, "gt", 5, "warn"},
 		"sn-claim-relay-stalled":        {`in_flight|send_failed|chain_unavailable|ledger_unavailable|bad_key|low_balance`, "gt", 0, "warn"},
