@@ -501,6 +501,22 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		}
 		observed = append(observed, rrset)
 	}
+	// Only a --country run publishes the multi answer (the owner's step,
+	// 2026-12-07: after connect's address shuffle ships). Until the zone holds
+	// a set of the multi answer's name, any other run (a full sync for the
+	// ECH records, a --host run for a new edge) renders the domain without
+	// it: no multi answer and no split, every name's A answer as before the
+	// multi answer existed. Once the zone holds it, every run keeps it and
+	// completes the split.
+	if input.OnlyCountry == "" {
+		if multiName := route53UnpublishedMultiAnswer(domain, observed); multiName != "" {
+			desired, err = route53Desired(dnsDomainWithoutMultiAnswer(domain), input)
+			if err != nil {
+				return nil, err
+			}
+			domain.Notes = append(domain.Notes, fmt.Sprintf("%s is not in the zone: the multi answer waits for its --country run, so this run splits no name's A answer", multiName))
+		}
+	}
 	statusPath, err := dnsStatusPath(input.ServicesConfig)
 	if err != nil {
 		return nil, err
@@ -707,6 +723,45 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		domain.Notes = append(domain.Notes, fmt.Sprintf("%s: %d other changes held back, neither shown nor applied", scope, held))
 	}
 	return reconciliation, nil
+}
+
+// The name of the domain's multi answer when the zone holds none of its sets
+// (observed reads every name the derivation produces), else "": a multi answer
+// the zone holds is published, and one the domain does not derive is no
+// multi answer to publish.
+func route53UnpublishedMultiAnswer(domain *dnsDomain, observed []*route53Rrset) string {
+	for _, name := range domain.Names {
+		if name.Kind != dnsMultiAnswer {
+			continue
+		}
+		for _, rrset := range observed {
+			if rrset.Name == name.Name {
+				return ""
+			}
+		}
+		return name.Name
+	}
+	return ""
+}
+
+// The domain as a run renders it before its multi answer is published: the
+// names without the multi answer, and each split name with the one A answer
+// of its target. The domain itself is left as derived.
+func dnsDomainWithoutMultiAnswer(domain *dnsDomain) *dnsDomain {
+	names := []*dnsName{}
+	for _, name := range domain.Names {
+		if name.Kind == dnsMultiAnswer {
+			continue
+		}
+		if 0 < len(name.MultiAnswerCountries) {
+			unsplit := *name
+			unsplit.MultiAnswerCountries = nil
+			unsplit.MultiAnswerTarget = ""
+			name = &unsplit
+		}
+		names = append(names, name)
+	}
+	return &dnsDomain{Domain: domain.Domain, Registrar: domain.Registrar, Primary: domain.Primary, Names: names}
 }
 
 // The change batch that undoes a --country run's changes at the names it

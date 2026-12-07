@@ -576,7 +576,20 @@ func TestDnsCountryRunChangesOnlyTheCountrysAnswer(t *testing.T) {
 		}
 	}
 	notes := strings.Join(com.Notes, "\n")
-	held := len(full) - len(planned)
+	// what the country run holds: the full sync's changes that are not its
+	// own. A full sync before the multi answer is published leaves the RU
+	// answer to this run, so its changes at the split names' A sets are not
+	// this run's to hold either.
+	held := 0
+	for _, change := range full {
+		atSplitName := false
+		for _, name := range dnsMultiAnswerSplitNames {
+			atSplitName = atSplitName || strings.HasPrefix(change.What, "A "+name+" ")
+		}
+		if !atSplitName && !slices.Contains(plan, change.String()) {
+			held++
+		}
+	}
 	if held <= 0 || !strings.Contains(notes, fmt.Sprintf("--country=RU: %d other changes held back", held)) {
 		t.Errorf("held %d; notes:\n%s", held, notes)
 	}
@@ -869,6 +882,79 @@ func TestDnsCountryRunSplitsOnlyNamesThatAnswerTheLbSetToday(t *testing.T) {
 	}
 	if !reflect.DeepEqual(traded, map[string]bool{"api.example.com": true, "*.connect.example.com": true}) {
 		t.Errorf("traded %v, want the api name and the wildcard alone", traded)
+	}
+}
+
+// Only a --country run publishes the multi answer (the owner's step, after
+// connect's address shuffle ships). Before it, a full sync (as for the ECH
+// records) plans exactly what a run without the multi answer plans, with a
+// note, and a --host run makes no multi member for its host. After it, a full
+// sync keeps the RU answer: it removes and rewrites none of its sets.
+func TestDnsFullRunLeavesTheMultiAnswerToItsCountryRun(t *testing.T) {
+	input, com := newDnsMultiAnswerTestInput(t, []string{"RU"})
+	env := input.Env
+	multiName := env + "-lb-multi.example.com"
+	statusPath, err := dnsStatusPath(input.ServicesConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeLines := func(changes []dnsChange) []string {
+		lines := []string{}
+		for _, change := range changes {
+			lines = append(lines, change.String())
+		}
+		sort.Strings(lines)
+		return lines
+	}
+	unpublishedNote := multiName + " is not in the zone: the multi answer waits for its --country run, so this run splits no name's A answer"
+
+	plainInput, plainCom := newDnsMultiAnswerTestInput(t, nil)
+	plain, err := (&route53Provider{api: newExactRoute53InMainShape(statusPath, env), ctx: context.Background()}).Plan(plainCom, plainInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := newExactRoute53InMainShape(statusPath, env)
+	provider := &route53Provider{api: fake, ctx: context.Background()}
+	full, err := provider.Plan(com, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(changeLines(full), changeLines(plain)) {
+		t.Errorf("a full sync before the country run plans\n%s\nwant what a run without the multi answer plans\n%s", strings.Join(changeLines(full), "\n"), strings.Join(changeLines(plain), "\n"))
+	}
+	if notes := strings.Join(com.Notes, "\n"); !strings.Contains(notes, unpublishedNote) {
+		t.Errorf("notes lack %q:\n%s", unpublishedNote, notes)
+	}
+
+	hostInput, hostCom := newDnsMultiAnswerTestInput(t, []string{"RU"})
+	hostInput.OnlyHost = "edge-3"
+	hostPlanned, err := provider.Plan(hostCom, hostInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range hostPlanned {
+		if strings.HasPrefix(change.What, "A "+multiName+" ") || strings.Contains(change.What, " geo=") {
+			t.Errorf("a --host run before the country run changes %s", change)
+		}
+	}
+
+	countryInput, countryCom := newDnsMultiAnswerTestInput(t, []string{"RU"})
+	countryInput.OnlyCountry = "RU"
+	if _, err := provider.Apply(countryCom, countryInput); err != nil {
+		t.Fatal(err)
+	}
+	afterInput, afterCom := newDnsMultiAnswerTestInput(t, []string{"RU"})
+	after, err := provider.Plan(afterCom, afterInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range after {
+		if change.Op != "+" && (strings.HasPrefix(change.What, "A "+multiName+" ") || strings.Contains(change.What, " geo=")) {
+			t.Errorf("a full sync after the country run changes the RU answer: %s", change)
+		}
+	}
+	if notes := strings.Join(afterCom.Notes, "\n"); strings.Contains(notes, unpublishedNote) {
+		t.Errorf("a full sync after the country run still waits for it:\n%s", notes)
 	}
 }
 
