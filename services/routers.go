@@ -134,10 +134,10 @@ func validateRouters(servicesConfig *ServicesConfig) error {
 			}
 		case RouterClassLan:
 			if len(router.LanInterfaces) != 0 {
-				return fmt.Errorf("router %q is a lan router; every port but the WAN is a bridge_interfaces member", name)
+				return fmt.Errorf("router %q is a lan router; every port but the WAN is a bridge_interfaces member or its lan_port", name)
 			}
-			if len(router.BridgeInterfaces) == 0 {
-				return fmt.Errorf("router %q has no bridge_interfaces", name)
+			if router.LanPort == "" && len(router.BridgeInterfaces) == 0 {
+				return fmt.Errorf("router %q has no bridge_interfaces and no lan_port", name)
 			}
 			if err := validateRouterPublicPorts(name, router); err != nil {
 				return err
@@ -148,6 +148,18 @@ func validateRouters(servicesConfig *ServicesConfig) error {
 			}
 		}
 		seenInterfaces := map[string]bool{router.WanInterface: true}
+		if router.LanPort != "" {
+			if router.GetClass() != RouterClassLan {
+				return fmt.Errorf("router %q has a lan_port; only a lan router has one", name)
+			}
+			if !routerInterfaceNamePattern.MatchString(router.LanPort) {
+				return fmt.Errorf("router %q lan_port %q is not an interface name", name, router.LanPort)
+			}
+			if seenInterfaces[router.LanPort] {
+				return fmt.Errorf("router %q lan_port %s is its WAN interface", name, router.LanPort)
+			}
+			seenInterfaces[router.LanPort] = true
+		}
 		for _, lanInterface := range router.LanInterfaces {
 			if _, err := RouterLanPort(lanInterface); err != nil {
 				return fmt.Errorf("router %q: %w", name, err)
@@ -160,6 +172,10 @@ func validateRouters(servicesConfig *ServicesConfig) error {
 		for _, bridgeInterface := range router.BridgeInterfaces {
 			if !routerInterfaceNamePattern.MatchString(bridgeInterface) {
 				return fmt.Errorf("router %q bridge interface %q is not an interface name", name, bridgeInterface)
+			}
+			// with a lan_port the list names the router's other ports, unused
+			if router.LanPort != "" {
+				continue
 			}
 			if seenInterfaces[bridgeInterface] {
 				return fmt.Errorf("router %q lists interface %s twice", name, bridgeInterface)

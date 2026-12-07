@@ -253,11 +253,34 @@ docker systemd drop-ins on the hosts.
   not for the fleet sum. Requests over it are discarded as `rate_limited`.
   The burst applies whole on each distributor and must be at least the rate
   (Mimir's burst factor is likewise at least 1); the render fails otherwise,
-  counting Mimir's default for an omitted setting. Main sets 64000 samples/s
-  (10667/s per distributor across six) with a 1,280,000 burst, Mimir's default
+  counting Mimir's default for an omitted setting. Main sets 160000 samples/s
+  (22857/s per distributor across seven) with a 3,200,000 burst, Mimir's default
   20 s burst-to-rate proportion. The rate and the series limit take effect
   only when the children restart, so redeploy the grafana block after a
-  config push.
+  config push: the 160000 of 2026-11-30 waited for a roll, and until then each
+  distributor admitted 9143/s of the 8500-9100/s an edge pushed without its
+  two taskworkers (6600/s more at their size of 2026-12-02).
+- **Stats push limits**: a push is the whole registry of one process, so a
+  refused one is every metric of that process. The front takes a body of up
+  to 16 MiB (`statsPushSettings.MaxBodyBytes` in `grafana/push.go`, the only
+  limit on it: the routes add none), about 195,000 series in the protobuf the
+  services send, and 64 MiB of bodies at once, which bounds the memory pushes
+  take to about 700 MB. A push over the limit is answered 413 with the limit,
+  one that does not fit 503, and one mimir refuses 502. On 2026-12-03 nine of
+  ten taskworkers had no metrics for hours: their registries had grown past
+  the 4 MiB the routes then admitted, and the handler's own 8 MiB never
+  applied. The process logs the answer when its pushes start to fail and
+  every 10 minutes while they do (`[stats]push error`).
+  The front counts what it answers in its own metrics (`grafana/push_metrics.go`,
+  job `grafana`): pushes accepted and refused by job class and reason, the
+  largest body and series count by job class, and the processes that push and
+  have every push refused, by job class and block. Nothing in them names a
+  process. `alerting/stats-push.yml` warns on refusals for size or rate that go
+  on for 5 minutes and on a job class over half of the limit, pages on a process
+  that runs and has had no metrics for 10 minutes, and warns on a service block
+  whose hosts stop reporting `urnetwork_build_info`. A refusal in the front's log
+  is `Stats push refused` when it is the front's own and `Stats push rejected`
+  when it is mimir's; the monitor reads the second in a fixed schema.
 - **Retention and storage caps**: `loki.retention` in grafana.yml (default
   744h = 31 days) is enforced by the loki compactor, and
   `mimir.retention` (default 2160h) by the mimir compactor — retention is

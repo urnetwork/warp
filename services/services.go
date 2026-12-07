@@ -206,6 +206,14 @@ type RouterConfig struct {
 	// the ports bridged into the management bridge (a lan router's lan; on
 	// a gateway the management port, eth2 by convention)
 	BridgeInterfaces []string `yaml:"bridge_interfaces,omitempty"`
+	// lan class only: the single port that carries the router's lan when it
+	// is not bridged, i.e. the hosts are on a hardware switch behind it and
+	// the router bridges no host-to-host traffic. It wins over
+	// bridge_interfaces, which stays listed: it names the router's other
+	// ports, which stay in the configuration unused (EdgeOS does not delete a
+	// physical port), and a warpctl that predates lan_port renders the bridge
+	// from it.
+	LanPort string `yaml:"lan_port,omitempty"`
 	// overrides the 192.168.nm.1/24 management bridge address. A gateway has
 	// no router id and a router whose m is a letter has no decimal one, so
 	// their management bridges need it: by convention gateway k uses
@@ -785,7 +793,13 @@ type ServiceConfig struct {
 	// block, e.g. a GOMAXPROCS a/b on one block (`g4: {cores: 10}`). A block
 	// without an entry keeps every service setting. See BlockOverride.
 	BlockOverrides map[string]*BlockOverride `yaml:"block_overrides,omitempty"`
-	RateLimit      *RateLimit                `yaml:"rate_limit,omitempty"`
+	// settings of single hosts that replace the service's own, keyed by the
+	// host as `hosts` lists it, e.g. a host-pinned service placed beside one
+	// lb interface of an edge with more memory there
+	// (`edge-7.example.com: {interface: eno2np1, memory_limit: 28GiB}`). A host
+	// without an entry keeps every service setting. See HostOverride.
+	HostOverrides map[string]*HostOverride `yaml:"host_overrides,omitempty"`
+	RateLimit     *RateLimit               `yaml:"rate_limit,omitempty"`
 	// exact routes of the service that the lb limits with a per-address
 	// zone of their own instead of its interface's shared `rate_limit`.
 	// See RouteRateLimit.
@@ -827,6 +841,90 @@ func (self *ServiceConfig) GetBlockCores(block string) int {
 		return blockOverride.Cores
 	}
 	return self.Cores
+}
+
+// One host's replacements for its service's settings (server
+// proxy/UNIFYPROXY.md). A setting the entry leaves unset keeps the service's
+// value. As with block overrides, warpctl applies them when it generates the
+// host's units, and an entry must set at least one setting.
+type HostOverride struct {
+	// the lb interface of the host the service's units sit behind, beside
+	// the interface's front rather than behind it. On that host the service
+	// gets the units of the interface (`<service>-<interface>`), with its
+	// routing table, docker network and fwmark, exactly as on a transparent
+	// interface, and no plain units. The host's lb fronts (nginx and lb_alt)
+	// leave the service out, the router in front opens its public_ports on
+	// the interface, and the host's top level expose aliases resolve to the
+	// interface's addresses only. It must be a non-transparent lb interface
+	// of a host with no transparent interface.
+	Interface string `yaml:"interface,omitempty"`
+	// the container memory limit on this host (`--memory-limit`), in place
+	// of the service's `memory_limit`
+	MemoryLimit string `yaml:"memory_limit,omitempty"`
+	// the core limit on this host (`--core-limit`), in place of the
+	// service's `cores`. A block's override of cores still wins for that
+	// block.
+	Cores int `yaml:"cores,omitempty"`
+}
+
+// The host's override of the service's settings, or nil.
+func (self *ServiceConfig) GetHostOverride(host string) *HostOverride {
+	if self == nil {
+		return nil
+	}
+	return self.HostOverrides[host]
+}
+
+// The lb interface of the host the service's units sit beside
+// (HostOverride.Interface), or "" when the host has none for the service.
+func (self *ServiceConfig) HostInterface(host string) string {
+	if hostOverride := self.GetHostOverride(host); hostOverride != nil {
+		return hostOverride.Interface
+	}
+	return ""
+}
+
+// The memory limit of the service's containers on the host: the host's
+// override when it sets one, else the service's. 0 means no limit.
+func (self *ServiceConfig) HostMemoryLimitBytes(host string) int64 {
+	if hostOverride := self.GetHostOverride(host); hostOverride != nil && hostOverride.MemoryLimit != "" {
+		memoryLimit, err := warp.ParseByteCount(hostOverride.MemoryLimit)
+		if err != nil {
+			panic(err)
+		}
+		return memoryLimit
+	}
+	return self.MemoryLimitBytes()
+}
+
+// The core limit the block's unit carries on the host: the block's override
+// when it sets one, else the host's, else the service's cores. 0 means no
+// limit.
+func (self *ServiceConfig) GetHostBlockCores(host string, block string) int {
+	if blockOverride := self.BlockOverrides[block]; blockOverride != nil && 0 < blockOverride.Cores {
+		return blockOverride.Cores
+	}
+	if hostOverride := self.GetHostOverride(host); hostOverride != nil && 0 < hostOverride.Cores {
+		return hostOverride.Cores
+	}
+	return self.Cores
+}
+
+// The lb interface of the host that a service's host override places the
+// service beside, or "" when no service has one there. Validation keeps every
+// such override on one host to the same interface (validateHostOverrides).
+func HostBesideInterface(version *ServicesConfigVersion, host string) string {
+	if version == nil {
+		return ""
+	}
+	orderedServices := maps.Keys(version.Services)
+	sort.Strings(orderedServices)
+	for _, service := range orderedServices {
+		if interfaceName := version.Services[service].HostInterface(host); interfaceName != "" {
+			return interfaceName
+		}
+	}
+	return ""
 }
 
 // Checks a service's `block_overrides`: each names one of the service's

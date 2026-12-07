@@ -248,6 +248,59 @@ func TestMigrateRefusesProtectedDeletes(t *testing.T) {
 	}
 }
 
+// EdgeOS refuses to delete a physical port, and the whole commit fails (the
+// router 5-1 attempt of 2026-12-03), so a plan that would delete one is refused
+// before it reaches a router. A port the desired configuration lists with only
+// its own settings is fine, and so is a change below a port.
+func TestMigrateRefusesToDeleteAPhysicalPort(t *testing.T) {
+	live := mustParse(t, "interfaces {\n    ethernet eth0 {\n        description Local\n        duplex auto\n        speed auto\n    }\n    ethernet eth1 {\n        description Internet\n    }\n}\n")
+	var portErr *PhysicalPortError
+	// dropping the whole port, with or without other changes
+	desired := mustParse(t, "interfaces {\n    ethernet eth1 {\n        description Internet\n    }\n}\n")
+	if _, err := Migrate(live, desired, MigrateOptions{}); !errors.As(err, &portErr) {
+		t.Fatalf("err = %v, want a PhysicalPortError", err)
+	} else if portErr.Port != "eth0" || !strings.Contains(err.Error(), "eth0") {
+		t.Fatalf("err = %v", err)
+	}
+	// more digits are a physical port too, and the first of several is named
+	many := mustParse(t, "interfaces {\n    ethernet eth10 {\n        duplex auto\n    }\n    ethernet eth9 {\n        duplex auto\n    }\n}\n")
+	if _, err := Migrate(many, mustParse(t, "interfaces {\n    loopback lo {\n    }\n}\n"), MigrateOptions{}); !errors.As(err, &portErr) {
+		t.Fatalf("err = %v, want a PhysicalPortError", err)
+	}
+	// the same port kept, with its settings changed, passes
+	kept := mustParse(t, "interfaces {\n    ethernet eth0 {\n        duplex auto\n        speed auto\n    }\n    ethernet eth1 {\n        description Internet\n    }\n}\n")
+	migration, err := Migrate(live, kept, MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := commandStrings(migration.Commands()); !reflect.DeepEqual(got, []string{"delete interfaces ethernet eth0 description"}) {
+		t.Fatalf("commands = %v", got)
+	}
+	// a bridge, a tunnel and a vlan on a port are not physical ports
+	for _, text := range []string{
+		"interfaces {\n    bridge br0 {\n        stp false\n    }\n}\n",
+		"interfaces {\n    openvpn vtun1 {\n        config-file x\n    }\n}\n",
+		"interfaces {\n    ethernet eth1 {\n        vif 50 {\n            description x\n        }\n    }\n}\n",
+		"interfaces {\n    ethernet lan0 {\n        duplex auto\n    }\n}\n",
+		"interfaces {\n    ethernet eth {\n        duplex auto\n    }\n}\n",
+		"interfaces {\n    ethernet eth1x {\n        duplex auto\n    }\n}\n",
+	} {
+		other := mustParse(t, text)
+		base := mustParse(t, "interfaces {\n    loopback lo {\n    }\n}\n")
+		if strings.Contains(text, "vif") {
+			base = mustParse(t, "interfaces {\n    ethernet eth1 {\n    }\n}\n")
+		}
+		if _, err := Migrate(other, base, MigrateOptions{}); err != nil {
+			t.Fatalf("%q: %v", text, err)
+		}
+	}
+	// a protected interface still gets the protected error
+	var protectedErr *ProtectedPathError
+	if _, err := Migrate(live, desired, MigrateOptions{Protected: [][]string{{"interfaces", "ethernet", "eth0"}}}); !errors.As(err, &protectedErr) {
+		t.Fatalf("err = %v, want a ProtectedPathError", err)
+	}
+}
+
 // Replacing a protected interface address in one commit is allowed: the
 // delete of the old value comes with a set of a new value of the same
 // family, so the interface never loses its address. Removing an address
@@ -325,15 +378,15 @@ func TestScriptRendersAFailClosedConfigureSession(t *testing.T) {
 		`source /opt/vyatta/etc/functions/script-template || { echo "warp migration could not load script template" >&2; builtin exit 1; }`,
 		"fail() {",
 		`    echo "warp migration failed at line $1" >&2`,
-		`    eval "$(vyatta_exit_configure)"`,
+		`    "$API" teardownSession`,
 		"    builtin exit 1",
 		"}",
-		`configure || { echo "warp migration could not enter configure session" >&2; builtin exit 1; }`,
+		`warp_session_env=$("$API" getSessionEnv $$) && eval "$warp_session_env" && "$API" setupSession || { echo "warp migration could not enter configure session" >&2; builtin exit 1; }`,
 		"delete firewall name WAN_IN rule 240 || fail $LINENO",
 		"set firewall name WAN_IN rule 100 action accept || fail $LINENO",
 		"set firewall name WAN_IN rule 100 description 'warp a b lb 80' || fail $LINENO",
-		"commit || fail $LINENO",
-		"configure_exit",
+		`COMMIT_COMMENT="warpctl vyos migration" COMMIT_VIA=cli "$SBIN_PATH/my_commit" || fail $LINENO`,
+		`"$API" teardownSession`,
 		"",
 	}, "\n")
 	if script != want {

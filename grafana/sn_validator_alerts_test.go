@@ -171,7 +171,7 @@ func TestSnValidatorAlertsCoverEachFailureMode(t *testing.T) {
 		"sn-validator-weights-stale":         {"weights_age_blocks", "gt", 860, "page", "Alerting"},
 		"sn-validator-disk-low":              {"state_filesystem_available_bytes", "lt", 0.2, "warn", "OK"},
 		"sn-validator-disk-critical":         {"state_filesystem_available_bytes", "lt", 0.1, "page", "OK"},
-		"sn-validator-intents-file-large":    {"intents_file_bytes", "gt", 0.5, "warn", "OK"},
+		"sn-validator-intents-file-large":    {"intents_file_bytes", "gt", 0.51, "warn", "OK"},
 		"sn-validator-intents-file-critical": {"intents_file_bytes", "gt", 0.8, "page", "OK"},
 		"sn-validator-trails-not-completing": {"trails_completed_recent", "lt", 1, "warn", "OK"},
 	}
@@ -690,6 +690,78 @@ func TestSnValidatorSteeringSlowEvaluate(t *testing.T) {
 		},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{}, cases)
+}
+
+// Snow's live intent file, a sample a minute as health.py publishes it, as
+// runs of "share of its 64 MiB bound x samples after the first".
+func snValidatorIntentsFile(runs ...string) map[string]string {
+	const bound = 64 * 1024 * 1024
+	values := []string{}
+	for _, run := range runs {
+		share, count, _ := strings.Cut(run, "x")
+		value, err := strconv.ParseFloat(share, 64)
+		if err != nil {
+			panic(err)
+		}
+		values = append(values, fmt.Sprintf("%dx%s", int64(value*bound), count))
+	}
+	return map[string]string{
+		`urnetwork_sn_validator_intents_file_bytes{env="main",host="snow",job="node"}`:       strings.Join(values, " "),
+		`urnetwork_sn_validator_intents_file_limit_bytes{env="main",host="snow",job="node"}`: fmt.Sprintf("%dx600", bound),
+	}
+}
+
+// The validator seals its own intent history: as it begins an intent that
+// would take the live file past half the bound, it moves all but the last
+// eight history entries into a sealed segment (sn intent_history_v2.go). Only
+// a begin seals, so between begins the current intent's growth, about one
+// epoch's 80 KB (0.0012 of the bound), can carry the file just past half. The
+// warn rule said a checkpoint was needed at half the bound, where a working
+// validator seals by itself; it now fires only past 0.51, eight epochs beyond
+// the seal point, where the seal did not happen, and the page at 0.8, near
+// the cap. Snow's file reached 0.499 on 2026-11-20 and fell to 0.022 when it
+// sealed.
+func TestSnValidatorIntentsFileEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, "alerting/sn-validator.yml")["sn-validator"]
+	large := provisionedAlertRuleByUID(t, group, "sn-validator-intents-file-large")
+	evaluateAlertRuleWithPromtool(t, large, "1m", map[string]string{}, []promtoolAlertCase{
+		{
+			// the current intent's growth past half before the next begin seals
+			name:     "one epoch past the seal point, before the seal",
+			series:   snValidatorIntentsFile("0.499x60", "0.5012x72", "0.022x120"),
+			evalTime: "130m",
+		},
+		{
+			name:     "after the seal",
+			series:   snValidatorIntentsFile("0.499x60", "0.5012x72", "0.022x120"),
+			evalTime: "4h",
+		},
+		{
+			name:     "just under 0.51",
+			series:   snValidatorIntentsFile("0.499x60", "0.509x120"),
+			evalTime: "170m",
+		},
+		{
+			name:     "just past 0.51 for 15 minutes: the seal did not happen",
+			series:   snValidatorIntentsFile("0.499x60", "0.511x120"),
+			evalTime: "170m",
+			fires:    true,
+		},
+	})
+	critical := provisionedAlertRuleByUID(t, group, "sn-validator-intents-file-critical")
+	evaluateAlertRuleWithPromtool(t, critical, "1m", map[string]string{}, []promtoolAlertCase{
+		{
+			name:     "past the seal point, just under 0.8",
+			series:   snValidatorIntentsFile("0.6x60", "0.799x120"),
+			evalTime: "170m",
+		},
+		{
+			name:     "past 0.8 for 15 minutes, near the cap",
+			series:   snValidatorIntentsFile("0.6x60", "0.801x120"),
+			evalTime: "170m",
+			fires:    true,
+		},
+	})
 }
 
 // Snow's validator health gauges reached Mimir with job sn-validator, and the

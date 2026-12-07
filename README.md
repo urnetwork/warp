@@ -193,6 +193,24 @@ versions:
             # block_overrides:
             #     g4:
             #         cores: 10
+            # settings that replace the service's own on one host, keyed by the
+            # host as `hosts` lists it, so a host-pinned service needs a hosts
+            # list. `interface` places the service beside one front of the
+            # host rather than behind it: the service gets that interface's
+            # units (`<service>-<interface>`, with the interface's routing
+            # table, docker network and fwmark, as on a transparent interface)
+            # and no plain units there, no front of the host (nginx or lb_alt)
+            # proxies it, the router in front opens its public_ports on the
+            # interface, and the host's expose aliases resolve to the
+            # interface's addresses. A host-pinned service with public_ports
+            # on a host whose lb interfaces all run a front must name one.
+            # `memory_limit` and `cores` replace the service's on that host; a
+            # block override's cores still win for its block.
+            # host_overrides:
+            #     ex-us-tst-1-edge-0.primary.example:
+            #         interface: en0
+            #         memory_limit: 28GiB
+            #         cores: 8
 
 ```
 
@@ -437,8 +455,10 @@ nat is IPv4-only, so these are. A rewrite of a port that is served on the
 interface, or two rewrites of one public port, is refused.
 
 A lan router (`class: lan`) bridges every port but the WAN into the
-regional lan `192.168.nm.0/24`, advertises `<prefix>:nm00::/64` on the
-bridge with itself as the resolver on both families, and pins the hosts by
+regional lan `192.168.nm.0/24`, or carries the lan on one port behind a
+hardware switch when `lan_port` names it (no bridge, the same addresses and
+adverts), advertises `<prefix>:nm00::/64` on it with itself as the resolver
+on both families, and pins the hosts by
 dhcp to the `lan_hosts` block of `config/<env>/settings.yml` (host name to
 `ip` and `mac`; every `routes` address of the per host settings that lies
 in the lan must agree with it). `run-routers.sh --update-settings` seeds

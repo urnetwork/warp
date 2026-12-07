@@ -306,7 +306,11 @@ func (self *VyosGenerator) publicRules(attachment *vyosAttachment) (ipv4Rules []
 				}
 			}
 		}
-		if !attachment.lbBlock.Transparent || !serviceConfig.IncludesHost(host) {
+		// a host-pinned service publishes its own ports on a transparent
+		// interface, or on the interface its host override places it beside
+		// (host_overrides), next to that interface's front
+		besideHere := serviceConfig.HostInterface(host) == attachment.interfaceName
+		if !(attachment.lbBlock.Transparent || besideHere) || !serviceConfig.IncludesHost(host) {
 			continue
 		}
 		for _, port := range serviceConfig.AllExternalPorts()["udp"] {
@@ -724,7 +728,8 @@ func (self *VyosGenerator) generateGateway(router string, routerConfig *services
 	blocks.SetLeaf("max-age", "20")
 	blocks.Child("ip").SetLeaf("enable-proxy-arp")
 	blocks.SetLeaf("priority", "32768")
-	blocks.SetLeaf("promiscuous", "enable")
+	// not promiscuous: see vyosBridge
+	blocks.SetLeaf("promiscuous", "disable")
 	blocks.SetLeaf("stp", "false")
 	for _, port := range routerConfig.BlockInterfaces {
 		ethernet := interfaces.Tag("ethernet", port)
@@ -747,7 +752,8 @@ func (self *VyosGenerator) generateGateway(router string, routerConfig *services
 		management.SetLeaf("hello-time", "2")
 		management.SetLeaf("max-age", "20")
 		management.SetLeaf("priority", "32768")
-		management.SetLeaf("promiscuous", "enable")
+		// not promiscuous: see vyosBridge
+		management.SetLeaf("promiscuous", "disable")
 		management.SetLeaf("stp", "false")
 		for _, port := range routerConfig.BridgeInterfaces {
 			ethernet := interfaces.Tag("ethernet", port)
@@ -866,7 +872,7 @@ func (self *VyosGenerator) generateEdge(router string, routerConfig *services.Ro
 	// service
 	service := root.Child("service")
 	vyosDhcp(service, addresses.lanIpv4, nil)
-	vyosCommonServices(service, routerConfig)
+	vyosCommonServices(service, routerConfig, "br0")
 	nat := service.Child("nat")
 	vyosMasquerade(nat, routerConfig, addresses, !routerConfig.MasqueradeWanBlock)
 
@@ -921,7 +927,7 @@ func (self *VyosGenerator) generateGatewayEdge(router string, routerConfig *serv
 
 	service := root.Child("service")
 	vyosDhcp(service, addresses.lanIpv4, nil)
-	vyosCommonServices(service, routerConfig)
+	vyosCommonServices(service, routerConfig, "br0")
 	nat := service.Child("nat")
 	vyosMasquerade(nat, routerConfig, addresses, !routerConfig.MasqueradeWanBlock)
 
@@ -1102,8 +1108,10 @@ func (self *VyosGenerator) renderAttachments(router string, routerConfig *servic
 	return nil
 }
 
-// generateLan renders a lan router: every port but the WAN bridged into
-// the regional lan, the hosts pinned by dhcp to the addresses of
+// generateLan renders a lan router: the WAN port, and the lan on either the
+// br0 bridge of bridge_interfaces (every port but the WAN) or, with lan_port,
+// that port alone: the hosts then are on a hardware switch behind it. The
+// hosts are pinned by dhcp to the addresses of
 // config/<env>/settings.yml lan_hosts, the lan masqueraded, and the
 // declared public ports forwarded to lan hosts. Nothing from the WAN block
 // is admitted into the lan on its own: a private lan has no "allow local".
@@ -1128,9 +1136,17 @@ func (self *VyosGenerator) generateLan(router string, routerConfig *services.Rou
 
 	// interfaces
 	interfaces := root.Child("interfaces")
-	bridge := vyosBridge(interfaces, routerConfig, addresses.lanIpv4.String(), netip.PrefixFrom(bridgeAddress6, 64).String())
+	lanAddresses := []string{addresses.lanIpv4.String(), netip.PrefixFrom(bridgeAddress6, 64).String()}
+	lanInterface := "br0"
+	var lanNode *vyos.Node
+	if routerConfig.LanPort == "" {
+		lanNode = vyosBridge(interfaces, routerConfig, lanAddresses...)
+	} else {
+		lanInterface = routerConfig.LanPort
+		lanNode = vyosLanPort(interfaces, routerConfig, lanAddresses...)
+	}
 	// the hosts resolve through the router, on both families
-	vyosRouterAdvert(bridge, bridgeIpv6, []string{bridgeAddress6.String()})
+	vyosRouterAdvert(lanNode, bridgeIpv6, []string{bridgeAddress6.String()})
 	vyosWanInterface(interfaces, routerConfig, addresses, false)
 	interfaces.Tag("loopback", "lo")
 	interfaces.Tag("openvpn", "vtun1").SetLeaf("config-file", routerConfig.GetManagementVpnConfigFile())
@@ -1140,7 +1156,7 @@ func (self *VyosGenerator) generateLan(router string, routerConfig *services.Rou
 	// service
 	service := root.Child("service")
 	vyosDhcp(service, addresses.lanIpv4, lanHosts)
-	vyosCommonServices(service, routerConfig)
+	vyosCommonServices(service, routerConfig, lanInterface)
 	nat := service.Child("nat")
 	ruleNumber := vyosHostRuleStart
 	publicPorts := maps.Keys(routerConfig.PublicPorts)
@@ -1288,7 +1304,16 @@ func vyosBridge(interfaces *vyos.Node, routerConfig *services.RouterConfig, brid
 	bridge.SetLeaf("hello-time", "2")
 	bridge.SetLeaf("max-age", "20")
 	bridge.SetLeaf("priority", "32768")
-	bridge.SetLeaf("promiscuous", "enable")
+	// Never promiscuous. A promiscuous Linux bridge hands every frame it
+	// forwards up its own receive path as well (br_handle_frame_finish sets
+	// local_rcv for every frame), so every bridged packet is also cloned and
+	// run through the bridge netfilter hooks before IP drops it. Nothing here
+	// needs it: routed and proxy-arped traffic is addressed to the bridge,
+	// and broadcasts reach it anyway. On by-us-fmt-5-1, whose bridge carries
+	// the whole LAN (~2.3M pps), enabling it took the bridge's local receive
+	// path from ~27k to ~2.3M pps and dropped 10-30% of LAN packets
+	// (2026-11-30); its hand config had it disabled.
+	bridge.SetLeaf("promiscuous", "disable")
 	bridge.SetLeaf("stp", "false")
 	for _, bridgeInterface := range routerConfig.BridgeInterfaces {
 		ethernet := interfaces.Tag("ethernet", bridgeInterface)
@@ -1298,6 +1323,29 @@ func vyosBridge(interfaces *vyos.Node, routerConfig *services.RouterConfig, brid
 		ethernet.SetLeaf("speed", "auto")
 	}
 	return bridge
+}
+
+// vyosLanPort renders the lan on one port: the hosts are on a hardware switch
+// behind it, so nothing is bridged in software. The router's other ports, the
+// rest of bridge_interfaces, stay in the configuration, unused. EdgeOS does not
+// delete a physical port ("Interface 'eth6' can not be deleted"), so a
+// configuration that left them out would make the migration delete them, and the
+// whole commit would fail (2026-12-03).
+func vyosLanPort(interfaces *vyos.Node, routerConfig *services.RouterConfig, addresses ...string) *vyos.Node {
+	ethernet := interfaces.Tag("ethernet", routerConfig.LanPort)
+	ethernet.SetLeaf("address", addresses...)
+	ethernet.SetLeaf("description", "Local LAN")
+	ethernet.SetLeaf("duplex", "auto")
+	ethernet.SetLeaf("speed", "auto")
+	for _, port := range routerConfig.BridgeInterfaces {
+		if port == routerConfig.LanPort || port == routerConfig.WanInterface {
+			continue
+		}
+		unused := interfaces.Tag("ethernet", port)
+		unused.SetLeaf("duplex", "auto")
+		unused.SetLeaf("speed", "auto")
+	}
+	return ethernet
 }
 
 // vyosWanInterface renders the WAN port with its firewall; proxyArp lets
@@ -1387,12 +1435,13 @@ func vyosDhcp(service *vyos.Node, lanIpv4 netip.Prefix, staticMappings map[strin
 	dhcp.SetLeaf("use-dnsmasq", "disable")
 }
 
-// vyosCommonServices renders the resolver, the gui, ssh and uisp.
-func vyosCommonServices(service *vyos.Node, routerConfig *services.RouterConfig) {
+// vyosCommonServices renders the resolver, the gui, ssh and uisp. The resolver
+// listens on the interface that carries the lan or the management bridge.
+func vyosCommonServices(service *vyos.Node, routerConfig *services.RouterConfig, listenOn string) {
 	forwarding := service.Child("dns").Child("forwarding")
 	forwarding.SetLeaf("cache-size", "10000")
 	forwarding.SetLeaf("force-public-dns-boost")
-	forwarding.SetLeaf("listen-on", "br0")
+	forwarding.SetLeaf("listen-on", listenOn)
 	gui := service.Child("gui")
 	gui.SetLeaf("http-port", "80")
 	gui.SetLeaf("https-port", "443")

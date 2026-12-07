@@ -25,6 +25,7 @@ type route53Api interface {
 	CreateHealthCheck(ctx context.Context, params *route53.CreateHealthCheckInput, optFns ...func(*route53.Options)) (*route53.CreateHealthCheckOutput, error)
 	DeleteHealthCheck(ctx context.Context, params *route53.DeleteHealthCheckInput, optFns ...func(*route53.Options)) (*route53.DeleteHealthCheckOutput, error)
 	ChangeTagsForResource(ctx context.Context, params *route53.ChangeTagsForResourceInput, optFns ...func(*route53.Options)) (*route53.ChangeTagsForResourceOutput, error)
+	GetChange(ctx context.Context, params *route53.GetChangeInput, optFns ...func(*route53.Options)) (*route53.GetChangeOutput, error)
 }
 
 // route53Provider reconciles a route53 hosted zone.
@@ -51,6 +52,11 @@ const (
 	route53OwnerTag = "warp"
 	// route53 accepts up to 1000 changes per batch; stay well below
 	route53ChangeBatchSize = 200
+	// between change passes, how often and how long to wait for a pass's
+	// changes to be INSYNC before the next pass references them
+	route53InsyncMinDelay = 5 * time.Second
+	route53InsyncMaxDelay = 30 * time.Second
+	route53InsyncTimeout  = 5 * time.Minute
 )
 
 // route53Rrset is a desired or observed record set in normalized form.
@@ -288,6 +294,9 @@ type route53Reconciliation struct {
 	reuseChecks map[string]string
 	upserts     []*route53Rrset
 	deletes     []*route53Rrset
+	// the name|type pairs that hold a set before the changes and still do
+	// after the deletes: an alias to one of them is valid in any batch
+	kept map[string]bool
 	// health checks of ours no desired set references once the changes apply
 	deleteChecks []*route53HealthCheck
 	changes      []dnsChange
@@ -399,16 +408,35 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: rrset.String()})
 		}
 	}
+	// with --host, the names and members whose A set the derivation still
+	// produces: their AAAA sets, gone from the derivation, are the deletes
+	// the run may make (an interface whose ipv6 was dropped)
+	desiredA := map[string]bool{}
+	for _, rrset := range desired {
+		if rrset.Type == "A" {
+			desiredA[rrset.Name+"|"+rrset.SetId] = true
+		}
+	}
 	for _, rrset := range observed {
 		if _, ok := desiredByKey[rrset.key()]; ok {
 			continue
 		}
-		if input.OnlyHost != "" {
+		if input.OnlyHost != "" && !(input.selectsRoute53(rrset) && rrset.Type == "AAAA" && desiredA[rrset.Name+"|"+rrset.SetId]) {
 			held++
 			continue
 		}
 		reconciliation.deletes = append(reconciliation.deletes, rrset)
 		reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "-", What: rrset.String()})
+	}
+	deleted := map[string]bool{}
+	for _, rrset := range reconciliation.deletes {
+		deleted[rrset.key()] = true
+	}
+	reconciliation.kept = map[string]bool{}
+	for _, rrset := range observed {
+		if !deleted[rrset.key()] {
+			reconciliation.kept[rrset.Name+"|"+rrset.Type] = true
+		}
 	}
 	for _, check := range checks {
 		if check.Ours && !(check.Reusable && neededChecks[check.Config.key()]) {
@@ -490,23 +518,36 @@ func (self *route53Provider) Apply(domain *dnsDomain, input dnsPlanInput) ([]dns
 			return nil, fmt.Errorf("route53 tag health check %s: %w", id, err)
 		}
 	}
-	changes := []types.Change{}
-	for _, rrset := range reconciliation.deletes {
-		changes = append(changes, types.Change{Action: types.ChangeActionDelete, ResourceRecordSet: route53RecordSet(rrset, reconciliation.zoneId, reconciliation.reuseChecks)})
+	// route53 refuses an alias to a record the same batch creates ("Tried
+	// to create an alias that targets ... but that target was not found":
+	// the first `--host` publish of an edge's proxy names, whose wildcard
+	// aliases the new name, 2026-11-30). The changes go in passes: the
+	// deletes, aliases first, and every set but an alias to a target this
+	// run creates; then, once the pass is INSYNC, the aliases to the
+	// targets it created, and so on. With no such alias, one pass, as
+	// before.
+	passes := route53UpsertPasses(reconciliation.upserts, reconciliation.kept)
+	if len(passes) == 0 {
+		passes = [][]*route53Rrset{nil}
 	}
-	for _, rrset := range reconciliation.upserts {
-		changes = append(changes, types.Change{Action: types.ChangeActionUpsert, ResourceRecordSet: route53RecordSet(rrset, reconciliation.zoneId, reconciliation.reuseChecks)})
-	}
-	for start := 0; start < len(changes); start += route53ChangeBatchSize {
-		end := start + route53ChangeBatchSize
-		if len(changes) < end {
-			end = len(changes)
+	for i, pass := range passes {
+		changes := []types.Change{}
+		if i == 0 {
+			for _, rrset := range route53DeleteOrder(reconciliation.deletes) {
+				changes = append(changes, types.Change{Action: types.ChangeActionDelete, ResourceRecordSet: route53RecordSet(rrset, reconciliation.zoneId, reconciliation.reuseChecks)})
+			}
 		}
-		if _, err := self.api.ChangeResourceRecordSets(self.ctx, &route53.ChangeResourceRecordSetsInput{
-			HostedZoneId: aws.String(reconciliation.zoneId),
-			ChangeBatch:  &types.ChangeBatch{Comment: aws.String("warpctl dns sync " + input.Env), Changes: changes[start:end]},
-		}); err != nil {
-			return nil, fmt.Errorf("route53 change record sets: %w", err)
+		for _, rrset := range pass {
+			changes = append(changes, types.Change{Action: types.ChangeActionUpsert, ResourceRecordSet: route53RecordSet(rrset, reconciliation.zoneId, reconciliation.reuseChecks)})
+		}
+		changeIds, err := self.changeRecordSets(reconciliation.zoneId, input.Env, changes)
+		if err != nil {
+			return nil, err
+		}
+		if i < len(passes)-1 {
+			if err := self.waitInsync(changeIds); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, check := range reconciliation.deleteChecks {
@@ -522,6 +563,100 @@ func (self *route53Provider) Apply(domain *dnsDomain, input dnsPlanInput) ([]dns
 		}
 	}
 	return reconciliation.changes, nil
+}
+
+// changeRecordSets sends the changes in batches of route53ChangeBatchSize, in
+// order, and returns the change ids route53 gave the batches.
+func (self *route53Provider) changeRecordSets(zoneId string, env string, changes []types.Change) ([]string, error) {
+	changeIds := []string{}
+	for start := 0; start < len(changes); start += route53ChangeBatchSize {
+		end := start + route53ChangeBatchSize
+		if len(changes) < end {
+			end = len(changes)
+		}
+		out, err := self.api.ChangeResourceRecordSets(self.ctx, &route53.ChangeResourceRecordSetsInput{
+			HostedZoneId: aws.String(zoneId),
+			ChangeBatch:  &types.ChangeBatch{Comment: aws.String("warpctl dns sync " + env), Changes: changes[start:end]},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("route53 change record sets: %w", err)
+		}
+		if out != nil && out.ChangeInfo != nil && out.ChangeInfo.Id != nil {
+			changeIds = append(changeIds, aws.ToString(out.ChangeInfo.Id))
+		}
+	}
+	return changeIds, nil
+}
+
+// waitInsync waits until route53 reports every change INSYNC, for at most
+// route53InsyncTimeout in all.
+func (self *route53Provider) waitInsync(changeIds []string) error {
+	waiter := route53.NewResourceRecordSetsChangedWaiter(self.api, func(o *route53.ResourceRecordSetsChangedWaiterOptions) {
+		o.MinDelay = route53InsyncMinDelay
+		o.MaxDelay = route53InsyncMaxDelay
+	})
+	deadline := time.Now().Add(route53InsyncTimeout)
+	for _, changeId := range changeIds {
+		if err := waiter.Wait(self.ctx, &route53.GetChangeInput{Id: aws.String(changeId)}, time.Until(deadline)); err != nil {
+			return fmt.Errorf("route53 change %s not INSYNC: %w", changeId, err)
+		}
+	}
+	return nil
+}
+
+// route53UpsertPasses orders the upserts into passes route53 accepts: an
+// alias to a target (name and type) that is not kept (see
+// route53Reconciliation) and that this run writes goes in the pass after the
+// last one that writes the target. Every other set goes in the first pass,
+// and a chain of new aliases takes one pass per link. Aliases that only
+// target each other (a cycle, which the derivation never produces) go
+// together in a last pass, for route53 to judge.
+func route53UpsertPasses(upserts []*route53Rrset, kept map[string]bool) [][]*route53Rrset {
+	unwritten := map[string]int{}
+	for _, rrset := range upserts {
+		unwritten[rrset.Name+"|"+rrset.Type]++
+	}
+	passes := [][]*route53Rrset{}
+	pending := upserts
+	for len(pending) > 0 {
+		pass := []*route53Rrset{}
+		rest := []*route53Rrset{}
+		for _, rrset := range pending {
+			target := rrset.AliasTarget + "|" + rrset.Type
+			if rrset.AliasTarget != "" && !kept[target] && 0 < unwritten[target] {
+				rest = append(rest, rrset)
+			} else {
+				pass = append(pass, rrset)
+			}
+		}
+		if len(pass) == 0 {
+			pass, rest = rest, nil
+		}
+		for _, rrset := range pass {
+			unwritten[rrset.Name+"|"+rrset.Type]--
+		}
+		passes = append(passes, pass)
+		pending = rest
+	}
+	return passes
+}
+
+// route53DeleteOrder puts alias deletes before the others, keeping their
+// order, so a delete split across batches never removes an alias's target
+// before the alias.
+func route53DeleteOrder(deletes []*route53Rrset) []*route53Rrset {
+	ordered := []*route53Rrset{}
+	for _, rrset := range deletes {
+		if rrset.AliasTarget != "" {
+			ordered = append(ordered, rrset)
+		}
+	}
+	for _, rrset := range deletes {
+		if rrset.AliasTarget == "" {
+			ordered = append(ordered, rrset)
+		}
+	}
+	return ordered
 }
 
 // route53RecordSet renders a normalized set for a change batch.

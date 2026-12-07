@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -256,7 +257,7 @@ func TestStatsPushRejectionDiagnosticIsBoundedAndPrivate(t *testing.T) {
 	warp.Err = log.New(&diagnostic, "", 0)
 	t.Cleanup(func() { warp.Err = previousLogger })
 
-	handler := &statsPushHandler{mimirPushUrl: mimir.URL, httpClient: mimir.Client()}
+	handler := newTestStatsPushHandler(t, mimir.URL, mimir.Client())
 	exposition := fmt.Sprintf(`# TYPE redis_commands_latencies_usec gauge
 redis_commands_latencies_usec{command="fixture"} 1
 # TYPE %s gauge
@@ -296,6 +297,18 @@ redis_commands_latencies_usec{command="fixture"} 1
 			t.Errorf("diagnostic leaked %q: %q", forbidden, logged)
 		}
 	}
+}
+
+// A stats push handler that forwards to mimirUrl with httpClient.
+func newTestStatsPushHandler(t *testing.T, mimirUrl string, httpClient *http.Client) *statsPushHandler {
+	t.Helper()
+	parsedUrl, err := url.Parse(mimirUrl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newStatsPushHandler(parsedUrl)
+	handler.httpClient = httpClient
+	return handler
 }
 
 // operator-proxy is retired (taskworker runs the egress prober now), so its job
@@ -339,12 +352,9 @@ func TestStatsPushRejectionTruncatedOrFailedBodyCannotClaimTypedReason(t *testin
 		var diagnostic bytes.Buffer
 		previousLogger := warp.Err
 		warp.Err = log.New(&diagnostic, "", 0)
-		handler := &statsPushHandler{
-			mimirPushUrl: "http://mimir.example.test/api/v1/push",
-			httpClient: &http.Client{Transport: statsPushRoundTripperFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(test.body)}, nil
-			})},
-		}
+		handler := newTestStatsPushHandler(t, "http://mimir.example.test", &http.Client{Transport: statsPushRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(test.body)}, nil
+		})})
 		request := httptest.NewRequest(http.MethodPost, "/metrics/job/api", strings.NewReader("# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 1\n"))
 		request.Header.Set("Content-Type", "text/plain")
 		response := httptest.NewRecorder()
@@ -370,7 +380,7 @@ func TestSuccessfulStatsPushEmitsNoRejectionDiagnostic(t *testing.T) {
 	warp.Err = log.New(&diagnostic, "", 0)
 	t.Cleanup(func() { warp.Err = previousLogger })
 
-	handler := &statsPushHandler{mimirPushUrl: mimir.URL, httpClient: mimir.Client()}
+	handler := newTestStatsPushHandler(t, mimir.URL, mimir.Client())
 	request := httptest.NewRequest(
 		http.MethodPost,
 		"/metrics/job/api",
