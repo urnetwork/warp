@@ -15,6 +15,9 @@ import (
 // warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--cloudflare-token-file=<path>]
 //
 // plan prints the records each registrar would change; sync applies them.
+// Both read the vault's ech/ech.yml for the HTTPS records of the dns
+// ech_names (dns_ech.go), so run them after each ECH publish has reached
+// every connect block (server connect/ECH.md §8).
 // --host limits both to one host's records in the route53 zones (its
 // interface records, its lb set members and their health checks), so a new
 // edge can be published while other changes wait for review. It deletes
@@ -60,7 +63,11 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 	}
 
 	servicesConfig := getServicesConfig(env)
-	input := dnsPlanInput{Env: env, EnvAliases: envAliases, ServicesConfig: servicesConfig, OnlyHost: onlyHost}
+	echConfigList, err := dnsEchConfigList(getWarpState().warpSettings.RequireVaultHome(), env)
+	if err != nil {
+		return err
+	}
+	input := dnsPlanInput{Env: env, EnvAliases: envAliases, ServicesConfig: servicesConfig, OnlyHost: onlyHost, EchConfigList: echConfigList}
 	domains, err := dnsDerive(input)
 	if err != nil {
 		return err
@@ -165,6 +172,15 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 
 // dnsNameSummary is one line per derived name for the plan.
 func dnsNameSummary(name *dnsName) string {
+	summary := dnsAddressSummary(name)
+	if name.Ech != "" {
+		summary += ", HTTPS with the advertised ech configs"
+	}
+	return summary
+}
+
+// The address records of a derived name, for its plan line.
+func dnsAddressSummary(name *dnsName) string {
 	families := []string{}
 	if name.HasIpv4 {
 		families = append(families, "A")
