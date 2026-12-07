@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -153,8 +154,89 @@ func route53Desired(domain *dnsDomain, input dnsPlanInput) ([]*route53Rrset, err
 				rrsets = append(rrsets, &route53Rrset{Name: name.Name, Type: "AAAA", AliasTarget: name.Target})
 			}
 		}
+		if name.Ech != "" {
+			rrsets = append(rrsets, &route53Rrset{Name: name.Name, Type: route53TypeHttps, Ttl: ttl, Values: []string{route53HttpsEchValue(name.Ech)}})
+		}
 	}
 	return rrsets, nil
+}
+
+// The record type of the ECH configs' record (dns ech_names).
+const route53TypeHttps = string(types.RRTypeHttps)
+
+// The value of an HTTPS record that publishes configList, the standard
+// base64 of an ECHConfigList, for the record's own name: service mode, at
+// priority 1, with the owner name as target (RFC 9460 §2.5.2) and the ech
+// parameter alone, as the record a browser reads ECH from.
+func route53HttpsEchValue(configList string) string {
+	return route53NormalizeHttpsValue(fmt.Sprintf(`1 . ech="%s"`, configList))
+}
+
+// The SvcParamKeys of RFC 9460 §14.3.2 in key order, which presentation
+// may list in any order.
+var route53HttpsParamKeys = []string{"mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint", "dohpath", "ohttp"}
+
+// An HTTPS record value in one spelling: the priority as a number, the
+// target lowercase with its trailing dot, and the parameters in key order
+// with every value quoted. Route 53 may return a value it was given in
+// another spelling, quoted or not, so an observed value is compared in this
+// form, and a record already right is never rewritten. A value it can't
+// read is returned as it was, so it differs from every desired one.
+func route53NormalizeHttpsValue(value string) string {
+	fields := []string{}
+	field := strings.Builder{}
+	quoted := false
+	for _, c := range strings.TrimSpace(value) {
+		switch {
+		case c == '"':
+			quoted = !quoted
+		case !quoted && (c == ' ' || c == '\t'):
+			if 0 < field.Len() {
+				fields = append(fields, field.String())
+				field.Reset()
+			}
+		default:
+			field.WriteRune(c)
+		}
+	}
+	if quoted {
+		return value
+	}
+	if 0 < field.Len() {
+		fields = append(fields, field.String())
+	}
+	if len(fields) < 2 {
+		return value
+	}
+	priority, err := strconv.ParseUint(fields[0], 10, 16)
+	if err != nil {
+		return value
+	}
+	target := strings.ToLower(fields[1])
+	if !strings.HasSuffix(target, ".") {
+		target += "."
+	}
+	params := []string{}
+	for _, param := range fields[2:] {
+		key, paramValue, hasValue := strings.Cut(param, "=")
+		key = strings.ToLower(key)
+		if hasValue {
+			params = append(params, fmt.Sprintf(`%s="%s"`, key, paramValue))
+		} else {
+			params = append(params, key)
+		}
+	}
+	keyOrder := func(param string) int {
+		key, _, _ := strings.Cut(param, "=")
+		if i := slices.Index(route53HttpsParamKeys, key); 0 <= i {
+			return i
+		}
+		return len(route53HttpsParamKeys)
+	}
+	sort.SliceStable(params, func(i int, j int) bool {
+		return keyOrder(params[i]) < keyOrder(params[j])
+	})
+	return strings.Join(append([]string{strconv.FormatUint(priority, 10), target}, params...), " ")
 }
 
 func sortedCopy(values []string) []string {
@@ -193,8 +275,9 @@ func (self *route53Provider) zoneId(domain string) (string, error) {
 	return "", fmt.Errorf("route53 has no public hosted zone for %s", domain)
 }
 
-// Lists the address and alias record sets of the zone at the names include
-// accepts.
+// Lists the address, alias and HTTPS record sets of the zone at the names
+// include accepts, each value as route53 spells it, which a delete must
+// repeat.
 func (self *route53Provider) observed(zoneId string, include func(name string) bool) ([]*route53Rrset, error) {
 	rrsets := []*route53Rrset{}
 	params := &route53.ListResourceRecordSetsInput{HostedZoneId: aws.String(zoneId)}
@@ -210,7 +293,7 @@ func (self *route53Provider) observed(zoneId string, include func(name string) b
 			}
 			recordType := string(set.Type)
 			switch recordType {
-			case "A", "AAAA", "CNAME":
+			case "A", "AAAA", "CNAME", route53TypeHttps:
 			default:
 				continue
 			}
@@ -460,7 +543,16 @@ func route53Same(observed *route53Rrset, desired *route53Rrset, reuseChecks map[
 	if observed.AliasTarget != desired.AliasTarget || observed.Weight != desired.Weight {
 		return false
 	}
-	if desired.AliasTarget == "" && (observed.Ttl != desired.Ttl || !stringsEqual(observed.Values, desired.Values)) {
+	observedValues := observed.Values
+	if observed.Type == route53TypeHttps {
+		// in one spelling, as the desired values are
+		observedValues = []string{}
+		for _, value := range observed.Values {
+			observedValues = append(observedValues, route53NormalizeHttpsValue(value))
+		}
+		sort.Strings(observedValues)
+	}
+	if desired.AliasTarget == "" && (observed.Ttl != desired.Ttl || !stringsEqual(observedValues, desired.Values)) {
 		return false
 	}
 	wantCheck := ""
