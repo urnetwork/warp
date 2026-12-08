@@ -9,7 +9,8 @@
 # which warpctl writes out with the env's own domain, the lb letting only the site's sources under /internal/gate/
 # (api.yml).
 #
-# W2: registration and Find each count in a per-address zone of their own, 12,000 a minute with a burst of 3,000,
+# W2: registration, Find and the listeners list (POST /socket/listeners, §9.6, D-SOCK-22, owner decision 816's
+# answer 23) each count in a per-address zone of their own, 12,000 a minute with a burst of 3,000,
 # so a NAT of many devices is not held to the interface's shared limit. The edges' own Finds are exempt through
 # each lb interface's rate_limit exclude_subnets, which name production ranges and are the owner's (README.md).
 # sidecar-blocks/README.md says how a fragment reaches services.yml.
@@ -39,6 +40,9 @@ version:
                   requests_per_minute: 12000
                   burst: 3000
                 - path: /socket/find
+                  requests_per_minute: 12000
+                  burst: 3000
+                - path: /socket/listeners
                   requests_per_minute: 12000
                   burst: 3000
             ports:

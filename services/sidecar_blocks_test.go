@@ -585,6 +585,7 @@ func TestSocketsBlockCarriesItsRows(t *testing.T) {
 	want := map[string]RouteRateLimit{
 		"/socket/registrations": {Path: "/socket/registrations", RequestsPerMinute: 12000, Burst: 3000},
 		"/socket/find":          {Path: "/socket/find", RequestsPerMinute: 12000, Burst: 3000},
+		"/socket/listeners":     {Path: "/socket/listeners", RequestsPerMinute: 12000, Burst: 3000},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("sockets' route_rate_limits are %v, want %v", got, want)
