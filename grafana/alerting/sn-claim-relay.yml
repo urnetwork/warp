@@ -51,10 +51,18 @@ groups:
           summary: "The claim relay stopped: a claim's gas jumped, which is what third parties filling vault2's staking-hotkey list looks like. Nothing is sent until the estimates come back, and not for the rest of a UTC day after a finalized claim jumped. Claims wait; apps offer self-claiming."
         isPaused: false
 
-      # The relay's daily cap: 0.05 TAO since 2026-12-07 (owner; server
-      # controller/sn_claim_relay.go snClaimRelayDailyCapWei, 0.01 before).
-      # It plans each send at its worst case inside what is left of the cap, so
-      # a day's spend reaches the cap at most and this pages only above it.
+      # The relay's daily cap is the one the relay runs with, which every
+      # taskworker exports as urnetwork_sn_claim_relay_daily_cap_tao (server
+      # controller/sn_claim_relay.go snClaimRelayDailyCapWei: 0.05 TAO since
+      # 2026-12-07, owner; 0.01 before). It plans each send at its worst case
+      # inside what is left of that cap, so a day's spend reaches the cap at most,
+      # and this pages only when the newest pass's spend is above the highest cap
+      # a running taskworker exports. Query A is the TAO over that cap. The
+      # highest, so that during a taskworker roll that raises the cap a worker
+      # still on the old one does not page after the new ones spent past it.
+      # The cap is read, not written here: a copy in this file ships only with a
+      # grafana roll, so from the taskworker roll that raised the cap
+      # (2026-12-07) until a grafana roll, every day's spend past 0.01 TAO paged.
       - uid: sn-claim-relay-overspend
         title: SnClaimRelayOverspend
         condition: B
@@ -64,7 +72,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'max(urnetwork_sn_claim_relay_spent_today_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""}))))'
+              expr: 'max(urnetwork_sn_claim_relay_spent_today_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) - max(urnetwork_sn_claim_relay_daily_cap_tao{env="main",service="taskworker",instance!=""})'
               instant: true
               range: false
               intervalMs: 1000
@@ -80,7 +88,7 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [0.05], type: gt}
+                - evaluator: {params: [0], type: gt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
@@ -90,7 +98,7 @@ groups:
         for: 0s
         labels: {service: sn-claim-relay, severity: page}
         annotations:
-          summary: "The claim relay's spend this UTC day is over its 0.05 TAO cap, which it should never be."
+          summary: "The claim relay's spend this UTC day is {{ $values.A }} TAO over the daily cap it runs with, which it should never be. The sn claim relay dashboard shows the day's spend against the cap."
         isPaused: false
 
       - uid: sn-claim-relay-no-pass
@@ -131,6 +139,11 @@ groups:
           summary: "No taskworker has finished a claim relay pass for an hour. Claims wait, and apps read the relay as not running."
         isPaused: false
 
+      # Three days of the daily cap the relay runs with, the highest cap a
+      # running taskworker exports, as the overspend page reads it: query A is
+      # the days of that cap the relayer's balance pays for (0.15 TAO is three
+      # days at the 0.05 TAO cap of 2026-12-07). A copy of the cap here warned
+      # at 0.03 TAO, under a day of the raised cap, until a grafana roll.
       - uid: sn-claim-relay-low-balance
         title: SnClaimRelayLowBalance
         condition: B
@@ -140,7 +153,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'min(urnetwork_sn_claim_relay_relayer_balance_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) and on () (max(urnetwork_sn_claim_relay_state{env="main",service="taskworker",instance!="",state=~"no_key|bad_key|not_configured"} and on (env, service, block, host, instance) (urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) == 0)'
+              expr: '(min(urnetwork_sn_claim_relay_relayer_balance_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) / max(urnetwork_sn_claim_relay_daily_cap_tao{env="main",service="taskworker",instance!=""})) and on () (max(urnetwork_sn_claim_relay_state{env="main",service="taskworker",instance!="",state=~"no_key|bad_key|not_configured"} and on (env, service, block, host, instance) (urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_claim_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) == 0)'
               instant: true
               range: false
               intervalMs: 1000
@@ -156,7 +169,7 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [0.15], type: lt}
+                - evaluator: {params: [3], type: lt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
@@ -166,7 +179,7 @@ groups:
         for: 10m
         labels: {service: sn-claim-relay, severity: warn}
         annotations:
-          summary: "The claim relayer holds under 0.15 TAO, three days of the daily cap (0.05 TAO a day since 2026-12-07). Funding it is an on-chain step for the owner."
+          summary: "The claim relayer holds under three days of the daily cap the relay runs with ({{ $values.A }} days; the sn claim relay dashboard shows the balance and the cap). Funding it is an on-chain step for the owner."
         isPaused: false
 
       - uid: sn-claim-relay-cap-reached
