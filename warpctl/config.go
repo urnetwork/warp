@@ -1,7 +1,12 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -439,6 +444,90 @@ func checkTlsCurrent(home string) error {
 	return nil
 }
 
+// Set only by tests whose shared vault fixture (config_test.go's
+// generateTestTLSFiles) still writes P-256 certificates; those tests run
+// `lb create-config` for its render, and the chain check has tests of its own.
+var lbCreateConfigSkipsTlsChainCheck = false
+
+// CheckTlsChains refuses a certificate the lb would serve unless its chain is
+// RSA or P-384 to its root: every certificate in the pem is RSA of 2,048 bits
+// or more, or ECDSA P-384 or P-521, and each is signed by RSA or by ECDSA over
+// SHA-384 or SHA-512, which is how a P-384 or P-521 issuer signs, so the root
+// the last certificate names is held as well. A sidecar's own client accepts
+// no other chain (sidecar DESIGN §6.9, §19; D-PROTO-29; owner decision 821's
+// answer 3), and `lb create-config`, which each lb image build runs before its
+// deploy, calls this first.
+func (self *NginxConfig) CheckTlsChains() error {
+	vaultHome := getWarpState().warpSettings.RequireVaultHome()
+	hosts := maps.Keys(self.domainTlsKeys)
+	sort.Strings(hosts)
+	checked := map[string]bool{}
+	for _, host := range hosts {
+		relativePemPath := self.domainTlsKeys[host].relativeTlsPemPath
+		if checked[relativePemPath] {
+			continue
+		}
+		checked[relativePemPath] = true
+		var pemBytes []byte
+		var err error
+		for _, home := range []string{filepath.Join(vaultHome, self.env), filepath.Join(vaultHome, "all")} {
+			pemBytes, err = os.ReadFile(filepath.Join(home, relativePemPath))
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("%s: cannot read %s: %w", host, relativePemPath, err)
+		}
+		if err := checkTlsChain(pemBytes); err != nil {
+			return fmt.Errorf("%s: %s: %w", host, relativePemPath, err)
+		}
+	}
+	return nil
+}
+
+func checkTlsChain(pemBytes []byte) error {
+	certCount := 0
+	for {
+		var block *pem.Block
+		block, pemBytes = pem.Decode(pemBytes)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return err
+		}
+		certCount += 1
+		switch publicKey := cert.PublicKey.(type) {
+		case *rsa.PublicKey:
+			if publicKey.N.BitLen() < 2048 {
+				return fmt.Errorf("%q has an RSA key of %d bits, under 2048", cert.Subject.CommonName, publicKey.N.BitLen())
+			}
+		case *ecdsa.PublicKey:
+			if publicKey.Curve != elliptic.P384() && publicKey.Curve != elliptic.P521() {
+				return fmt.Errorf("%q has an ECDSA %s key, not P-384 or P-521", cert.Subject.CommonName, publicKey.Curve.Params().Name)
+			}
+		default:
+			return fmt.Errorf("%q has a %T key, not RSA or ECDSA P-384", cert.Subject.CommonName, cert.PublicKey)
+		}
+		switch cert.SignatureAlgorithm {
+		case x509.SHA256WithRSA, x509.SHA384WithRSA, x509.SHA512WithRSA,
+			x509.SHA256WithRSAPSS, x509.SHA384WithRSAPSS, x509.SHA512WithRSAPSS,
+			x509.ECDSAWithSHA384, x509.ECDSAWithSHA512:
+		default:
+			return fmt.Errorf("%q is signed with %s, which is not an RSA or P-384 issuer's", cert.Subject.CommonName, cert.SignatureAlgorithm)
+		}
+	}
+	if certCount == 0 {
+		return errors.New("no certificate")
+	}
+	return nil
+}
+
 func findLatestTls(env string, domain string, wildcard bool) (tlsKey *TlsKey, err error) {
 	state := getWarpState()
 
@@ -850,7 +939,10 @@ func (self *NginxConfig) addNginxConfig() {
             ssl_prefer_server_ciphers on;
             ssl_dhparam /etc/nginx/dhparam.pem; # openssl dhparam -out /etc/nginx/dhparam.pem 4096
             ssl_ciphers EECDH+AESGCM:EDH+AESGCM;
-            ssl_ecdh_curve X25519:prime256v1:secp384r1; # Requires nginx >= 1.11.0 for a list
+            # X25519MLKEM768 first, which a sidecar's own client requires and which
+            # needs OpenSSL 3.5 (lb/Dockerfile); the older groups stay for older
+            # apps and browsers (sidecar DESIGN §19, owner decision 821's answer 4)
+            ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1; # Requires nginx >= 1.11.0 for a list
             ssl_session_timeout  10m;
             ssl_session_cache shared:SSL:10m;
             ssl_session_tickets off; # Requires nginx >= 1.5.9
@@ -897,7 +989,10 @@ func (self *NginxConfig) addNginxConfig() {
 
             keepalive_timeout 1m;
             client_header_buffer_size 4k;
-            large_client_header_buffers 8 8k; 
+            # owner decision 821 (§19): a token carries RSA-3072 and ML-DSA-65
+            # signatures, about 6 KB, so a request line or header field may
+            # reach 16 KiB on every host a sidecar calls
+            large_client_header_buffers 8 16k;
             client_body_buffer_size {{.clientBodyBufferSize}};
             client_max_body_size 16m;
             proxy_buffering off;
@@ -2010,6 +2105,16 @@ func (self *NginxConfig) addServiceBlocks() {
 	                        add_header X-Content-Type-Options 'nosniff' always;
 	                        add_header X-XSS-Protection '1; mode=block' always;
 	                        `)
+							// a browser negotiates its own TLS, which a page cannot
+							// see, so each answer names the group of the connection
+							// the lb ended, and ur.io's page Worker refuses to sign,
+							// seal or open until it reads X25519MLKEM768 here
+							// (sidecar DESIGN §18.8, §19; owner decision 821's
+							// answer 4). $ssl_curve is empty over plain http, and
+							// then nginx sends no header.
+							self.raw(`
+	                        add_header Sidecar-Tls-Group $ssl_curve always;
+	                        `)
 						}
 
 						initCorsHeaders := func() {
@@ -2053,7 +2158,7 @@ func (self *NginxConfig) addServiceBlocks() {
 	                            add_header 'Access-Control-Allow-Origin' $cors_origin always;
 	                            add_header 'Access-Control-Allow-Methods' 'GET, POST, PUT, DELETE, OPTIONS' always;
 	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,DPoP,If-Match,If-None-Match,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT' always;
-	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,ETag,Retry-After,Date,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE' always;
+	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,ETag,Retry-After,Date,Sidecar-Tls-Group,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE' always;
 	                            `)
 								// The page Worker at the key origin (sidecar §18.8) refreshes and exchanges
 								// its token with a DPoP proof, writes evs objects with PUT and DELETE under

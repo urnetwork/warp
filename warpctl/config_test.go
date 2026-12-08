@@ -2413,3 +2413,39 @@ func TestConfigServiceNamesListTheCurrentVersion(t *testing.T) {
 		t.Errorf("config services = %q, want %q", got, want)
 	}
 }
+
+// Owner decision 821 at the lb (§19): a token's two signatures make it about
+// 6 KB, so every host a sidecar calls takes a 16 KiB request line or header
+// field. The http level sets it once and no server overrides it, so every
+// server, the sidecar's hosts among them, inherits it.
+func TestNginxLargeClientHeaderBuffersHoldATwoSignatureToken(t *testing.T) {
+	baseYaml, err := testServicesFS.ReadFile("testdata/services.yml")
+	assert.Equal(t, err, nil)
+
+	env, _ := setupTestVaultWithTLS(t, baseYaml)
+
+	nginxConfig, err := NewNginxConfig(env, nil)
+	assert.Equal(t, err, nil)
+
+	blockConfigs := nginxConfig.Generate()
+	assert.NotEqual(t, len(blockConfigs), 0)
+
+	for block, config := range blockConfigs {
+		http := nginxBlockText(t, config, "http")
+		directives := []string{}
+		for _, line := range strings.Split(config, "\n") {
+			if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "large_client_header_buffers ") {
+				directives = append(directives, trimmed)
+			}
+		}
+		if len(directives) != 1 || directives[0] != "large_client_header_buffers 8 16k;" {
+			t.Errorf("block %s: want one `large_client_header_buffers 8 16k;`, got %q", block, directives)
+		}
+		if !strings.Contains(http, "large_client_header_buffers 8 16k;") {
+			t.Errorf("block %s: large_client_header_buffers is not set at the http level", block)
+		}
+		if !strings.Contains(http, "server {") {
+			t.Errorf("block %s: no server inherits the http level", block)
+		}
+	}
+}

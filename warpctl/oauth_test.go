@@ -1,7 +1,14 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +30,7 @@ oauth:
     signer_keys:
         - kid: OLDKID
           path: oauth/OLDKID.key
-          alg: ES256
+          alg: PS256+ML-DSA-65
           create_time: 2026-07-31T00:00:00Z
 
 reject_missing_expiration: false
@@ -46,11 +53,11 @@ oauth:
     signer_keys:
         - kid: NEWKID
           path: oauth/NEWKID.key
-          alg: ES256
+          alg: PS256+ML-DSA-65
           create_time: 2026-08-10T12:30:00Z
         - kid: OLDKID
           path: oauth/OLDKID.key
-          alg: ES256
+          alg: PS256+ML-DSA-65
           create_time: 2026-07-31T00:00:00Z
 
 reject_missing_expiration: false
@@ -77,7 +84,7 @@ reject_expired: false
     signer_keys:
         - kid: NEWKID
           path: oauth/NEWKID.key
-          alg: ES256
+          alg: PS256+ML-DSA-65
           create_time: 2026-08-10T12:30:00Z
 
 reject_expired: false
@@ -93,7 +100,7 @@ func TestInsertOauthSignerKeyCommentAboveFirstItem(t *testing.T) {
         # newest first
         - kid: OLDKID
           path: oauth/OLDKID.key
-          alg: ES256
+          alg: PS256+ML-DSA-65
 `
 	createTime := time.Date(2026, 8, 10, 12, 30, 0, 0, time.UTC)
 
@@ -107,11 +114,11 @@ func TestInsertOauthSignerKeyCommentAboveFirstItem(t *testing.T) {
         # newest first
         - kid: NEWKID
           path: oauth/NEWKID.key
-          alg: ES256
+          alg: PS256+ML-DSA-65
           create_time: 2026-08-10T12:30:00Z
         - kid: OLDKID
           path: oauth/OLDKID.key
-          alg: ES256
+          alg: PS256+ML-DSA-65
 `
 	assert.Equal(t, string(edited), expected)
 }
@@ -214,7 +221,7 @@ func TestOauthKeygenPromote(t *testing.T) {
 	assert.Equal(t, len(edited.Oauth.SignerKeys), 2)
 	assert.Equal(t, edited.Oauth.SignerKeys[0].Kid, kid)
 	assert.Equal(t, edited.Oauth.SignerKeys[0].Path, "oauth/"+kid+".key")
-	assert.Equal(t, edited.Oauth.SignerKeys[0].Alg, "ES256")
+	assert.Equal(t, edited.Oauth.SignerKeys[0].Alg, "PS256+ML-DSA-65")
 	assert.Equal(t, edited.Oauth.SignerKeys[0].CreateTime, keyInfo.ModTime().UTC().Format(time.RFC3339))
 	assert.Equal(t, edited.Oauth.SignerKeys[1].Kid, "OLDKID")
 	assert.Equal(t, strings.Contains(string(editedAuthYml), "# the consent page origin"), true)
@@ -305,11 +312,12 @@ func testOauthKeygenPromoteBySet(t *testing.T, set oauthSignerKeySet) {
 	assert.Equal(t, document.Issuer, "https://auth.example.com")
 	assert.Equal(t, len(document.Keys), 1)
 	assert.Equal(t, document.Keys[0].Kid, kid)
-	assert.Equal(t, document.Keys[0].Kty, "EC")
-	assert.Equal(t, document.Keys[0].Crv, "P-256")
-	assert.Equal(t, document.Keys[0].Alg, "ES256")
-	assert.Equal(t, len(document.Keys[0].X), 43)
-	assert.Equal(t, len(document.Keys[0].Y), 43)
+	assert.Equal(t, document.Keys[0].Kty, "RSA")
+	assert.Equal(t, document.Keys[0].Alg, "PS256+ML-DSA-65")
+	// a 3072-bit modulus and a 1952-byte ML-DSA-65 public key, base64url
+	assert.Equal(t, len(document.Keys[0].N), 512)
+	assert.Equal(t, document.Keys[0].E, "AQAB")
+	assert.Equal(t, len(document.Keys[0].Pub), 2603)
 
 	// one pending key per set, with a separate pending key for mcp
 	_, err = oauthKeygenSetAt(vaultHome, "test", set)
@@ -385,4 +393,115 @@ func TestParseOauthSignerKeySet(t *testing.T) {
 	assert.Equal(t, oauthSignerKeySetMcp.kidPrefix(), "")
 	assert.Equal(t, oauthSignerKeySetId.kidPrefix(), "id-")
 	assert.Equal(t, oauthSignerKeySetOfKid("idle-thumbprint"), oauthSignerKeySetMcp)
+}
+
+// Owner decision 821 (§7.8): keygen writes each set's key file as an RSA-3072
+// key then an ML-DSA-65 key, and the kid names the pair.
+func TestOauthKeygenWritesAnRsaAndMldsaPair(t *testing.T) {
+	vaultHome := t.TempDir()
+	authYmlPath := filepath.Join(vaultHome, "test", "auth.yml")
+	assert.Equal(t, os.MkdirAll(filepath.Dir(authYmlPath), 0700), nil)
+	assert.Equal(t, os.WriteFile(authYmlPath, []byte(testOauthAuthYml), 0600), nil)
+
+	for _, set := range append([]oauthSignerKeySet{oauthSignerKeySetMcp}, prefixedOauthSignerKeySets...) {
+		keyPath, err := oauthKeygenSetAt(vaultHome, "test", set)
+		assert.Equal(t, err, nil)
+		keyPem, err := os.ReadFile(keyPath)
+		assert.Equal(t, err, nil)
+
+		blocks := []*pem.Block{}
+		for rest := keyPem; ; {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			blocks = append(blocks, block)
+		}
+		assert.Equal(t, len(blocks), 2)
+		rsaKey, err := x509.ParsePKCS8PrivateKey(blocks[0].Bytes)
+		assert.Equal(t, err, nil)
+		assert.Equal(t, rsaKey.(*rsa.PrivateKey).N.BitLen(), 3072)
+		mldsaKey, err := x509.ParsePKCS8PrivateKey(blocks[1].Bytes)
+		assert.Equal(t, err, nil)
+		assert.Equal(t, mldsaKey.(*mldsa.PrivateKey).PublicKey().Parameters() == mldsa.MLDSA65(), true)
+
+		keyPair, err := parseOauthSignerKeyPem(keyPem)
+		assert.Equal(t, err, nil)
+		thumbprint, err := oauthSignerKid(keyPair)
+		assert.Equal(t, err, nil)
+		assert.Equal(t, filepath.Base(keyPath), set.kidPrefix()+thumbprint+".key")
+	}
+}
+
+// A key file of anything but the pair, in its order, is refused: an ES256 key
+// (nothing has shipped, so none is read), one half alone, the halves swapped,
+// a shorter RSA key, or another ML-DSA size.
+func TestParseOauthSignerKeyPemRefusesAnythingButThePair(t *testing.T) {
+	keyPair, err := generateOauthSignerKeyPair()
+	assert.Equal(t, err, nil)
+	keyPem, err := marshalOauthSignerKeyPem(keyPair)
+	assert.Equal(t, err, nil)
+	_, err = parseOauthSignerKeyPem(keyPem)
+	assert.Equal(t, err, nil)
+
+	pemOf := func(keys ...any) []byte {
+		out := []byte{}
+		for _, key := range keys {
+			keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
+			assert.Equal(t, err, nil)
+			out = append(out, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})...)
+		}
+		return out
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	assert.Equal(t, err, nil)
+	shortRsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	assert.Equal(t, err, nil)
+	mldsa44Key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	assert.Equal(t, err, nil)
+
+	for name, refused := range map[string][]byte{
+		"es256":       pemOf(ecKey),
+		"es256 pair":  pemOf(ecKey, keyPair.mldsa),
+		"rsa alone":   pemOf(keyPair.rsa),
+		"mldsa alone": pemOf(keyPair.mldsa),
+		"swapped":     pemOf(keyPair.mldsa, keyPair.rsa),
+		"rsa 2048":    pemOf(shortRsaKey, keyPair.mldsa),
+		"ml-dsa-44":   pemOf(keyPair.rsa, mldsa44Key),
+		"three keys":  pemOf(keyPair.rsa, keyPair.mldsa, keyPair.mldsa),
+		"trailing":    append(slicesClone(keyPem), []byte("junk")...),
+	} {
+		if _, err := parseOauthSignerKeyPem(refused); err == nil {
+			t.Errorf("%s: parsed", name)
+		}
+	}
+}
+
+// The kid names both halves: changing either key changes it.
+func TestOauthSignerKidNamesBothHalves(t *testing.T) {
+	keyPair, err := generateOauthSignerKeyPair()
+	assert.Equal(t, err, nil)
+	other, err := generateOauthSignerKeyPair()
+	assert.Equal(t, err, nil)
+
+	kid, err := oauthSignerKid(keyPair)
+	assert.Equal(t, err, nil)
+	again, err := oauthSignerKid(&oauthSignerKeyPair{rsa: keyPair.rsa, mldsa: keyPair.mldsa})
+	assert.Equal(t, err, nil)
+	assert.Equal(t, again, kid)
+
+	otherRsa, err := oauthSignerKid(&oauthSignerKeyPair{rsa: other.rsa, mldsa: keyPair.mldsa})
+	assert.Equal(t, err, nil)
+	assert.NotEqual(t, otherRsa, kid)
+	otherMldsa, err := oauthSignerKid(&oauthSignerKeyPair{rsa: keyPair.rsa, mldsa: other.mldsa})
+	assert.Equal(t, err, nil)
+	assert.NotEqual(t, otherMldsa, kid)
+
+	_, err = oauthSignerKid(&oauthSignerKeyPair{rsa: keyPair.rsa})
+	assert.Equal(t, err != nil, true)
+}
+
+func slicesClone(b []byte) []byte {
+	return append([]byte{}, b...)
 }

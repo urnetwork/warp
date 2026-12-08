@@ -36,6 +36,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 	"testing"
 	"time"
 
@@ -631,7 +633,7 @@ func (self *lbAltNetnsGeneration) listen(protocol string, address netip.Addr, po
 		Control: func(network string, address string, rawConn syscall.RawConn) error {
 			var socketErr error
 			if err := rawConn.Control(func(fd uintptr) {
-				socketErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEPORT, 1)
+				socketErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_REUSEPORT, 1)
 			}); err != nil {
 				return err
 			}

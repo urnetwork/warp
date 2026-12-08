@@ -1254,6 +1254,11 @@ func lbCreateConfig(opts docopt.Opts) {
 	if err != nil {
 		panic(err)
 	}
+	if !lbCreateConfigSkipsTlsChainCheck {
+		if err := nginxConfig.CheckTlsChains(); err != nil {
+			panic(err)
+		}
+	}
 	blockConfigs := nginxConfig.Generate()
 
 	out := func(block string, config string) {
