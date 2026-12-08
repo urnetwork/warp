@@ -1,0 +1,189 @@
+# Paid sales that are not delivered (owner, 2026-12-08: "it is not ok for us
+# to not deliver the product when people pay for it"). One fleet-wide
+# taskworker task refreshes the subscriptions snapshot every 15 minutes (server
+# controller/subscription_metrics_controller.go, model
+# subscription_metrics_model.go) from the payment ledgers, and every
+# taskworker keeps exporting the last snapshot it made. Each rule reads the
+# newest snapshot the way the subscriptions dashboard does: topk(1) of the
+# snapshot times refreshed in the last 20 minutes and not from the future,
+# joined on the process labels. A stale snapshot, or none (before a
+# taskworker with the series refreshes it), is quiet rather than a false
+# zero; the dashboard's snapshot age shows it. Every series names
+# service="taskworker". Until 2026-12-08 nothing alerted on any of these, for
+# weeks: paid invoices, App Store transactions and Play purchases whose
+# network was deleted or named nowhere were only recorded, the Google Play leg
+# panicked on most runs for days, the Monero leg errored on most runs for
+# weeks, and USDC payments that bought nothing sat uncredited.
+#
+# PaymentUnfulfillable warns for each store with a paid payment no live
+# network can be credited for recorded in the last 24 hours
+# (urnetwork_subscription_reconciliation_events{action="credit_unfulfillable",
+# window="24h"}): a Stripe invoice, an App Store transaction or a Google Play
+# purchase whose network was deleted or is named nowhere (no account token,
+# no metadata, no binding), an x402 settlement with no network, or a gift
+# checkout that paid another amount than its order. The webhooks and the
+# hourly reconciliation record each in payment_reconciliation_event; the
+# snapshot counts a store object once however many times it was recorded, and
+# drops it once its store's own ledger credits it. It resolves a day after
+# the last record of the last open one, or once each is credited.
+#
+# PaymentsUncredited warns for each rail with a payment that reached us more
+# than 30 minutes ago and that no credit consumed
+# (urnetwork_subscription_payments_uncredited, which ages each payment before
+# counting it): a USDC payment into a Solana receiver that bought nothing
+# (solana_unfulfilled_payment), a crypto receipt seen, confirmed or held for
+# review (crypto_payment_receipt), a Pay with Gamma charge spent and neither
+# credited nor voided (gamma_charge). It resolves once none waits.
+#
+# PaymentReconcileStoreErrors warns for each store whose payment
+# reconciliation recorded errors on 3 or more runs in the last 24 hours
+# (urnetwork_subscription_reconciliation_error_runs{window="24h"}). It counts
+# runs, not error rows: one run writes a row for every store object it failed
+# on, so a store API outage partway through one leg can write dozens, and a
+# row threshold fires on that one blip for a whole day. A healthy leg writes
+# no error at all. The runs are about 65 minutes apart, so a leg that fails on
+# every run fires at its third failing run, 2 to 3 hours after its first, and
+# one that fails on most runs (as the Play leg did) within a few more; a
+# clean run between failing ones does not reset it, as it would a
+# three-in-a-row rule, so a leg failing on most but not all runs is caught.
+# One or two bad runs in a day never fire. Three bad runs on separate hours
+# of one day do: a leg that keeps failing, though not in a row. It resolves
+# once fewer than 3 of the last day's runs failed, up to a day after the fix.
+# A webhook's error (a gift card that expired before its email) is a run of
+# its own.
+#
+# The error rows and the unfulfillable records are in
+# payment_reconciliation_event (store, action, evidence names the store
+# object, details carry the reason or the error and the leg); the
+# subscriptions dashboard draws every series. Support's case list is
+# `support unfulfillable` in factury.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: payment-delivery
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      - uid: payment-unfulfillable
+        title: PaymentUnfulfillable
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (store) (urnetwork_subscription_reconciliation_events{env="main",service="taskworker",action="credit_unfulfillable",window="24h"}
+                and on (env, service, block, host, instance)
+                topk(1, (urnetwork_subscription_snapshot_timestamp_seconds{env="main",service="taskworker"} > time() - 1200)
+                and (urnetwork_subscription_snapshot_timestamp_seconds{env="main",service="taskworker"} <= time() + 30)))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: payment-delivery, severity: warn}
+        annotations:
+          summary: '{{ $values.A }} paid {{ $labels.store }} payment(s) recorded in the last 24 hours that no live network can be credited for: someone paid and may have no Pro. Each is a store object (a Stripe invoice, an App Store transaction, a Google Play purchase, an x402 settlement or a gift checkout) whose network was deleted or is named nowhere, counted once until its store''s ledger credits it. The evidence is in payment_reconciliation_event (action credit_unfulfillable, store {{ $labels.store }}): evidence names the store object, details the reason and the store''s ids. Support''s case list is `support unfulfillable` in factury.'
+        isPaused: false
+      - uid: payments-uncredited
+        title: PaymentsUncredited
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (rail) (urnetwork_subscription_payments_uncredited{env="main",service="taskworker"}
+                and on (env, service, block, host, instance)
+                topk(1, (urnetwork_subscription_snapshot_timestamp_seconds{env="main",service="taskworker"} > time() - 1200)
+                and (urnetwork_subscription_snapshot_timestamp_seconds{env="main",service="taskworker"} <= time() + 30)))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: payment-delivery, severity: warn}
+        annotations:
+          summary: '{{ $values.A }} payment(s) on the {{ $labels.rail }} rail reached us more than 30 minutes ago and no credit consumed them: someone paid and may have no Pro. usdc_solana is a USDC payment into a Solana receiver that bought nothing (solana_unfulfilled_payment: no intent matched it, or it was short of its quote); each crypto coin is a receipt seen, confirmed or held for review and not credited (crypto_payment_receipt); gamma is a Pay with Gamma charge spent and neither credited nor voided (gamma_charge). The subscriptions dashboard''s received payments not credited row shows the oldest one''s age. Support''s case list is `support unfulfillable` in factury.'
+        isPaused: false
+      - uid: payment-reconcile-store-errors
+        title: PaymentReconcileStoreErrors
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (store) (urnetwork_subscription_reconciliation_error_runs{env="main",service="taskworker",window="24h"}
+                and on (env, service, block, host, instance)
+                topk(1, (urnetwork_subscription_snapshot_timestamp_seconds{env="main",service="taskworker"} > time() - 1200)
+                and (urnetwork_subscription_snapshot_timestamp_seconds{env="main",service="taskworker"} <= time() + 30)))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: payment-delivery, severity: warn}
+        annotations:
+          summary: 'The {{ $labels.store }} payment reconciliation recorded errors on {{ $values.A }} runs in the last 24 hours (the runs are about 65 minutes apart): its leg keeps failing, so a payment whose webhook was lost is not credited, and a window the store ended is not ended, until it is fixed; someone may have paid and have no Pro. The error rows are in payment_reconciliation_event (action error, store {{ $labels.store }}): details carry the error or panic and the leg. The subscriptions dashboard draws the error rows and the runs with errors by store. Support''s case list is `support unfulfillable` in factury.'
+        isPaused: false
