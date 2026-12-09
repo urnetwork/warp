@@ -6,13 +6,13 @@ import (
 )
 
 // The DNS watch rules (server taskworker/work/dns_watch.go) are one group: an
-// NS or MX change pages, any other change, a lasting unobserved check and a
-// stopped watch warn. Each is a mimir query and one threshold, quiet on
-// missing data.
+// NS, MX or SES DKIM change pages, any other change, a lasting unobserved
+// check and a stopped watch warn. Each is a mimir query and one threshold,
+// quiet on missing data.
 func TestDnsWatchRulesShape(t *testing.T) {
 	groups := loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")
 	group, ok := groups["dns-watch"]
-	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" || len(group.Rules) != 5 {
+	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" || len(group.Rules) != 6 {
 		t.Fatalf("dns-watch group = %+v", group)
 	}
 	for _, c := range []struct {
@@ -26,6 +26,7 @@ func TestDnsWatchRulesShape(t *testing.T) {
 	}{
 		{uid: "dns-ns-changed", title: "DnsNsChanged", severity: "page", threshold: "gt", value: 0, forValue: "1m", labels: []string{"env", "domain", "source"}},
 		{uid: "dns-mx-changed", title: "DnsMxChanged", severity: "page", threshold: "gt", value: 0, forValue: "1m", labels: []string{"env", "domain", "source"}},
+		{uid: "dns-dkim-changed", title: "DnsDkimChanged", severity: "page", threshold: "gt", value: 0, forValue: "1m", labels: []string{"env", "domain", "source"}},
 		{uid: "dns-record-changed", title: "DnsRecordChanged", severity: "warn", threshold: "gt", value: 0, forValue: "1m", labels: []string{"env", "domain", "record_type", "source"}},
 		{uid: "dns-watch-unobserved", title: "DnsWatchUnobserved", severity: "warn", threshold: "gt", value: 0, forValue: "30m", labels: []string{"env", "domain", "source"}},
 		{uid: "dns-watch-stopped", title: "DnsWatchStopped", severity: "warn", threshold: "gt", value: 0, forValue: "30m", labels: []string{"env"}},
@@ -98,16 +99,36 @@ func TestDnsMxChangedEvaluate(t *testing.T) {
 	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{"env": "main", "domain": "ur.xyz", "source": "authoritative"}, cases)
 }
 
+// The DKIM rule pages on a missing or repointed SES DKIM CNAME alone, from
+// any source: not on a key name's CNAME, not for under a minute.
+func TestDnsDkimChangedEvaluate(t *testing.T) {
+	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")["dns-watch"], "dns-dkim-changed")
+	dkim := dnsWatchMismatchSeries("i-1", "ur.io", "DKIM", "authoritative")
+	cname := dnsWatchMismatchSeries("i-1", "ur.io", "CNAME", "authoritative")
+	mx := dnsWatchMismatchSeries("i-1", "ur.io", "MX", "authoritative")
+	cases := []promtoolAlertCase{
+		{name: "every check matches", series: map[string]string{dkim: "0x30", cname: "0x30"}, evalTime: "25m"},
+		{name: "only a key name's cname changed", series: map[string]string{dkim: "0x30", cname: "1x30"}, evalTime: "25m"},
+		{name: "only mx changed", series: map[string]string{dkim: "0x30", mx: "1x30"}, evalTime: "25m"},
+		{name: "no watch", series: map[string]string{}, evalTime: "25m"},
+		{name: "a dkim cname gone", series: map[string]string{dkim: "0x10 1x20", cname: "0x30"}, evalTime: "25m", fires: true},
+		{name: "a dkim cname gone for under a minute", series: map[string]string{dkim: "0x24 1x6"}, evalTime: "25m"},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{"env": "main", "domain": "ur.io", "source": "authoritative"}, cases)
+}
+
 // The other-records rule warns on an A, AAAA, CNAME, CAA, DS or HTTPS change,
-// labeled with its type, and leaves NS and MX to the paging rules.
+// labeled with its type, and leaves NS, MX and DKIM to the paging rules.
 func TestDnsRecordChangedEvaluate(t *testing.T) {
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")["dns-watch"], "dns-record-changed")
 	address := dnsWatchMismatchSeries("i-1", "ur.io", "A", "8.8.8.8")
 	ns := dnsWatchMismatchSeries("i-1", "ur.io", "NS", "8.8.8.8")
 	mx := dnsWatchMismatchSeries("i-1", "ur.io", "MX", "8.8.8.8")
+	dkim := dnsWatchMismatchSeries("i-1", "ur.io", "DKIM", "8.8.8.8")
 	cases := []promtoolAlertCase{
 		{name: "every check matches", series: map[string]string{address: "0x30", ns: "0x30"}, evalTime: "25m"},
 		{name: "ns and mx changed", series: map[string]string{address: "0x30", ns: "1x30", mx: "1x30"}, evalTime: "25m"},
+		{name: "a dkim cname changed", series: map[string]string{address: "0x30", dkim: "1x30"}, evalTime: "25m"},
 		{name: "an address changed", series: map[string]string{address: "0x10 2x20", ns: "0x30"}, evalTime: "25m", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{"env": "main", "domain": "ur.io", "record_type": "A", "source": "8.8.8.8"}, cases)
