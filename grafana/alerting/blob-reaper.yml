@@ -1,0 +1,122 @@
+# Upload retention rules (server controller/blob_reaper.go,
+# taskworker/work/upload_retention_work.go), file provisioned into grafana
+# unified alerting (written to <runDir>/provisioning/alerting by main.go at
+# container start).
+#
+# Users' feedback log zips are kept 7 days under logs/ and their crash reports
+# 30 days under crash/, in the feedback log bucket (the blob bucket on
+# edge-5). The bucket's lifecycle rules declare the same expiry, but MinIO
+# applies them only from its data scanner, which has been off since
+# 2026-11-17, and nothing expired. Every hour one taskworker lists each prefix
+# and removes the objects written before its retention, whatever the scanner
+# does. A run that listed the prefix without an error exports, for three
+# hours, from the process that ran it:
+#   - urnetwork_blob_reaper_oldest_object_age_seconds{prefix}: the age of the
+#     oldest object the run left, by its write time (0 when it left none);
+#   - urnetwork_blob_reaper_retention_seconds{prefix}: the prefix's retention;
+#   - urnetwork_blob_reaper_objects{prefix}: the objects it left;
+#   - urnetwork_blob_reaper_run_timestamp_seconds{prefix}: when it listed.
+# urnetwork_blob_reaper_deleted_objects_total{prefix} and
+# urnetwork_blob_reaper_runs_total{prefix, outcome} count what runs did; the
+# taskworker dashboard's upload retention row draws all of them, and the
+# taskworker log's [blobreap] lines say why a run failed.
+#
+# BlobReaperOverdue warns when a run left an object more than 6 hours past its
+# prefix's retention: about six hourly runs in a row did not remove it (the
+# store refuses the removals, or a run bound leaves a backlog). After a run
+# that removed everything due, the oldest age is at most the retention.
+#
+# BlobReaperStopped warns when no taskworker has listed a prefix in env main
+# for three hours beyond the export's three: the chain stopped, every listing
+# fails, or log storage is off. The first run comes an hour after a fresh
+# start, and a taskworker roll drops the export until the next run, which the
+# 3 hours cover.
+#
+# The rows of feedback_log_upload, kept 7 days by the same task, are covered by
+# RetentionStalled (retention-stall.yml, table feedback_log_upload).
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: blob-reaper
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      - uid: blob-reaper-overdue
+        title: BlobReaperOverdue
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env, prefix) (urnetwork_blob_reaper_oldest_object_age_seconds{service="taskworker"} - urnetwork_blob_reaper_retention_seconds{service="taskworker"}) / 3600'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [6], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: blob-reaper, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the upload reaper left an object under {{ $labels.prefix }}/ {{ $values.A }} hours past the prefix's retention (logs 7 days, crash 30 days), so users' uploads are kept longer than we say. The taskworker log's [blobreap] lines give each run's outcome and error; the taskworker dashboard's upload retention row shows the runs and removals."
+        isPaused: false
+
+      - uid: blob-reaper-stopped
+        title: BlobReaperStopped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'absent(urnetwork_blob_reaper_run_timestamp_seconds{env="main",service="taskworker",prefix="logs"}) or absent(urnetwork_blob_reaper_run_timestamp_seconds{env="main",service="taskworker",prefix="crash"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 3h
+        labels: {service: blob-reaper, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: no taskworker has listed {{ $labels.prefix }}/ for the upload reaper in over three hours, so expired feedback logs or crash reports are not removed. Look for the remove_expired_uploads task (pending_task) and the taskworker log's [blobreap] lines; a taskworker restart schedules the chain again. With feedback_log_bucket unset in the vault minio.yml there is nothing to reap."
+        isPaused: false
