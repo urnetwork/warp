@@ -17,7 +17,7 @@ func TestCertsIssueKeyTypeIsP384(t *testing.T) {
 	}
 	for _, registrar := range []string{"route53", "cloudflare"} {
 		home := t.TempDir()
-		cmd, err := certsIssueLegoCommand(registrar, []string{"edge.example.com"}, "admin@example.com", filepath.Join(home, "lego"), home, "synthetic-cloudflare-dns-api-token")
+		cmd, err := certsIssueLegoCommand(registrar, []string{"edge.example.com"}, "admin@example.com", filepath.Join(home, "lego"), home, "synthetic-cloudflare-dns-api-token", certsIssueDefaultDnsResolvers())
 		if err != nil {
 			t.Fatal(err)
 		}

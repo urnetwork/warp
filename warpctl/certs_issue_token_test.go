@@ -51,6 +51,7 @@ printf '%s' "$CF_DNS_API_TOKEN" > "$FIXTURE_ENV_TOKEN"
 		filepath.Join(home, "lego"),
 		home,
 		token,
+		certsIssueDefaultDnsResolvers(),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +105,7 @@ func TestCertsIssueLegoRemovesItsContainer(t *testing.T) {
 			t.TempDir(),
 			t.TempDir(),
 			"synthetic-cloudflare-dns-api-token-7f3a9c",
+			certsIssueDefaultDnsResolvers(),
 		)
 		if err != nil {
 			t.Fatal(err)

@@ -9,6 +9,7 @@ import (
 
 	// "encoding/json"
 	"math"
+	"net"
 	"reflect"
 	"sort"
 	"strings"
@@ -144,7 +145,7 @@ Usage:
     warpctl logs <env> <service> [<blocks>...]
         [--query=<query>] [--since=<since>] [--until=<until>] [--limit=<n>] [-f]
     	[--source=<source>] [--utc]
-    warpctl certs issue <env> [--names=<names>]
+    warpctl certs issue <env> [--names=<names>] [--dns-resolvers=<resolvers>]
     warpctl oauth keygen <env>
     warpctl oauth promote <env>
 
@@ -197,6 +198,7 @@ Options:
     --country=<country>        Only this multi-answer country's answer in the route53 zones (e.g. RU): the A sets of the names it splits and the multi answer with its health checks. For dns plan and sync.
     --undo-out=<path>          With --country, write the route53 change batch that undoes the run at the names it splits, for aws route53 change-resource-record-sets. For dns plan and sync.
     --names=<names>            Comma-separated hostnames for certs issue, in place of every hostname of the env, e.g. new expose aliases, whose certificates must exist before they are added. Each must be under one of the env's domains.
+    --dns-resolvers=<resolvers>  Comma-separated host:port resolvers for certs issue, through which lego finds each domain's zone and checks its dns challenge, trying them in order; by default 9.9.9.9:53,8.8.8.8:53,1.1.1.1:53.
     --cloudflare-token-file=<path>  The file holding the cloudflare api token, else CLOUDFLARE_API_TOKEN or <WARP_HOME>/root/servers/cloudflare.
     --arg=<arg>                Arg to pass to the service binary.
     --only-older               Only update blocks with entirely older versions.
@@ -1841,6 +1843,64 @@ const legoImage = "goacme/lego:v4.35.2"
 // 2026-12) is no longer issued.
 const legoKeyType = "ec384"
 
+// The resolvers through which lego finds each domain's zone and checks its dns
+// challenge, unless `certs issue --dns-resolvers` names others: Quad9, Google,
+// then Cloudflare. lego tries them in order and moves to the next when one
+// fails or has no answer, so no one operator's resolver can stop issuance, for
+// any registrar. Naming them also bypasses the docker-internal resolver, which
+// can silently drop TXT queries and stall propagation checks.
+func certsIssueDefaultDnsResolvers() []string {
+	return []string{"9.9.9.9:53", "8.8.8.8:53", "1.1.1.1:53"}
+}
+
+// The resolvers of `certs issue --dns-resolvers`, comma-separated host:port in
+// the order lego tries them, or the default ones when it is not given.
+func certsIssueDnsResolvers(resolvers string) ([]string, error) {
+	if strings.TrimSpace(resolvers) == "" {
+		return certsIssueDefaultDnsResolvers(), nil
+	}
+	parsed := []string{}
+	for _, resolver := range strings.Split(resolvers, ",") {
+		resolver = strings.TrimSpace(resolver)
+		if resolver == "" {
+			continue
+		}
+		host, port, err := net.SplitHostPort(resolver)
+		if err != nil || host == "" {
+			return nil, fmt.Errorf("--dns-resolvers: %q is not host:port", resolver)
+		}
+		if portNumber, err := strconv.Atoi(port); err != nil || portNumber < 1 || 65535 < portNumber {
+			return nil, fmt.Errorf("--dns-resolvers: %q has no valid port", resolver)
+		}
+		if !slices.Contains(parsed, resolver) {
+			parsed = append(parsed, resolver)
+		}
+	}
+	if len(parsed) == 0 {
+		return nil, errors.New("--dns-resolvers lists no resolver")
+	}
+	return parsed, nil
+}
+
+// The order certsIssue issues domains in: the env's domains in their order,
+// the primary domain first, then any other by name.
+func certsIssueDomainOrder(domainNames []string, domainHostnames map[string][]string) []string {
+	domains := []string{}
+	for _, domain := range domainNames {
+		if _, ok := domainHostnames[domain]; ok {
+			domains = append(domains, domain)
+		}
+	}
+	others := []string{}
+	for domain := range domainHostnames {
+		if !slices.Contains(domains, domain) {
+			others = append(others, domain)
+		}
+	}
+	sort.Strings(others)
+	return append(domains, others...)
+}
+
 // The hostnames `certs issue` issues: every hostname of the env, or only the
 // --names given (comma-separated). A listed name must be under one of the
 // env's domains, whose registrar answers its dns challenge, but it need not be
@@ -1879,7 +1939,8 @@ func certsIssueHostnames(allHostnames []string, domains []string, names string) 
 // The lego `docker run` that issues one domain's hostnames, answering the dns
 // challenge through the domain's registrar: route53 (credentials from the
 // mounted ~/.aws) or cloudflare (cloudflareDnsApiToken, the domain's dns api
-// token; unused for route53). Certificates land in legoHome.
+// token; unused for route53). Certificates land in legoHome. lego finds the
+// zone and checks the challenge through dnsResolvers, in order.
 // The token goes by name only (`-e CF_DNS_API_TOKEN`), its value in the docker
 // client's environment (withSecretEnv), so no argv, ps listing, sudo log or
 // runAndLog line holds it. The container is removed when lego exits, since an
@@ -1892,7 +1953,12 @@ func certsIssueLegoCommand(
 	legoHome string,
 	userHome string,
 	cloudflareDnsApiToken string,
+	dnsResolvers []string,
 ) (*exec.Cmd, error) {
+	if len(dnsResolvers) == 0 {
+		// lego would fall back to the docker-internal resolver
+		return nil, errors.New("no dns resolvers for lego")
+	}
 	args := []string{"--rm"}
 	secretEnvValues := map[string]string{}
 	// registrar-specific lego flags, placed after the image name
@@ -1934,10 +2000,11 @@ func certsIssueLegoCommand(
 		"--key-type", legoKeyType,
 		"--dns", registrar,
 		"--email", adminEmail,
-		// bypass the docker-internal resolver, which can silently
-		// drop TXT queries and stall propagation checks
-		"--dns.resolvers", "1.1.1.1:53",
 	}...)
+	// one flag per resolver, in the order lego tries them
+	for _, resolver := range dnsResolvers {
+		args = append(args, "--dns.resolvers", resolver)
+	}
 	args = append(args, legoArgs...)
 	for _, host := range hostnames {
 		args = append(args, []string{
@@ -1960,6 +2027,11 @@ func certsIssue(opts docopt.Opts) {
 	if err != nil {
 		panic(err)
 	}
+	dnsResolversOption, _ := opts.String("--dns-resolvers")
+	dnsResolvers, err := certsIssueDnsResolvers(dnsResolversOption)
+	if err != nil {
+		panic(err)
+	}
 	domainRegistrars := servicesConfig.DomainRegistrars()
 
 	Out.Printf("Issuing certs for the following hosts:\n")
@@ -1967,6 +2039,7 @@ func certsIssue(opts docopt.Opts) {
 		Out.Printf("- %s\n", host)
 	}
 	Out.Printf("**important**: you must deploy these to the target environment **before** moving them from all/tls.pending to all/tls.")
+	Out.Printf("Checking dns challenges through %s\n", strings.Join(dnsResolvers, ", "))
 
 	userHome, err := os.UserHomeDir()
 	if err != nil {
@@ -2015,7 +2088,14 @@ func certsIssue(opts docopt.Opts) {
 		domainHostnames[domain] = append(domainHostnames[domain], host)
 	}
 
-	for domain, hostnames := range domainHostnames {
+	// a domain that fails does not stop the others: each is issued in turn,
+	// the primary first, and the run fails at the end if any failed
+	issuedDomains := []string{}
+	failedDomains := []string{}
+	failedHostnames := []string{}
+	for _, domain := range certsIssueDomainOrder(servicesConfig.DomainNames(), domainHostnames) {
+		hostnames := domainHostnames[domain]
+
 		adminEmail := fmt.Sprintf("admin@%s", domain)
 
 		registrar := domainRegistrars[domain]
@@ -2028,7 +2108,7 @@ func certsIssue(opts docopt.Opts) {
 				cfCredentialsPath := fmt.Sprintf("%s/.cloudflare/credentials", userHome)
 				data, err := os.ReadFile(cfCredentialsPath)
 				if err != nil {
-					panic(fmt.Errorf("[%s]read cloudflare credentials: %w", domain, err))
+					return fmt.Errorf("read cloudflare credentials: %w", err)
 				}
 
 				var cfCredentials struct {
@@ -2036,19 +2116,19 @@ func certsIssue(opts docopt.Opts) {
 				}
 				err = yaml.Unmarshal(data, &cfCredentials)
 				if err != nil {
-					panic(fmt.Errorf("[%s]parse cloudflare credentials %s: %w", domain, cfCredentialsPath, err))
+					return fmt.Errorf("parse cloudflare credentials %s: %w", cfCredentialsPath, err)
 				}
 				if token := cfCredentials.DnsApiTokens[domain]; token == "" {
-					panic(fmt.Errorf(
-						"[%s]no cloudflare_dns_api_tokens entry for %q in %s",
-						domain, domain, cfCredentialsPath,
-					))
+					return fmt.Errorf(
+						"no cloudflare_dns_api_tokens entry for %q in %s",
+						domain, cfCredentialsPath,
+					)
 				}
 				cloudflareDnsApiToken = cfCredentials.DnsApiTokens[domain]
 			}
-			cmd, err := certsIssueLegoCommand(registrar, hostnames, adminEmail, legoHome, userHome, cloudflareDnsApiToken)
+			cmd, err := certsIssueLegoCommand(registrar, hostnames, adminEmail, legoHome, userHome, cloudflareDnsApiToken, dnsResolvers)
 			if err != nil {
-				panic(fmt.Errorf("[%s]%w", domain, err))
+				return err
 			}
 			// lego's output is the only diagnostic for a failed issuance
 			cmd.Stdout = os.Stdout
@@ -2056,10 +2136,10 @@ func certsIssue(opts docopt.Opts) {
 			return runAndLog(cmd)
 		})
 		if err != nil {
-			panic(fmt.Errorf(
-				"[%s]cert issuance failed after retries (see lego output above): %w",
-				domain, err,
-			))
+			Out.Printf("[%s]cert issuance failed after retries (see lego output above): %s\n", domain, err)
+			failedDomains = append(failedDomains, domain)
+			failedHostnames = append(failedHostnames, hostnames...)
+			continue
 		}
 
 		for _, host := range hostnames {
@@ -2115,8 +2195,24 @@ func certsIssue(opts docopt.Opts) {
 			writeCertFile(filepath.Join(tlsDir, fmt.Sprintf("%s.key", certName)), keyBytes)
 			writeCertFile(filepath.Join(tlsDir, fmt.Sprintf("%s.pem", certName)), pemBytes)
 		}
+		issuedDomains = append(issuedDomains, domain)
 	}
 
 	os.RemoveAll(legoHome)
 	Out.Printf("Removed %s\n", legoHome)
+
+	issued := "none"
+	if 0 < len(issuedDomains) {
+		issued = strings.Join(issuedDomains, ", ")
+	}
+	Out.Printf("Issued: %s\n", issued)
+	if 0 < len(failedDomains) {
+		Out.Printf("Failed: %s\n", strings.Join(failedDomains, ", "))
+		again := fmt.Sprintf("warpctl certs issue %s --names='%s'", env, strings.Join(failedHostnames, ","))
+		if strings.TrimSpace(dnsResolversOption) != "" {
+			again += fmt.Sprintf(" --dns-resolvers=%s", strings.Join(dnsResolvers, ","))
+		}
+		Out.Printf("To issue the failed domains again: %s\n", again)
+		panic(fmt.Errorf("cert issuance failed for %s", strings.Join(failedDomains, ", ")))
+	}
 }
