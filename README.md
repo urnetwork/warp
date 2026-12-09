@@ -612,7 +612,14 @@ services the `dns` block lists in `other_domain_services` (the web service).
 On cloudflare an alias is a CNAME, a single family alias carries the
 addresses since a CNAME cannot, and the sync never flips whether a name is
 proxied: an existing proxied name stays proxied (with the automatic ttl), a
-new name starts unproxied. The `dns` block also sets the record `ttl` (60)
+new name starts unproxied. The exception is the names that are never proxied
+(`cloudflareNeverProxiedNames` in `warpctl/dns_cloudflare.go`:
+`sidecar.ur.io`), which are served only from the LB fronts: their records
+are always unproxied, an alias of one carries its target's addresses rather
+than a CNAME, whose answer would be the target's, proxied or not, and a
+proxied record found at one is set unproxied, with a note, even when the
+derivation does not produce the name or lists it as `unmanaged`. The `dns`
+block also sets the record `ttl` (60)
 and lists `unmanaged` names the sync never touches even though they are
 derived, such as an apex that fronts a CDN. Names at domains outside
 `domains`, expose aliases of hosts that have no LB interface, and everything

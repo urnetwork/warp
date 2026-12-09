@@ -6,12 +6,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 )
+
+// The names that are never proxied through cloudflare. Each is served from the
+// lb fronts under its own certificate, so no sync creates or keeps a proxied
+// record of one: its records are unproxied, a proxied record found at one is
+// set unproxied, with a note, even when the derivation does not produce the
+// name or lists it as unmanaged, and an alias of one carries its target's
+// addresses rather than a cname, whose answer would be its target's, proxied
+// or not.
+var cloudflareNeverProxiedNames = []string{
+	// sidecar's key origin (sidecar DESIGN.md §19.5, W10)
+	"sidecar.ur.io",
+}
+
+func cloudflareNeverProxied(name string) bool {
+	return slices.Contains(cloudflareNeverProxiedNames, strings.ToLower(name))
+}
 
 // cloudflareProvider reconciles a cloudflare zone through the v4 api. A
 // cloudflare record is one address (or one cname) per record, without
@@ -184,12 +202,13 @@ func cloudflareDesired(domain *dnsDomain, input dnsPlanInput) []*cloudflareRecor
 			}
 			addAddresses(name.Name, ipv4s, ipv6s)
 		case dnsAliasTo:
-			if name.HasIpv4 && name.HasIpv6 {
+			if name.HasIpv4 && name.HasIpv6 && !cloudflareNeverProxied(name.Name) {
 				records = append(records, &cloudflareRecord{Type: "CNAME", Name: name.Name, Content: name.Target, Ttl: ttl, Comment: comment})
 				continue
 			}
-			// a single family name cannot be a cname: carry the target's
-			// addresses of that family
+			// a single family name cannot be a cname, and a never proxied
+			// name must not answer with a proxied target's addresses: carry
+			// the target's addresses of the name's families
 			addAddresses(name.Name, name.Ipv4, name.Ipv6)
 		}
 	}
@@ -243,23 +262,35 @@ func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput)
 	for _, record := range desired {
 		managed[record.Name] = true
 	}
-	observed, err := self.observed(zoneId, managed)
+	// the never proxied names of the zone are read even when not derived,
+	// so a proxied one is found
+	read := maps.Clone(managed)
+	for _, name := range cloudflareNeverProxiedNames {
+		if dnsUnderDomain(name, domain.Domain) {
+			read[name] = true
+		}
+	}
+	observed, err := self.observed(zoneId, read)
 	if err != nil {
 		return nil, err
 	}
 	reconciliation := &cloudflareReconciliation{zoneId: zoneId}
 	observedByKey := map[string]*cloudflareRecord{}
 	// whether the name is proxied today: the sync never flips the proxy
-	// setting of a name, and a new name starts unproxied
+	// setting of a name, and a new name starts unproxied. The never proxied
+	// names are the exception: they never stay proxied
 	proxiedNames := map[string]bool{}
 	for _, record := range observed {
 		observedByKey[record.key()] = record
 		if record.Proxied {
 			proxiedNames[record.Type+"|"+record.Name] = true
+			if cloudflareNeverProxied(record.Name) {
+				domain.Notes = append(domain.Notes, fmt.Sprintf("%s: never proxied, but its %s record is proxied: the sync leaves the name unproxied", record.Name, record.Type))
+			}
 		}
 	}
 	for _, record := range desired {
-		if proxiedNames[record.Type+"|"+record.Name] {
+		if proxiedNames[record.Type+"|"+record.Name] && !cloudflareNeverProxied(record.Name) {
 			// a proxied record carries the automatic ttl
 			record.Proxied = true
 			record.Ttl = 1
@@ -282,6 +313,17 @@ func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput)
 	}
 	for _, record := range observed {
 		if desiredByKey[record.key()] {
+			continue
+		}
+		if !managed[record.Name] {
+			// a never proxied name the derivation does not produce: kept as
+			// it is, but unproxied
+			if record.Proxied {
+				unproxied := *record
+				unproxied.Proxied = false
+				reconciliation.updates = append(reconciliation.updates, &unproxied)
+				reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: unproxied.String() + " (was " + record.String() + ")"})
+			}
 			continue
 		}
 		reconciliation.deletes = append(reconciliation.deletes, record)
