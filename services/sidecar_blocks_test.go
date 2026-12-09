@@ -571,10 +571,10 @@ func TestSidecarBlocksAddSearchSignerWithNoAlias(t *testing.T) {
 	}
 }
 
-// sockets' rows (§19.4, W2): its registration and Find each count in a per-address zone of their own, 12,000 a
-// minute with a burst of 3,000, and nothing else of the service does; it verifies service tokens of audience sockets
-// against its audience's public JWKS, reads rev/ through its own MinIO user, its ticket keys and gate bearer, and
-// never auth.yml (QD-1029).
+// sockets' rows (§19.4, W2): its registration, Find and listeners list (POST /socket/listeners, §9.6, D-SOCK-22)
+// each count in a per-address zone of their own, 12,000 a minute with a burst of 3,000, and nothing else of the
+// service does; it verifies service tokens of audience sockets against its audience's public JWKS, reads rev/ through
+// its own MinIO user, its ticket keys and gate bearer, and never auth.yml (QD-1029).
 func TestSocketsBlockCarriesItsRows(t *testing.T) {
 	servicesConfig, _ := applySidecarBlockFragments(t)
 	sockets := servicesConfig.Versions[0].Services["sockets"]
