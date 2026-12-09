@@ -1122,6 +1122,12 @@ func lokiChildConfig(host string, lanIp string, lokiHttpPort int, grpcListenPort
 			},
 			"autoforget_unhealthy": true,
 		},
+		// The orphan chunk sweeper on edge-5 (xops
+		// files/minio/loki-orphan-sweep.py) reads the bucket by this layout:
+		// a chunk is listed only in the index_<day number> tables of the 24h
+		// periods it spans, so a chunk older than the retention whose periods
+		// have no table is in no index, and it deletes it. Change the sweeper
+		// before this (TestLokiIndexLayoutIsTheOrphanSweepers).
 		"schema_config": map[string]any{
 			"configs": []any{
 				map[string]any{
