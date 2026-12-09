@@ -1,0 +1,156 @@
+# The post-quantum server keys of the platform's fronts (server platformauth
+# and taskworker/work/platform_auth_watch.go; connect PLATFORM-AUTH.md, G2),
+# file provisioned into grafana unified alerting (written to
+# <runDir>/provisioning/alerting by main.go at container start).
+#
+# One issuing job holds the root and issues each front host a fresh
+# ML-DSA-87 server key every day, in a 30-minute window from 00:20 UTC, valid
+# 72 hours (owner decision D4). Every issue is a row of the issue log. Every
+# 10 minutes one taskworker reads it and exports, for 30 minutes:
+#   - urnetwork_taskworker_platform_auth_unscheduled_issues: issues in the
+#     last two days the daily schedule did not make, by hand or outside its
+#     window;
+#   - urnetwork_taskworker_platform_auth_key_end_timestamp_seconds{front_host}:
+#     when each front host's newest key ends, 0 for a host with none (its
+#     label is front_host: host is the metrics push's own);
+#   - urnetwork_taskworker_platform_auth_watch_run_timestamp_seconds.
+# The taskworker's [platformauth] log lines name each unscheduled issue: its
+# host, time, issuer and schedule.
+#
+# PlatformAuthUnscheduledIssue pages on any issue outside the schedule: the
+# owner's own manual issue, which is expected and says so, or a use of the
+# root that nobody planned.
+#
+# PlatformAuthKeyEnding warns when a front host's newest key ends within a
+# day: a daily issue was missed, so the host has a day left before its fronts
+# stop proving. A host that never had a key (0) does not warn; its fronts
+# count no_key in urnetwork_connect_platform_auth_proofs_total.
+#
+# PlatformAuthWatchStopped warns when no taskworker has exported a run for an
+# hour. The unscheduled and ending rules are quiet on missing data, so they
+# stay quiet in an env without the watch; PlatformAuthWatchStopped names env
+# main.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: platform-auth
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: platform-auth-unscheduled-issue
+        title: PlatformAuthUnscheduledIssue
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env) (urnetwork_taskworker_platform_auth_unscheduled_issues)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: platform-auth, severity: page}
+        annotations:
+          summary: "{{ $labels.env }}: {{ $values.A }} post-quantum server key(s) were issued for the fronts outside the daily schedule (00:20-00:50 UTC) in the last two days. The taskworker log's [platformauth] lines name each: host, time, issuer and schedule. If nobody issued by hand, treat the root as exposed: issue under the spare root and rotate (connect PLATFORM-AUTH.md §2)."
+        isPaused: false
+
+      - uid: platform-auth-key-ending
+        title: PlatformAuthKeyEnding
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(min by (env, front_host) (urnetwork_taskworker_platform_auth_key_end_timestamp_seconds > 0) - time()) / 3600'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [24], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: platform-auth, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the newest post-quantum server key of {{ $labels.front_host }} ends in {{ $values.A }} hours: a daily issue was missed. Check the issuer's timer and its log; an issue by hand (taskworker platform-auth-issue --manual) gives the host three days."
+        isPaused: false
+
+      - uid: platform-auth-watch-stopped
+        title: PlatformAuthWatchStopped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'absent(urnetwork_taskworker_platform_auth_watch_run_timestamp_seconds{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: platform-auth, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: no taskworker has finished a platform-auth watch run for an hour, so an unscheduled issue or a missed one goes unseen. Look for the platform_auth_watch task (pending_task, run_once_key platform_auth_watch); a taskworker restart schedules the chain again."
+        isPaused: false
