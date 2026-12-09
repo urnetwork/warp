@@ -11,19 +11,19 @@ import (
 func TestGetLatestVersionLogsNothing(t *testing.T) {
 	output := captureErrOutput(t)
 	worker := &RunWorker{
-		dynamoClient:    fixedDeploymentVersionClient{version: "1.2.3"},
+		dynamoClient:    fixedDeploymentVersionClient{version: "1.2.3", imageDigest: fixtureImageDigest},
 		env:             "fixture",
 		service:         "worker",
 		block:           "g1",
 		configMountMode: MOUNT_MODE_NO,
 	}
 	for i := 0; i < 3; i += 1 {
-		latestVersion, latestConfigVersion, err := worker.getLatestVersion()
+		latestVersion, latestImageDigest, latestConfigVersion, err := worker.getLatestVersion()
 		if err != nil {
 			t.Fatalf("read %d: %s", i, err)
 		}
-		if latestVersion == nil || latestVersion.String() != "1.2.3" || latestConfigVersion != nil {
-			t.Fatalf("read %d: versions %v, %v", i, latestVersion, latestConfigVersion)
+		if latestVersion == nil || latestVersion.String() != "1.2.3" || latestImageDigest != fixtureImageDigest || latestConfigVersion != nil {
+			t.Fatalf("read %d: versions %v at %q, %v", i, latestVersion, latestImageDigest, latestConfigVersion)
 		}
 	}
 	if output.Len() != 0 {

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-semver/semver"
+	"github.com/urnetwork/warp/warpctl/dynamo"
 )
 
 // Runs the worker's Run until it returns, as `service run` does. Run owns the
@@ -61,10 +62,10 @@ func (self *lbAltRunEvents) recorded() []string {
 // A deployment version client whose every read records a version poll, ends
 // the worker and fails, so Run deploys nothing.
 func lbAltQuitOnVersionPoll(worker *RunWorker, events *lbAltRunEvents) deploymentVersionClient {
-	poll := func(ctx context.Context) (string, error) {
+	poll := func(ctx context.Context) (dynamo.DeploymentTarget, error) {
 		events.record("poll version")
 		worker.quitEvent.Set()
-		return "", errors.New("fixture version poll")
+		return dynamo.DeploymentTarget{}, errors.New("fixture version poll")
 	}
 	return deploymentVersionFuncs{get: poll, consistent: poll}
 }
@@ -191,6 +192,7 @@ func TestLbAltWorkerRunRetriesAPendingSplitRemoval(t *testing.T) {
 	worker.lbAlt = false
 	worker.lbAltBlocks = nil
 	worker.deployedVersion = semver.New("1.0.0")
+	worker.deployedImageDigest = fixtureImageDigest
 	worker.dynamoClient = lbAltQuitOnVersionPoll(worker, events)
 	// a removal that failed after the nginx cutover, now due
 	worker.lbAltState = lbAltWorkerState{splitRemovalPending: true}

@@ -13,23 +13,25 @@ import (
 	"time"
 
 	"github.com/coreos/go-semver/semver"
+	"github.com/urnetwork/warp/warpctl/dynamo"
 )
 
+// A deployment record each read takes from a func.
 type deploymentVersionFuncs struct {
-	get        func(context.Context) (string, error)
-	consistent func(context.Context) (string, error)
+	get        func(context.Context) (dynamo.DeploymentTarget, error)
+	consistent func(context.Context) (dynamo.DeploymentTarget, error)
 }
 
-func (c deploymentVersionFuncs) GetLatestVersion(ctx context.Context, _, _, _ string) (string, error) {
+func (c deploymentVersionFuncs) GetLatestTarget(ctx context.Context, _, _, _ string) (dynamo.DeploymentTarget, error) {
 	return c.get(ctx)
 }
 
-func (c deploymentVersionFuncs) GetLatestVersionConsistent(ctx context.Context, _, _, _ string) (string, error) {
+func (c deploymentVersionFuncs) GetLatestTargetConsistent(ctx context.Context, _, _, _ string) (dynamo.DeploymentTarget, error) {
 	return c.consistent(ctx)
 }
 
 func TestDeploymentTargetGuardsActualStart(t *testing.T) {
-	for _, scenario := range []string{"read-error", "invalid-version", "changed-version", "pull-changes-version", "pull-changes-config", "pull-cancels", "final-read-error", "unchanged"} {
+	for _, scenario := range []string{"read-error", "invalid-version", "changed-version", "changed-image-digest", "missing-image-digest", "pull-changes-version", "pull-changes-config", "pull-cancels", "final-read-error", "unchanged"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newPromotionLeaseFixture(t, false)
 			worker := f.workers[0]
@@ -44,7 +46,15 @@ func TestDeploymentTargetGuardsActualStart(t *testing.T) {
 				worker.configMountMode = MOUNT_MODE_YES
 				worker.deployedConfigVersion = semver.New("1.0.0")
 			}
-			worker.dynamoClient = deploymentVersionFuncs{consistent: func(ctx context.Context) (string, error) {
+			// the record re-pins the same version to other content, or to none
+			imageDigest := fixtureImageDigest
+			switch scenario {
+			case "changed-image-digest":
+				imageDigest = "sha256:" + strings.Repeat("e", 64)
+			case "missing-image-digest":
+				imageDigest = ""
+			}
+			readVersion := func(ctx context.Context) (string, error) {
 				reads++
 				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > WarpPollTimeout {
 					t.Error("selector read has no existing poll-time bound")
@@ -62,10 +72,18 @@ func TestDeploymentTargetGuardsActualStart(t *testing.T) {
 					}
 				}
 				return version, ctx.Err()
+			}
+			worker.dynamoClient = deploymentVersionFuncs{consistent: func(ctx context.Context) (dynamo.DeploymentTarget, error) {
+				version, err := readVersion(ctx)
+				return dynamo.DeploymentTarget{Version: version, ImageDigest: imageDigest}, err
 			}}
 			runAndLogFunc = func(cmd *exec.Cmd) error {
 				if !strings.Contains(strings.Join(cmd.Args, " "), "docker pull ") {
 					return fmt.Errorf("unexpected fixture operation %v", cmd.Args)
+				}
+				// only the pinned content is ever pulled
+				if image := cmd.Args[len(cmd.Args)-1]; image != "fixture/test-connect@"+fixtureImageDigest {
+					return fmt.Errorf("pulled %s, not the pinned image", image)
 				}
 				pulls++
 				switch scenario {
@@ -109,8 +127,10 @@ func TestRunWorkerTargetChangesDuringPromotedDrain(t *testing.T) {
 	worker := f.workers[0]
 	worker.deployedVersion = nil
 	var selected atomic.Value
-	selected.Store("1.0.0")
-	get := func(ctx context.Context) (string, error) { return selected.Load().(string), ctx.Err() }
+	selected.Store(dynamo.DeploymentTarget{Version: "1.0.0", ImageDigest: fixtureImageDigest})
+	get := func(ctx context.Context) (dynamo.DeploymentTarget, error) {
+		return selected.Load().(dynamo.DeploymentTarget), ctx.Err()
+	}
 	worker.dynamoClient = deploymentVersionFuncs{get: get, consistent: get}
 	stateFile := filepath.Join(f.home, "running-containers")
 	if err := os.WriteFile(stateFile, nil, 0o600); err != nil {
@@ -170,7 +190,9 @@ esac
 	promotionLeaseAwait(t, f.started[0], "candidate A did not start")
 	f.allowReady[0]()
 	promotionLeaseAwait(t, f.draining[0], "candidate A did not promote before old drain")
-	selected.Store("2.0.0")
+	// the next release: a new version pinned to its own image
+	nextImageDigest := "sha256:" + strings.Repeat("2", 64)
+	selected.Store(dynamo.DeploymentTarget{Version: "2.0.0", ImageDigest: nextImageDigest})
 	if pulls.Load() != 1 {
 		t.Fatal("another candidate started before original drain completed")
 	}
@@ -182,7 +204,7 @@ esac
 	f.finishDrain[0]()
 	select {
 	case image := <-nextPull:
-		if image != "fixture/test-connect:2.0.0" {
+		if image != "fixture/test-connect@"+nextImageDigest {
 			t.Fatalf("next ordinary poll pulled %s", image)
 		}
 	case <-time.After(8 * time.Second):

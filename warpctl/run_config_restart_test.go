@@ -116,6 +116,7 @@ func TestRunWorkerHoldsNewerHandDeployedBlockForRestartFalseConfig(t *testing.T)
 		},
 		// built by hand after the nightly minted its version code
 		deployedVersion:       semver.New("2026.9.25-devhost+1055000500"),
+		deployedImageDigest:   fixtureImageDigest,
 		deployedConfigVersion: semver.New("2026.9.24+1054000000"),
 	}
 	captureErrOutput(t)
@@ -231,7 +232,7 @@ func runConfigPushPoll(t *testing.T, poll configPushPoll) configPushDecision {
 			ConfigHome:      &configHome,
 			DockerNamespace: &namespace,
 		}},
-		dynamoClient:          fixedDeploymentVersionClient{version: poll.deployed.String()},
+		dynamoClient:          fixedDeploymentVersionClient{version: poll.deployed.String(), imageDigest: fixtureImageDigest},
 		env:                   "test",
 		service:               "taskworker",
 		block:                 "g1",
@@ -243,6 +244,7 @@ func runConfigPushPoll(t *testing.T, poll configPushPoll) configPushDecision {
 		dataMountMode:         MOUNT_MODE_NO,
 		dockerMountMode:       MOUNT_MODE_NO,
 		deployedVersion:       poll.deployed,
+		deployedImageDigest:   fixtureImageDigest,
 		deployedConfigVersion: semver.New(configPushOldConfig),
 	}
 
@@ -381,6 +383,7 @@ func TestRunWorkerHoldsConfigVersionAndLogsOnce(t *testing.T) {
 			warpSettings: &WarpSettings{ConfigHome: &configHome},
 		},
 		deployedVersion:       semver.New("2026.9.24+1054000000"),
+		deployedImageDigest:   fixtureImageDigest,
 		deployedConfigVersion: semver.New("2026.9.24+1054000000"),
 	}
 	output := captureErrOutput(t)

@@ -4,8 +4,10 @@ Warp control. Fluid iteration and zero downtime continuous release on any server
 ```
 warpctl stage version local
 warpctl build <env> <service>/Makefile
-warpctl deploy <env> <service> latest-local --percent=50
+warpctl deploy <env> <service> latest-local --percent=50 --image-digest=sha256:<digest>
 ```
+
+Every deploy pins the image by the digest of the pushed image index; hosts run only that content. See [warpctl/IMAGE-DIGESTS.md](warpctl/IMAGE-DIGESTS.md).
 
 
 ## Overview
@@ -300,8 +302,10 @@ done
 ```
 warpctl stage version local
 warpctl build <env> <service>/Makefile
-warpctl deploy <env> <service> latest-local --percent=50
+warpctl deploy <env> <service> latest-local --percent=50 --image-digest=sha256:<digest>
 ```
+
+`<digest>` is the `Digest:` line of `docker buildx imagetools inspect <namespace>/<env>-<service>:<version>` right after the build. See [warpctl/IMAGE-DIGESTS.md](warpctl/IMAGE-DIGESTS.md).
 
 
 ## Build

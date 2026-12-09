@@ -180,7 +180,8 @@ func newLbAltWorkerFixture(t *testing.T) *lbAltWorkerFixture {
 		args := strings.Join(cmd.Args, " ")
 		switch {
 		case strings.Contains(args, "docker image inspect"):
-			return []byte("sha256:" + strings.Repeat("1", 64)), nil
+			// the image store names the pulled image by its pinned reference
+			return []byte("sha256:" + strings.Repeat("1", 64) + " " + cmd.Args[len(cmd.Args)-1]), nil
 		case strings.Contains(args, "docker run "):
 			f.dockerRunArgs = append(f.dockerRunArgs, slices.Clone(cmd.Args))
 			f.record("start")
@@ -268,14 +269,14 @@ func newLbAltWorkerFixture(t *testing.T) *lbAltWorkerFixture {
 	namespace := "fixture"
 	f.worker = &RunWorker{
 		warpState:       &WarpState{warpSettings: &WarpSettings{DockerNamespace: &namespace}},
-		dynamoClient:    fixedDeploymentVersionClient{version: "1.0.0"},
+		dynamoClient:    fixedDeploymentVersionClient{version: "1.0.0", imageDigest: fixtureImageDigest},
 		env:             "test",
 		service:         "connect",
 		block:           "g1",
 		hostNetworking:  true,
 		statusMode:      STATUS_MODE_STANDARD,
 		portBlocks:      parsePortBlocks(fmt.Sprintf("80:7000:%d;443:7001:7301;4053:7002:7302", statusPort)),
-		deployedVersion: semver.New("1.0.0"),
+		deployedVersion: semver.New("1.0.0"), deployedImageDigest: fixtureImageDigest,
 		quitEvent:       warp.NewEvent(),
 		vaultMountMode:  MOUNT_MODE_NO,
 		configMountMode: MOUNT_MODE_NO,
@@ -654,11 +655,11 @@ func TestLbAltWorkerPromotionRetryChecksTheSelector(t *testing.T) {
 	}
 	f.setRunningContainers(lbAltFixtureContainerId, "c0ffee222222")
 	f.chainsErr = nil
-	f.worker.dynamoClient = fixedDeploymentVersionClient{version: "unreadable"}
+	f.worker.dynamoClient = fixedDeploymentVersionClient{version: "unreadable", imageDigest: fixtureImageDigest}
 	if err := f.worker.completePendingDeployment(true); err == nil || f.worker.pendingDeployment == nil || len(f.chainsCalls) != 1 || slices.Contains(f.events, "stop") {
 		t.Fatalf("unreadable selector returned %v, events %v", err, f.events)
 	}
-	f.worker.dynamoClient = fixedDeploymentVersionClient{version: "2.0.0"}
+	f.worker.dynamoClient = fixedDeploymentVersionClient{version: "2.0.0", imageDigest: fixtureImageDigest}
 	run := runAndLogFunc
 	runAndLogFunc = func(cmd *exec.Cmd) error {
 		if strings.Contains(strings.Join(cmd.Args, " "), "docker container stop ") && cmd.Args[len(cmd.Args)-1] != lbAltFixtureContainerId {
@@ -678,7 +679,7 @@ func TestLbAltWorkerPromotionRetryChecksTheSelector(t *testing.T) {
 		t.Fatalf("failed IPv6 census returned %v, events %v", err, f.events)
 	}
 	sudo2Func = nil
-	f.worker.dynamoClient = fixedDeploymentVersionClient{version: "1.0.0"}
+	f.worker.dynamoClient = fixedDeploymentVersionClient{version: "1.0.0", imageDigest: fixtureImageDigest}
 	err := f.worker.completePendingDeployment(true)
 	if !errors.Is(err, errDeploymentTargetChanged) || f.worker.pendingDeployment != nil || len(f.chainsCalls) != 1 || slices.Contains(f.events, "cutover") {
 		t.Fatalf("superseded promotion returned %v, events %v", err, f.events)
@@ -709,7 +710,7 @@ func TestLbAltWorkerRecoversTheAbandonedCandidatesPort(t *testing.T) {
 	}
 	f.setRunningContainers(lbAltFixtureContainerId, "c0ffee222222")
 	quiet.listenRows += row(f.statusPort)
-	f.worker.dynamoClient = fixedDeploymentVersionClient{version: "2.0.0"}
+	f.worker.dynamoClient = fixedDeploymentVersionClient{version: "2.0.0", imageDigest: fixtureImageDigest}
 	f.readinessErr = errors.New("fixture candidate listener unavailable")
 	run := runAndLogFunc
 	runAndLogFunc = func(cmd *exec.Cmd) error {
@@ -873,7 +874,7 @@ func TestLbAltWorkerReplacesUnrecoverablePromotion(t *testing.T) {
 		case "exited":
 			f.setRunningContainers("c0ffee222222")
 		case "superseded":
-			f.worker.dynamoClient = fixedDeploymentVersionClient{version: "2.0.0"}
+			f.worker.dynamoClient = fixedDeploymentVersionClient{version: "2.0.0", imageDigest: fixtureImageDigest}
 		case "draining":
 			f.readinessErr = acceptLbAltStatus(http.StatusOK, nil, []byte(`{"status":"draining"}`), "", "", nil, 1)
 		}
@@ -988,14 +989,14 @@ func newLbAltLbFixture(t *testing.T, lbAlt bool) *lbAltLbFixture {
 	namespace := "fixture"
 	lbFixture.worker = &RunWorker{
 		warpState:       &WarpState{warpSettings: &WarpSettings{DockerNamespace: &namespace}},
-		dynamoClient:    fixedDeploymentVersionClient{version: "1.0.0"},
+		dynamoClient:    fixedDeploymentVersionClient{version: "1.0.0", imageDigest: fixtureImageDigest},
 		env:             "test",
 		service:         "lb",
 		block:           "edge-a.example-eth1",
 		hostNetworking:  true,
 		statusMode:      STATUS_MODE_STANDARD,
 		portBlocks:      parsePortBlocks(fmt.Sprintf("80:7000:%d;443:7001:7301", f.statusPort)),
-		deployedVersion: semver.New("1.0.0"),
+		deployedVersion: semver.New("1.0.0"), deployedImageDigest: fixtureImageDigest,
 		quitEvent:       warp.NewEvent(),
 		vaultMountMode:  MOUNT_MODE_NO,
 		configMountMode: MOUNT_MODE_NO,

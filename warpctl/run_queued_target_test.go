@@ -27,14 +27,24 @@ type queuedTargetLogWriter struct {
 	selected chan struct{}
 }
 
-type fixedDeploymentVersionClient struct{ version string }
-
-func (c fixedDeploymentVersionClient) GetLatestVersion(ctx context.Context, _, _, _ string) (string, error) {
-	return c.version, ctx.Err()
+// A deployment record that always selects version, pinned to imageDigest.
+type fixedDeploymentVersionClient struct {
+	version     string
+	imageDigest string
 }
 
-func (c fixedDeploymentVersionClient) GetLatestVersionConsistent(ctx context.Context, _, _, _ string) (string, error) {
-	return c.version, ctx.Err()
+func (c fixedDeploymentVersionClient) GetLatestTarget(ctx context.Context, _, _, _ string) (dynamo.DeploymentTarget, error) {
+	return dynamo.DeploymentTarget{Version: c.version, ImageDigest: c.imageDigest}, ctx.Err()
+}
+
+func (c fixedDeploymentVersionClient) GetLatestTargetConsistent(ctx context.Context, _, _, _ string) (dynamo.DeploymentTarget, error) {
+	return dynamo.DeploymentTarget{Version: c.version, ImageDigest: c.imageDigest}, ctx.Err()
+}
+
+// The digest each selected version's record pins: one image per release.
+var queuedTargetImageDigests = map[string]string{
+	"1.0.0": "sha256:" + strings.Repeat("a", 64),
+	"2.0.0": "sha256:" + strings.Repeat("b", 64),
 }
 
 type queuedTargetControl struct {
@@ -151,7 +161,11 @@ func testRunWorkerQueuedTarget(t *testing.T, control queuedTargetControl) {
 		}
 		reads.Add(1)
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
-		json.NewEncoder(w).Encode(map[string]any{"Item": map[string]any{"version": map[string]string{"S": selected.Load().(string)}}})
+		version := selected.Load().(string)
+		json.NewEncoder(w).Encode(map[string]any{"Item": map[string]any{
+			"version":      map[string]string{"S": version},
+			"image-digest": map[string]string{"S": queuedTargetImageDigests[version]},
+		}})
 	}))
 	defer selector.Close()
 	awsEmpty := filepath.Join(home, "aws-empty")
@@ -320,7 +334,7 @@ func testRunWorkerQueuedTarget(t *testing.T, control queuedTargetControl) {
 	select {
 	case target := <-pulled:
 		t.Logf("native lease released; first pull=%s config=%s; selector reads=%d strong=%d", target.image, target.config, reads.Load(), strongReads.Load())
-		if target.image != "fixture/test-connect:"+wantVersion || target.config != wantConfig {
+		if target.image != "fixture/test-connect@"+queuedTargetImageDigests[wantVersion] || target.config != wantConfig {
 			t.Fatalf("queued obsolete target reached Docker pull: got %+v, want service%s config%s", target, wantVersion, wantConfig)
 		}
 		if strongReads.Load() == 0 {

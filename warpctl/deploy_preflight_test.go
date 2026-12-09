@@ -39,11 +39,13 @@ func TestDeployPreflightSharesGuardsAndPerformsNoMutations(t *testing.T) {
 				t.Fatal(failure)
 			}
 			for _, event := range f.events {
-				if !strings.HasPrefix(event, "read:") && !strings.HasPrefix(event, "sample:") && !strings.HasPrefix(event, "image:") {
+				if !strings.HasPrefix(event, "read:") && !strings.HasPrefix(event, "sample:") && !strings.HasPrefix(event, "image:") && event != "inspect" {
 					t.Fatalf("preflight mutated or polled rollout: %s", event)
 				}
 			}
-			image := "image:fixture/test-svc-a:2.0.0"
+			// the target version's pinned index read ("inspect"), or before
+			// the image exists, the current version's existence read
+			image := "inspect"
 			if future {
 				image = "image:fixture/test-svc-a:1.0.0"
 			}

@@ -120,38 +120,58 @@ func TestContainerNamePrefixFilterSeparatesG1FromG10(t *testing.T) {
 	}
 }
 
-func TestInspectPulledImageDigestReturnsExactDockerIdentity(t *testing.T) {
+// The pulled pinned image resolves to the id Docker runs, and only when the
+// image store holds it under the pinned digest, named with or without the
+// default registry's prefix.
+func TestInspectPinnedImageReturnsDockerIdOfPinnedImage(t *testing.T) {
 	previousOutAndLog := outAndLogFunc
-	want := "sha256:" + strings.Repeat("a", 64)
-	var commandArgs []string
-	outAndLogFunc = func(cmd *exec.Cmd) ([]byte, error) {
-		commandArgs = append([]string(nil), cmd.Args...)
-		return []byte(want + "\n"), nil
-	}
 	t.Cleanup(func() { outAndLogFunc = previousOutAndLog })
-
-	got, err := inspectPulledImageDigest("example.invalid/main-api:release")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Fatalf("image digest = %q, want %q", got, want)
-	}
-	command := strings.Join(commandArgs, " ")
-	if !strings.Contains(command, "docker image inspect --format={{.Id}} example.invalid/main-api:release") {
-		t.Fatalf("inspect command = %q", command)
+	imageId := "sha256:" + strings.Repeat("a", 64)
+	imageRef := "example.invalid/main-api@" + fixtureImageDigest
+	for _, repoDigests := range []string{
+		" " + imageRef,
+		" example.invalid/main-api@sha256:" + strings.Repeat("b", 64) + " " + imageRef,
+		" docker.io/" + imageRef,
+	} {
+		var commandArgs []string
+		outAndLogFunc = func(cmd *exec.Cmd) ([]byte, error) {
+			commandArgs = append([]string(nil), cmd.Args...)
+			return []byte(imageId + repoDigests + "\n"), nil
+		}
+		got, err := inspectPinnedImage(imageRef)
+		if err != nil {
+			t.Fatalf("repo digests %q: %v", repoDigests, err)
+		}
+		if got != imageId {
+			t.Fatalf("image id = %q, want %q", got, imageId)
+		}
+		command := strings.Join(commandArgs, " ")
+		if !strings.Contains(command, "docker image inspect --format={{.Id}}{{range .RepoDigests}} {{.}}{{end}} "+imageRef) {
+			t.Fatalf("inspect command = %q", command)
+		}
 	}
 }
 
-func TestInspectPulledImageDigestRejectsMutableOrMalformedIdentity(t *testing.T) {
+// An image the store holds under other content, under no digest, or without a
+// content id is refused.
+func TestInspectPinnedImageRefusesOtherContent(t *testing.T) {
 	previousOutAndLog := outAndLogFunc
-	outAndLogFunc = func(*exec.Cmd) ([]byte, error) {
-		return []byte("example.invalid/main-api:latest\n"), nil
-	}
 	t.Cleanup(func() { outAndLogFunc = previousOutAndLog })
-
-	if _, err := inspectPulledImageDigest("example.invalid/main-api:latest"); err == nil {
-		t.Fatal("mutable image tag accepted as a content identity")
+	imageId := "sha256:" + strings.Repeat("a", 64)
+	imageRef := "example.invalid/main-api@" + fixtureImageDigest
+	for _, output := range []string{
+		imageId + " example.invalid/main-api@sha256:" + strings.Repeat("b", 64),
+		imageId + " example.invalid/other-api@" + fixtureImageDigest,
+		imageId,
+		"example.invalid/main-api:latest " + imageRef,
+		"",
+	} {
+		outAndLogFunc = func(*exec.Cmd) ([]byte, error) {
+			return []byte(output + "\n"), nil
+		}
+		if got, err := inspectPinnedImage(imageRef); err == nil {
+			t.Errorf("inspect output %q accepted as the pinned image (id %q)", output, got)
+		}
 	}
 }
 

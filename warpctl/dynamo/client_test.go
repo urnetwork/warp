@@ -15,6 +15,9 @@ import (
 	"github.com/urnetwork/warp/warpctl/dynamo"
 )
 
+// A synthetic image index digest; no registry holds it.
+const testImageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 // TestClientLive writes and reads the real deployment-blocks table in
 // us-west-1 (key dev-warpctl-test) with the AWS credentials in the
 // environment. It runs only with WARP_DYNAMO_LIVE=1;
@@ -31,33 +34,39 @@ func TestClientLive(t *testing.T) {
 
 	ctx := context.Background()
 
-	err = dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0")
+	err = dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", testImageDigest)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	lv, err := dc.GetLatestVersion(ctx, "dev", "warpctl", "test")
+	target, err := dc.GetLatestTarget(ctx, "dev", "warpctl", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if lv != "1.0.0" {
-		t.Fatalf("expected 1.0.0, got %s", lv)
+	if target != (dynamo.DeploymentTarget{Version: "1.0.0", ImageDigest: testImageDigest}) {
+		t.Fatalf("expected 1.0.0 at %s, got %+v", testImageDigest, target)
 	}
 
 }
 
-// The TestClientLive round trip against a loopback fake of the two DynamoDB
-// operations the client uses, with fixture credentials and none of the
-// caller's AWS profile, files, metadata service or endpoint-ignore setting.
-func TestClientUpdateThenGetLatestVersion(t *testing.T) {
-	type request struct {
-		target string
-		body   map[string]any
-	}
-	var mu sync.Mutex
-	var requests []request
-	var item any
+type loopbackRequest struct {
+	target string
+	body   map[string]any
+}
+
+// A loopback fake of the DynamoDB operations the client uses, with fixture
+// credentials and none of the caller's AWS profile, files, metadata service or
+// endpoint-ignore setting. respond answers each request; every request is
+// recorded in order.
+type loopbackDynamo struct {
+	stateLock sync.Mutex
+	requests  []loopbackRequest
+}
+
+func newLoopbackDynamo(t *testing.T, respond func(target string, body map[string]any) any) (*loopbackDynamo, *dynamo.Client) {
+	t.Helper()
+	loopback := &loopbackDynamo{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if auth := r.Header.Get("Authorization"); !strings.Contains(auth, "/us-west-1/dynamodb/aws4_request") {
 			t.Errorf("request is not signed for dynamodb in us-west-1: %q", auth)
@@ -66,22 +75,14 @@ func TestClientUpdateThenGetLatestVersion(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		mu.Lock()
-		defer mu.Unlock()
 		target := r.Header.Get("X-Amz-Target")
-		requests = append(requests, request{target: target, body: body})
+		loopback.stateLock.Lock()
+		loopback.requests = append(loopback.requests, loopbackRequest{target: target, body: body})
+		loopback.stateLock.Unlock()
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
-		switch target {
-		case "DynamoDB_20120810.PutItem":
-			item = body["Item"]
-			w.Write([]byte("{}"))
-		case "DynamoDB_20120810.GetItem":
-			json.NewEncoder(w).Encode(map[string]any{"Item": item})
-		default:
-			http.Error(w, "unexpected operation", 400)
-		}
+		json.NewEncoder(w).Encode(respond(target, body))
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 	awsEmpty := filepath.Join(t.TempDir(), "aws-empty")
 	if err := os.WriteFile(awsEmpty, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -90,17 +91,40 @@ func TestClientUpdateThenGetLatestVersion(t *testing.T) {
 		"AWS_ACCESS_KEY_ID": "fixture", "AWS_SECRET_ACCESS_KEY": "fixture", "AWS_SESSION_TOKEN": "",
 		"AWS_PROFILE": "", "AWS_SHARED_CREDENTIALS_FILE": awsEmpty, "AWS_CONFIG_FILE": awsEmpty,
 		"AWS_EC2_METADATA_DISABLED": "true", "AWS_ENDPOINT_URL_DYNAMODB": server.URL,
-		"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "",
+		"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "", "AWS_MAX_ATTEMPTS": "1",
 	} {
 		t.Setenv(key, value)
 	}
-
 	dc, err := dynamo.NewClient()
 	if err != nil {
 		t.Fatal(err)
 	}
+	return loopback, dc
+}
+
+func (self *loopbackDynamo) recorded() []loopbackRequest {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return append([]loopbackRequest(nil), self.requests...)
+}
+
+// The TestClientLive round trip offline: the version and its image digest are
+// written in one item and read back together.
+func TestClientUpdateThenGetLatestVersion(t *testing.T) {
+	var item any
+	loopback, dc := newLoopbackDynamo(t, func(target string, body map[string]any) any {
+		switch target {
+		case "DynamoDB_20120810.PutItem":
+			item = body["Item"]
+			return map[string]any{}
+		case "DynamoDB_20120810.GetItem":
+			return map[string]any{"Item": item}
+		}
+		t.Errorf("unexpected operation %q", target)
+		return map[string]any{}
+	})
 	ctx := context.Background()
-	if err := dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0"); err != nil {
+	if err := dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", testImageDigest); err != nil {
 		t.Fatal(err)
 	}
 	lv, err := dc.GetLatestVersion(ctx, "dev", "warpctl", "test")
@@ -110,22 +134,96 @@ func TestClientUpdateThenGetLatestVersion(t *testing.T) {
 	if lv != "1.0.0" {
 		t.Fatalf("expected 1.0.0, got %s", lv)
 	}
+	target, err := dc.GetLatestTargetConsistent(ctx, "dev", "warpctl", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target != (dynamo.DeploymentTarget{Version: "1.0.0", ImageDigest: testImageDigest}) {
+		t.Fatalf("target = %+v, want 1.0.0 at %s", target, testImageDigest)
+	}
 
 	key := map[string]any{"S": "dev-warpctl-test"}
-	want := []request{
+	want := []loopbackRequest{
 		{target: "DynamoDB_20120810.PutItem", body: map[string]any{
 			"TableName": "deployment-blocks",
-			"Item":      map[string]any{"env-service-block": key, "version": map[string]any{"S": "1.0.0"}},
+			"Item": map[string]any{
+				"env-service-block": key,
+				"version":           map[string]any{"S": "1.0.0"},
+				"image-digest":      map[string]any{"S": testImageDigest},
+			},
 		}},
 		{target: "DynamoDB_20120810.GetItem", body: map[string]any{
 			"TableName":      "deployment-blocks",
 			"Key":            map[string]any{"env-service-block": key},
 			"ConsistentRead": false,
 		}},
+		{target: "DynamoDB_20120810.GetItem", body: map[string]any{
+			"TableName":      "deployment-blocks",
+			"Key":            map[string]any{"env-service-block": key},
+			"ConsistentRead": true,
+		}},
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !reflect.DeepEqual(requests, want) {
-		t.Fatalf("requests = %+v, want %+v", requests, want)
+	if got := loopback.recorded(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("requests = %+v, want %+v", got, want)
+	}
+}
+
+// No write can leave a block's record without a valid image digest: the
+// client refuses before sending anything.
+func TestClientRefusesWriteWithoutValidImageDigest(t *testing.T) {
+	loopback, dc := newLoopbackDynamo(t, func(target string, body map[string]any) any {
+		t.Errorf("a refused write reached the table: %s", target)
+		return map[string]any{}
+	})
+	ctx := context.Background()
+	for _, imageDigest := range []string{
+		"",
+		"sha256:0123",
+		"sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+		"sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	} {
+		if err := dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", imageDigest); err == nil {
+			t.Errorf("UpdateVersion accepted image digest %q", imageDigest)
+		}
+		if err := dc.InitializeVersion(ctx, "dev", "warpctl", "test", "1.0.0", imageDigest); err == nil {
+			t.Errorf("InitializeVersion accepted image digest %q", imageDigest)
+		}
+	}
+	if requests := loopback.recorded(); len(requests) != 0 {
+		t.Fatalf("refused writes sent %d requests", len(requests))
+	}
+}
+
+// A record written before digests were pinned reads as its version with no
+// image digest, which the caller must refuse; a digest of the wrong type is
+// an error.
+func TestClientReadsRecordWithoutImageDigest(t *testing.T) {
+	item := map[string]any{"version": map[string]any{"S": "1.0.0"}}
+	_, dc := newLoopbackDynamo(t, func(target string, body map[string]any) any {
+		return map[string]any{"Item": item}
+	})
+	ctx := context.Background()
+	target, err := dc.GetLatestTarget(ctx, "dev", "warpctl", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target != (dynamo.DeploymentTarget{Version: "1.0.0"}) {
+		t.Fatalf("target = %+v, want version 1.0.0 with no image digest", target)
+	}
+	record, err := dc.GetDeploymentRecordConsistent(ctx, "dev", "warpctl", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *record != (dynamo.DeploymentRecord{Version: "1.0.0"}) {
+		t.Fatalf("record = %+v, want version 1.0.0 with no image digest", *record)
+	}
+
+	item["image-digest"] = map[string]any{"N": "1"}
+	if _, err := dc.GetLatestTarget(ctx, "dev", "warpctl", "test"); err == nil {
+		t.Fatal("a non-string image digest was read")
+	}
+	if _, err := dc.GetDeploymentRecordConsistent(ctx, "dev", "warpctl", "test"); err == nil {
+		t.Fatal("a non-string image digest was read into the deployment record")
 	}
 }

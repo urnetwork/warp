@@ -66,18 +66,19 @@ Usage:
     warpctl deploy <env> <service>
         (latest-local | latest-beta | latest | <version>)
         (<blocks>... | --percent=<percent>)
+        [--image-digest=<image_digest>]
         [--only-older] [--initialize-unset] [--timeout=<timeout>]
         [--preflight] [--allow-missing-image]
         [--set-latest]
-    warpctl deploy-local <env> <service> [--percent=<percent>]
-    warpctl deploy-beta <env> <service> [--percent=<percent>]
-    warpctl deploy-release <env> <service> [--percent=<percent>]
+    warpctl deploy-local <env> <service> [--percent=<percent>] [--image-digest=<image_digest>]
+    warpctl deploy-beta <env> <service> [--percent=<percent>] [--image-digest=<image_digest>]
+    warpctl deploy-release <env> <service> [--percent=<percent>] [--image-digest=<image_digest>]
     warpctl ls version [-b] [-d]
     warpctl ls version-code
     warpctl ls docker-namespace
     warpctl ls services [<env>]
     warpctl ls service-blocks [<env> [<service>]]
-    warpctl ls versions <env> [<service> [<blocks>...]] [--sample | --repo]
+    warpctl ls versions <env> [<service> [<blocks>...]] [--sample | --repo | --digests]
     warpctl lb blocks <env>
     warpctl lb hosts <env>
         [--envalias=<envalias>]
@@ -206,7 +207,13 @@ Options:
     --preflight                Read deployment guards and selectors, then exit before any mutation or announcement.
     --allow-missing-image      Only with --preflight: omit the future versioned-image check before building.
                                Exact same-version initializations are no-ops. Cannot use --set-latest.
+    --image-digest=<image_digest>  The sha256 digest of the version's image index, as its build recorded it
+                               (the builder's image receipt; for a hand build, the Digest line of
+                               docker buildx imagetools inspect after the push). Required: deploy refuses
+                               without it, refuses when the registry's tag names other content, and pins it
+                               in each block's deployment record. Hosts pull and run only <image>@<digest>.
     --repo                     List versions from the docker repo.
+    --digests                  List each block's deployment record with the image digest that pins it.
     --sample                   List versions from sampling deployed status (the method used by deploy).
     --timeout=<timeout>        Convergence timeout as a duration (default 120s).
                                0 promotes the version without polling; negative waits indefinitely.
@@ -616,6 +623,10 @@ func deploy(opts docopt.Opts) {
 	if initializeUnset && (!onlyOlder || setLatest) {
 		panic("--initialize-unset requires --only-older and cannot be combined with --set-latest.")
 	}
+	imageDigest, err := deployImageDigest(opts, preflight && allowMissingImage)
+	if err != nil {
+		panic(err)
+	}
 
 	state := getWarpState()
 
@@ -747,7 +758,7 @@ func deploy(opts docopt.Opts) {
 		var filteredDeployBlocks []string
 		if initializeUnset {
 			filteredDeployBlocks, initializeBlocks, err = prepareInitializedDeployment(
-				context.Background(), dc, env, service, deployVersion, deployBlocks, deploySampleBlockCurrentVersions,
+				context.Background(), dc, env, service, deployVersion, imageDigest, deployBlocks, deploySampleBlockCurrentVersions,
 			)
 		} else {
 			var blockCurrentVersions map[string]map[semver.Version]float32
@@ -768,20 +779,21 @@ func deploy(opts docopt.Opts) {
 
 	imageName := fmt.Sprintf("%s/%s-%s", state.warpSettings.RequireDockerNamespace(), env, service)
 	sourceImageName := fmt.Sprintf("%s:%s", imageName, convertVersionToDocker(deployVersion))
+	// The pinned content of the version: every tag below is set from it, and
+	// workers pull and run only it, never a tag.
+	pinnedImageName := fmt.Sprintf("%s@%s", imageName, imageDigest)
 	if !allowMissingImage {
-		// Prove the versioned image exists before any selector can start it.
-		// The worker pulls this immutable version, not a <block>-latest tag.
-		cmd := docker("buildx", "imagetools", "inspect", sourceImageName)
-		cmd.Dir = state.warpVersionHome
-		if err := runAndLog(cmd); err != nil {
-			panic(fmt.Errorf("cannot verify versioned deployment image: %w", err))
+		// Prove the version's tag names exactly the pinned content before any
+		// selector can start it. A tag moved since the build is refused.
+		if err := verifyRegistryImageDigest(sourceImageName, imageDigest, state.warpVersionHome); err != nil {
+			panic(err)
 		}
 	}
 	if preflight {
 		if allowMissingImage {
 			Out.Printf("Preflight passed for %s/%s; future image %s is expected to be built later and was not checked. No mutations performed.", env, service, sourceImageName)
 		} else {
-			Out.Printf("Preflight passed for %s/%s, including versioned image %s. No mutations performed.", env, service, sourceImageName)
+			Out.Printf("Preflight passed for %s/%s, including versioned image %s at %s. No mutations performed.", env, service, sourceImageName, imageDigest)
 		}
 		return
 	}
@@ -790,7 +802,7 @@ func deploy(opts docopt.Opts) {
 
 	for _, block := range deployBlocks {
 		if initializeBlocks[block] {
-			if err := dc.InitializeVersion(context.Background(), env, service, block, deployVersion); err != nil {
+			if err := dc.InitializeVersion(context.Background(), env, service, block, deployVersion, imageDigest); err != nil {
 				panic(err)
 			}
 			Err.Printf("Initialized %s block %s to %s through its deployment selector; latest tag unchanged.", service, block, deployVersion)
@@ -804,18 +816,18 @@ func deploy(opts docopt.Opts) {
 			block,
 		)
 
-		cmd := docker("buildx", "imagetools", "create", "-t", deployImageName, sourceImageName)
+		cmd := docker("buildx", "imagetools", "create", "-t", deployImageName, pinnedImageName)
 		cmd.Dir = state.warpVersionHome
 		if err := runAndLog(cmd); err != nil {
 			panic(err)
 		}
 
-		err = dc.UpdateVersion(context.Background(), env, service, block, deployVersion)
+		err = dc.UpdateVersion(context.Background(), env, service, block, deployVersion, imageDigest)
 		if err != nil {
 			panic(err)
 		}
 
-		Err.Printf("Deployed %s -> %s\n", sourceImageName, deployImageName)
+		Err.Printf("Deployed %s (%s) -> %s\n", sourceImageName, imageDigest, deployImageName)
 	}
 	if setLatest {
 		imageName := fmt.Sprintf(
@@ -825,23 +837,18 @@ func deploy(opts docopt.Opts) {
 			service,
 		)
 
-		sourceImageName := fmt.Sprintf(
-			"%s:%s",
-			imageName,
-			convertVersionToDocker(deployVersion),
-		)
 		deployImageName := fmt.Sprintf(
 			"%s:latest",
 			imageName,
 		)
 
-		cmd := docker("buildx", "imagetools", "create", "-t", deployImageName, sourceImageName)
+		cmd := docker("buildx", "imagetools", "create", "-t", deployImageName, pinnedImageName)
 		cmd.Dir = state.warpVersionHome
 		if err := runAndLog(cmd); err != nil {
 			panic(err)
 		}
 
-		Err.Printf("Deployed %s -> %s\n", sourceImageName, deployImageName)
+		Err.Printf("Deployed %s (%s) -> %s\n", sourceImageName, imageDigest, deployImageName)
 	}
 
 	// the /status routes are only exposed via the load balancer internal routes
@@ -1128,6 +1135,7 @@ func lsVersions(opts docopt.Opts) {
 		}
 
 		blocklist, _ := opts["<blocks>"].([]string)
+		digests, _ := opts.Bool("--digests")
 
 		includeBlock := func(block string) bool {
 			return len(blocklist) == 0 || slices.Contains(blocklist, block)
@@ -1142,17 +1150,38 @@ func lsVersions(opts docopt.Opts) {
 				orderedBlocks := maps.Keys(blockInfos[service])
 				slices.Sort(orderedBlocks)
 				for _, block := range orderedBlocks {
-					if includeBlock(block) {
-						latestVersion, err := dynamoClient.GetLatestVersion(ctx, env, service, block)
+					if !includeBlock(block) {
+						continue
+					}
+					if digests {
+						target, err := dynamoClient.GetLatestTarget(ctx, env, service, block)
 						if err != nil {
 							panic(err)
 						}
-						Out.Printf("[%s][%s] %s\n", service, block, latestVersion)
+						Out.Printf("[%s][%s] %s\n", service, block, deploymentTargetSummary(target))
+						continue
 					}
+					latestVersion, err := dynamoClient.GetLatestVersion(ctx, env, service, block)
+					if err != nil {
+						panic(err)
+					}
+					Out.Printf("[%s][%s] %s\n", service, block, latestVersion)
 				}
 			}
 		}
 	}
+}
+
+// A deployment record as `ls versions --digests` lists it: the version and
+// the digest pinning it, or why a host would refuse the record.
+func deploymentTargetSummary(target dynamo.DeploymentTarget) string {
+	if target.Version == "" {
+		return "(no deployment record)"
+	}
+	if err := dynamo.CheckImageDigest(target.ImageDigest); err != nil {
+		return fmt.Sprintf("%s (refused by hosts: %s)", target.Version, err)
+	}
+	return fmt.Sprintf("%s %s", target.Version, target.ImageDigest)
 }
 
 func lbLsBlocks(opts docopt.Opts) {

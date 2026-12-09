@@ -24,6 +24,7 @@ import (
 
 	"github.com/urnetwork/warp"
 	"github.com/urnetwork/warp/services"
+	"github.com/urnetwork/warp/warpctl/dynamo"
 	"golang.org/x/exp/maps"
 
 	"github.com/coreos/go-semver/semver"
@@ -115,8 +116,13 @@ type RunWorker struct {
 
 	envVars map[string]string
 
-	deployedVersion       *semver.Version
+	deployedVersion *semver.Version
+	// the digest pinning deployedVersion's image, from the same record
+	deployedImageDigest   string
 	deployedConfigVersion *semver.Version
+	// the record last refused for its image digest (acceptsImageDigest);
+	// logged once per record
+	refusedImageTarget string
 	// the config version whose `restart: false` holds this block on
 	// deployedConfigVersion (see holdConfigVersion); logged once per version
 	heldConfigVersion              *semver.Version
@@ -154,19 +160,65 @@ type RunWorker struct {
 	lbAltState           lbAltWorkerState
 }
 
-// Resolve the platform image pulled onto this host into the immutable content
-// identity Docker will execute. Running the id, rather than the mutable tag,
-// closes the pull-to-run race and gives the process trustworthy provenance.
-func inspectPulledImageDigest(imageName string) (string, error) {
-	out, err := outAndLog(docker("image", "inspect", "--format={{.Id}}", imageName))
+// The image reference a block runs: the service's repository at the digest its
+// deployment record pins, never a tag. A missing or malformed digest has no
+// reference.
+func pinnedImageRef(imageRepository string, imageDigest string) (string, error) {
+	if err := dynamo.CheckImageDigest(imageDigest); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s@%s", imageRepository, imageDigest), nil
+}
+
+// Resolves the pinned image pulled onto this host into the local image id
+// Docker will execute, and refuses the image unless the image store holds it
+// under the pinned digest. Docker verifies a pull by digest against that
+// digest; this check also refuses an image the store names by other content.
+// Running the id, rather than a name, closes the pull-to-run race and gives
+// the process trustworthy provenance. Repository names compare with or
+// without the default registry's docker.io/ prefix.
+func inspectPinnedImage(imageRef string) (string, error) {
+	out, err := outAndLog(docker("image", "inspect", "--format={{.Id}}{{range .RepoDigests}} {{.}}{{end}}", imageRef))
 	if err != nil {
-		return "", fmt.Errorf("inspect pulled image %s: %w", imageName, err)
+		return "", fmt.Errorf("inspect pulled image %s: %w", imageRef, err)
 	}
-	imageDigest := strings.TrimSpace(string(out))
-	if !imageDigestPattern.MatchString(imageDigest) {
-		return "", fmt.Errorf("pulled image %s has invalid content digest", imageName)
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 || !imageDigestPattern.MatchString(fields[0]) {
+		return "", fmt.Errorf("pulled image %s has invalid content digest", imageRef)
 	}
-	return imageDigest, nil
+	imageId, repoDigests := fields[0], fields[1:]
+	for _, repoDigest := range repoDigests {
+		if strings.TrimPrefix(repoDigest, "docker.io/") == strings.TrimPrefix(imageRef, "docker.io/") {
+			return imageId, nil
+		}
+	}
+	return "", fmt.Errorf(
+		"pulled image %s is not stored under its pinned digest (image store names: %s)",
+		imageRef,
+		strings.Join(repoDigests, " "),
+	)
+}
+
+// A record must pin its version's image with a valid digest. A record that
+// does not is refused: nothing is pulled and no container starts for it, so a
+// running container keeps serving and a stopped block stays down until a
+// deploy pins the image. The refusal is logged once per record.
+func (self *RunWorker) acceptsImageDigest(version *semver.Version, imageDigest string) bool {
+	err := dynamo.CheckImageDigest(imageDigest)
+	if err == nil {
+		self.refusedImageTarget = ""
+		return true
+	}
+	refused := fmt.Sprintf("%s@%s", version, imageDigest)
+	if self.refusedImageTarget != refused {
+		self.refusedImageTarget = refused
+		Err.Printf(
+			"Refusing version=%s: its deployment record has %s. Nothing is pulled or started until a deploy pins the image (warpctl deploy --image-digest)\n",
+			version,
+			err,
+		)
+	}
+	return false
 }
 
 // Converts the narrow deployment contract into Docker arguments and rejects
@@ -319,7 +371,7 @@ func (self *RunWorker) Run() {
 			// generation between deploys (lbalt_worker.go)
 			self.refreshLbAltWorkerChainsIfDue(time.Now())
 
-			latestVersion, latestConfigVersion, err := self.getLatestVersion()
+			latestVersion, latestImageDigest, latestConfigVersion, err := self.getLatestVersion()
 
 			var deployable bool
 
@@ -332,32 +384,32 @@ func (self *RunWorker) Run() {
 					Err.Printf("%s\n", pollLine)
 				}
 				deployable = func() bool {
-					switch self.configMountMode {
-					case MOUNT_MODE_NO, MOUNT_MODE_ROOT:
-						// the config version is not needed
-						if latestVersion == nil {
-							return false
-						}
-						if self.deployedVersion == nil || *self.deployedVersion != *latestVersion {
+					if latestVersion == nil {
+						return false
+					}
+					if self.needsConfigVersion() && latestConfigVersion == nil {
+						return false
+					}
+					// A record that pins no valid image digest deploys nothing;
+					// the block keeps what it runs, with the housekeeping below.
+					pinned := self.acceptsImageDigest(latestVersion, latestImageDigest)
+					// the version and the digest pinning it are one target
+					targetChanged := self.deployedVersion == nil ||
+						*self.deployedVersion != *latestVersion ||
+						self.deployedImageDigest != latestImageDigest
+					if targetChanged && pinned {
+						return true
+					}
+					if self.needsConfigVersion() && (self.deployedConfigVersion == nil || *self.deployedConfigVersion != *latestConfigVersion) {
+						if pinned && !self.holdsConfigVersion(latestConfigVersion) {
 							return true
 						}
-					default:
-						if latestVersion == nil {
-							return false
-						}
-						if latestConfigVersion == nil {
-							return false
-						}
-						if self.deployedVersion == nil || *self.deployedVersion != *latestVersion {
-							return true
-						}
-						if self.deployedConfigVersion == nil || *self.deployedConfigVersion != *latestConfigVersion {
-							if !self.holdsConfigVersion(latestConfigVersion) {
-								return true
-							}
-							// held: the block takes this config with its next
-							// service deploy; a missing container still deploys
-						}
+						// held: the block takes this config with its next
+						// service deploy; a missing container still deploys
+					}
+					if self.deployedVersion == nil {
+						// refused before this worker deployed anything
+						return false
 					}
 					if self.hasDaemon() {
 						containerIds, err := self.findServiceBlockContainersWithVersion(self.deployedVersion)
@@ -369,7 +421,7 @@ func (self *RunWorker) Run() {
 							Err.Printf("Could not reconcile duplicate-version redirects: %s\n", err)
 						}
 						// deploy if the container is not running
-						return len(containerIds) == 0
+						return len(containerIds) == 0 && pinned
 					}
 					return false
 				}()
@@ -378,8 +430,10 @@ func (self *RunWorker) Run() {
 			if deployable {
 				// deploy new version
 				previousVersion := self.deployedVersion
+				previousImageDigest := self.deployedImageDigest
 				previousConfigVersion := self.deployedConfigVersion
 				self.deployedVersion = latestVersion
+				self.deployedImageDigest = latestImageDigest
 				self.deployedConfigVersion = latestConfigVersion
 
 				Err.Printf("Deploy version=%s, configVersion=%s\n", self.deployedVersion, self.deployedConfigVersion)
@@ -416,6 +470,7 @@ func (self *RunWorker) Run() {
 				}()
 				if !keepVersion {
 					self.deployedVersion = previousVersion
+					self.deployedImageDigest = previousImageDigest
 					self.deployedConfigVersion = previousConfigVersion
 				}
 				// else try to deploy again
@@ -475,19 +530,21 @@ func (self *RunWorker) needsConfigVersion() bool {
 	}
 }
 
-// service version, config version
-func (self *RunWorker) getLatestVersion() (latestVersion *semver.Version, latestConfigVersion *semver.Version, returnErr error) {
+// service version and the image digest its record pins (checked by the run
+// loop, acceptsImageDigest), config version
+func (self *RunWorker) getLatestVersion() (latestVersion *semver.Version, latestImageDigest string, latestConfigVersion *semver.Version, returnErr error) {
 
-	v, err := self.dynamoClient.GetLatestVersion(context.Background(), self.env, self.service, self.block)
+	target, err := self.dynamoClient.GetLatestTarget(context.Background(), self.env, self.service, self.block)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to get latest version: %w", err)
+		return nil, "", nil, fmt.Errorf("unable to get latest version: %w", err)
 	}
 
 	// the run loop logs the polled versions (polledVersionsLog), not every read
-	latestVersion, err = semver.NewVersion(v)
+	latestVersion, err = semver.NewVersion(target.Version)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to parse latest version: %w", err)
+		return nil, "", nil, fmt.Errorf("unable to parse latest version: %w", err)
 	}
+	latestImageDigest = target.ImageDigest
 
 	if !self.needsConfigVersion() {
 		return
@@ -2165,20 +2222,28 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		convertVersionToDocker(self.deployedVersion.String()),
 		time.Now().UnixMilli(),
 	)
-	imageName := fmt.Sprintf(
-		"%s/%s-%s:%s",
-		self.warpState.warpSettings.RequireDockerNamespace(),
-		self.env,
-		self.service,
-		convertVersionToDocker(self.deployedVersion.String()),
+	// Pull and run only the content the deployment record pins. Docker checks
+	// a pull by digest against the digest, so neither the registry nor the
+	// connection to it can substitute another image for the version.
+	imageRef, err := pinnedImageRef(
+		fmt.Sprintf(
+			"%s/%s-%s",
+			self.warpState.warpSettings.RequireDockerNamespace(),
+			self.env,
+			self.service,
+		),
+		self.deployedImageDigest,
 	)
+	if err != nil {
+		return "", fmt.Errorf("version %s has no pinned image: %w", self.deployedVersion, err)
+	}
 
-	pullCmd := docker("pull", imageName)
-	err := runAndLog(pullCmd)
+	pullCmd := docker("pull", imageRef)
+	err = runAndLog(pullCmd)
 	if err != nil {
 		return "", err
 	}
-	imageDigest, err := inspectPulledImageDigest(imageName)
+	imageDigest, err := inspectPinnedImage(imageRef)
 	if err != nil {
 		return "", err
 	}
@@ -2196,6 +2261,7 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		"--label", fmt.Sprintf("warp.service=%s", self.service),
 		"--label", fmt.Sprintf("warp.block=%s", self.block),
 		"--label", fmt.Sprintf("warp.image_digest=%s", imageDigest),
+		"--label", fmt.Sprintf("warp.pinned_image=%s", imageRef),
 		"--name", containerName,
 		"-d",
 		// see https://docs.docker.com/engine/containers/start-containers-automatically/
@@ -2414,8 +2480,8 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		}...)
 	}
 
-	// Execute the inspected id. A concurrent pull may move imageName, but it
-	// cannot change the content selected for this container.
+	// Execute the inspected id of the pinned image. Nothing another pull does
+	// can change the content selected for this container.
 	args = append(args, imageDigest)
 
 	args = append(args, self.runArgs...)

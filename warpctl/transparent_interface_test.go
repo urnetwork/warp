@@ -255,8 +255,8 @@ func TestDeployLbTargetsOnlyTheFronts(t *testing.T) {
 		want := []string{}
 		for _, block := range transparentFixtureFronts {
 			want = append(want,
-				fmt.Sprintf("tag:fixture/test-lb:%s-latest<-fixture/test-lb:2.0.0", block),
-				fmt.Sprintf("version:test-lb-%s=2.0.0", block),
+				fmt.Sprintf("tag:fixture/test-lb:%s-latest<-fixture/test-lb@%s", block, fixtureImageDigest),
+				fmt.Sprintf("version:test-lb-%s=2.0.0@%s", block, fixtureImageDigest),
 			)
 		}
 		f.assertEvents(t, want)

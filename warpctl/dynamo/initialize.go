@@ -13,9 +13,11 @@ import (
 // DeploymentRecord distinguishes an absent selector from an existing invalid
 // one. InitializedVersion identifies an exact first deployment, allowing its
 // later cumulative waves to be no-ops before LB status routes exist.
+// ImageDigest is "" for a record written before digests were pinned.
 type DeploymentRecord struct {
 	Version            string
 	InitializedVersion string
+	ImageDigest        string
 }
 
 // This bounds initialization's control-plane operations independently of the
@@ -50,17 +52,25 @@ func (c *Client) GetDeploymentRecordConsistent(ctx context.Context, env, service
 		}
 		record.InitializedVersion = initialized.Value
 	}
+	imageDigest, err := recordImageDigest(out.Item)
+	if err != nil {
+		return nil, fmt.Errorf("deployment record for block %q: %w", block, err)
+	}
+	record.ImageDigest = imageDigest
 	return record, nil
 }
 
 // InitializeVersion is the sole mutation of the first-deployment path. There
-// is no preceding mutable registry tag write: workers pull the versioned image
+// is no preceding mutable registry tag write: workers pull the pinned image
 // from this selector. A competing selector always makes this creation fail.
 // UpdateVersion replaces the complete item on an ordinary deployment, removing
 // the initialization marker and restoring ordinary live-version checks.
-func (c *Client) InitializeVersion(ctx context.Context, env, service, block, version string) error {
+func (c *Client) InitializeVersion(ctx context.Context, env, service, block, version, imageDigest string) error {
 	if version == "" {
 		return fmt.Errorf("initial deployment version must not be empty")
+	}
+	if err := CheckImageDigest(imageDigest); err != nil {
+		return fmt.Errorf("unable to initialize deployment record for block %q: %w", block, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, initializationRequestTimeout)
 	defer cancel()
@@ -70,6 +80,7 @@ func (c *Client) InitializeVersion(ctx context.Context, env, service, block, ver
 			"env-service-block":   &types.AttributeValueMemberS{Value: fmt.Sprintf("%s-%s-%s", env, service, block)},
 			"version":             &types.AttributeValueMemberS{Value: version},
 			"initialized-version": &types.AttributeValueMemberS{Value: version},
+			imageDigestAttribute:  &types.AttributeValueMemberS{Value: imageDigest},
 		},
 		ConditionExpression: aws.String("attribute_not_exists(#key)"),
 		ExpressionAttributeNames: map[string]string{

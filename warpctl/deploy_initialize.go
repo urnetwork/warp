@@ -18,11 +18,13 @@ type deploymentVersionSampler func(string, string, ...string) (map[string]map[se
 // Plan every selected block before performing any promotion. An unavailable
 // status route is never evidence of an absent deployment: only a successful,
 // strongly consistent selector read can establish that. Existing deployments
-// retain the ordinary --only-older live-version check.
+// retain the ordinary --only-older live-version check. A block initialized to
+// the same version is a no-op only when it pins the same image digest; one
+// pinned otherwise (or not at all) is refused rather than silently kept.
 func prepareInitializedDeployment(
 	ctx context.Context,
 	client deploymentRecordReader,
-	env, service, version string,
+	env, service, version, imageDigest string,
 	blocks []string,
 	sample deploymentVersionSampler,
 ) (selected []string, initialize map[string]bool, err error) {
@@ -44,6 +46,12 @@ func prepareInitializedDeployment(
 			return nil, nil, fmt.Errorf("deployment record for block %q has an invalid version", block)
 		}
 		if record.Version == version && record.InitializedVersion == version {
+			if record.ImageDigest != imageDigest {
+				return nil, nil, fmt.Errorf(
+					"block %q was initialized to %s with image digest %q, not %s; deploy it without --initialize-unset to pin it",
+					block, version, record.ImageDigest, imageDigest,
+				)
+			}
 			Err.Printf("Block %s was already initialized to %s; no change.", block, version)
 			continue
 		}

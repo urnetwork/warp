@@ -145,12 +145,12 @@ esac
 		namespace := "fixture"
 		f.workers[i] = &RunWorker{
 			warpState:    &WarpState{warpSettings: &WarpSettings{DockerNamespace: &namespace}},
-			dynamoClient: fixedDeploymentVersionClient{version: "1.0.0"},
+			dynamoClient: fixedDeploymentVersionClient{version: "1.0.0", imageDigest: fixtureImageDigest},
 			env:          "test", service: "connect", block: fmt.Sprintf("g%d", i+1),
 			hostNetworking: true, staggerHostDrain: true, statusMode: STATUS_MODE_STANDARD,
 			portBlocks:            parsePortBlocks(fmt.Sprintf("80:%d:%d", 41080+i, port)),
 			servicesDockerNetwork: &DockerNetwork{networkName: "fixture", ipv4: &NetworkInterface{interfaceIp: "127.0.0.1"}},
-			deployedVersion:       semver.New("1.0.0"), quitEvent: warp.NewEvent(),
+			deployedVersion:       semver.New("1.0.0"), deployedImageDigest: fixtureImageDigest, quitEvent: warp.NewEvent(),
 			vaultMountMode: MOUNT_MODE_NO, configMountMode: MOUNT_MODE_NO, siteMountMode: MOUNT_MODE_NO,
 			dataMountMode: MOUNT_MODE_NO, dockerMountMode: MOUNT_MODE_NO,
 		}
@@ -161,7 +161,8 @@ esac
 func (f *promotionLeaseFixture) output(cmd *exec.Cmd) ([]byte, error) {
 	args := strings.Join(cmd.Args, " ")
 	if strings.Contains(args, "docker image inspect") {
-		return []byte("sha256:" + strings.Repeat("1", 64)), nil
+		// the image store names the pulled image by its pinned reference
+		return []byte("sha256:" + strings.Repeat("1", 64) + " " + cmd.Args[len(cmd.Args)-1]), nil
 	}
 	if strings.Contains(args, "docker run ") {
 		i := 0

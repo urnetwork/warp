@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,10 +19,21 @@ import (
 	"time"
 )
 
+// The image index the fixture registry serves for every version tag, and its
+// digest, which fixture deploys pin. Synthetic: no registry holds it.
+var fixtureImageIndex = []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`)
+var fixtureImageDigest = fmt.Sprintf("sha256:%x", sha256.Sum256(fixtureImageIndex))
+
 type deployTimeoutFixture struct {
 	mu     sync.Mutex
 	events []string
 	output bytes.Buffer
+	// the --image-digest each deploy passes; "" passes none. A deploy with
+	// --allow-missing-image never passes one.
+	imageDigest string
+	// answers the registry read of an image's index; nil serves
+	// fixtureImageIndex for every image
+	inspectRaw func(image string) ([]byte, error)
 }
 
 // Exercise the real CLI parser and deploy command. Docker is intercepted,
@@ -39,7 +51,7 @@ func newDeployTimeoutFixture(t *testing.T, failAt string) *deployTimeoutFixture 
 // newDeployTimeoutFixture for a services config of the test's own.
 func newDeployFixture(t *testing.T, servicesYaml []byte, failAt string) *deployTimeoutFixture {
 	t.Helper()
-	f := &deployTimeoutFixture{}
+	f := &deployTimeoutFixture{imageDigest: fixtureImageDigest}
 	setupTestVault(t, servicesYaml)
 	home := os.Getenv("WARP_HOME")
 	settings, err := json.Marshal(map[string]string{
@@ -91,7 +103,7 @@ func newDeployFixture(t *testing.T, servicesYaml []byte, failAt string) *deployT
 			t.Errorf("unexpected table %q", request.TableName)
 		}
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
-		event := fmt.Sprintf("version:%s=%s", request.Item["env-service-block"].S, request.Item["version"].S)
+		event := fmt.Sprintf("version:%s=%s@%s", request.Item["env-service-block"].S, request.Item["version"].S, request.Item["image-digest"].S)
 		if err := record(event); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"__type":"ValidationException","message":"fixture deployment failed"}`)
@@ -102,11 +114,11 @@ func newDeployFixture(t *testing.T, servicesYaml []byte, failAt string) *deployT
 	t.Cleanup(selector.Close)
 	useLoopbackDynamo(t, home, selector.URL)
 
-	oldRun := runAndLogFunc
+	oldRun, oldOutAndLog := runAndLogFunc, outAndLogFunc
 	oldBlocks, oldService := deployPollBlockStatusUntil, deployPollServiceStatusUntil
 	oldOut, oldErr := Out.Writer(), Err.Writer()
 	t.Cleanup(func() {
-		runAndLogFunc = oldRun
+		runAndLogFunc, outAndLogFunc = oldRun, oldOutAndLog
 		deployPollBlockStatusUntil, deployPollServiceStatusUntil = oldBlocks, oldService
 		Out.SetOutput(oldOut)
 		Err.SetOutput(oldErr)
@@ -126,6 +138,22 @@ func newDeployFixture(t *testing.T, servicesYaml []byte, failAt string) *deployT
 			return fmt.Errorf("unexpected fixture command %v", args)
 		}
 		return record(fmt.Sprintf("tag:%s<-%s", args[5], args[6]))
+	}
+	// the registry read of a version's image index, read-only and not a
+	// promotion event
+	outAndLogFunc = func(cmd *exec.Cmd) ([]byte, error) {
+		args := cmd.Args
+		if filepath.Base(args[0]) == "sudo" {
+			args = args[1:]
+		}
+		if len(args) != 6 || filepath.Base(args[0]) != "docker" ||
+			!slices.Equal(args[1:5], []string{"buildx", "imagetools", "inspect", "--raw"}) || cmd.Dir != home {
+			return nil, fmt.Errorf("unexpected fixture output command %v", args)
+		}
+		if f.inspectRaw != nil {
+			return f.inspectRaw(args[5])
+		}
+		return fixtureImageIndex, nil
 	}
 	deployPollBlockStatusUntil = func(env, service string, blocks []string, version string, timeout time.Duration) {
 		if err := record(fmt.Sprintf("blocks:%s/%s/%s=%s timeout=%s", env, service, strings.Join(blocks, ","), version, timeout)); err != nil {
@@ -147,6 +175,9 @@ func (f *deployTimeoutFixture) deploy(service string, options ...string) (failur
 		failure = recover()
 	}()
 	os.Args = append([]string{"warpctl", "deploy", "test", service, "2.0.0"}, options...)
+	if f.imageDigest != "" && !slices.Contains(options, "--allow-missing-image") {
+		os.Args = append(os.Args, "--image-digest="+f.imageDigest)
+	}
 	main()
 	return nil
 }
@@ -178,15 +209,16 @@ func useLoopbackDynamo(t *testing.T, home string, url string) {
 	}
 }
 
+// Every tag is set from the pinned content and every record pins it.
 func deployPromotionEvents(blocks []string) []string {
 	var events []string
 	for _, block := range blocks {
 		events = append(events,
-			fmt.Sprintf("tag:fixture/test-svc-a:%s-latest<-fixture/test-svc-a:2.0.0", block),
-			fmt.Sprintf("version:test-svc-a-%s=2.0.0", block),
+			fmt.Sprintf("tag:fixture/test-svc-a:%s-latest<-fixture/test-svc-a@%s", block, fixtureImageDigest),
+			fmt.Sprintf("version:test-svc-a-%s=2.0.0@%s", block, fixtureImageDigest),
 		)
 	}
-	return append(events, "tag:fixture/test-svc-a:latest<-fixture/test-svc-a:2.0.0")
+	return append(events, "tag:fixture/test-svc-a:latest<-fixture/test-svc-a@"+fixtureImageDigest)
 }
 
 func TestDeployTimeoutControlsOnlyConvergencePolling(t *testing.T) {

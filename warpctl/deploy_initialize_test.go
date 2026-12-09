@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -96,6 +94,9 @@ func newInitializationFixture(t *testing.T) *initializationFixture {
 				if request.Item["version"]["S"] == "" || request.Item["initialized-version"]["S"] != request.Item["version"]["S"] {
 					t.Error("initialization did not mark its exact target version")
 				}
+				if request.Item["image-digest"]["S"] != fixtureImageDigest {
+					t.Errorf("initialization pinned image digest %q, want %s", request.Item["image-digest"]["S"], fixtureImageDigest)
+				}
 				event := "initialize:" + block
 				f.record(event)
 				if _, exists := f.items[block]; exists {
@@ -113,6 +114,9 @@ func newInitializationFixture(t *testing.T) *initializationFixture {
 					return
 				}
 			} else {
+				if request.Item["image-digest"]["S"] != fixtureImageDigest {
+					t.Errorf("promotion pinned image digest %q, want %s", request.Item["image-digest"]["S"], fixtureImageDigest)
+				}
 				f.record("version:" + block)
 				f.items[block] = request.Item
 			}
@@ -125,23 +129,19 @@ func newInitializationFixture(t *testing.T) *initializationFixture {
 	t.Cleanup(server.Close)
 	t.Setenv("AWS_ENDPOINT_URL_DYNAMODB", server.URL)
 
-	previousRun := runAndLogFunc
-	runAndLogFunc = func(cmd *exec.Cmd) error {
-		args := cmd.Args
-		if args[0] == "sudo" {
-			args = args[1:]
+	// the registry read of the target version's image index
+	f.deployTimeoutFixture.inspectRaw = func(image string) ([]byte, error) {
+		if image != "fixture/test-"+f.service+":2.0.0" {
+			return nil, fmt.Errorf("unexpected fixture image read %s", image)
 		}
-		if len(args) == 5 && slices.Equal(args[1:4], []string{"buildx", "imagetools", "inspect"}) && args[4] == "fixture/test-"+f.service+":2.0.0" {
-			f.record("inspect")
-			if f.beforeInspect != nil {
-				f.beforeInspect()
-			}
-			if f.failAt == "inspect" {
-				return errors.New("fixture image unavailable")
-			}
-			return nil
+		f.record("inspect")
+		if f.beforeInspect != nil {
+			f.beforeInspect()
 		}
-		return previousRun(cmd)
+		if f.failAt == "inspect" {
+			return nil, errors.New("fixture image unavailable")
+		}
+		return fixtureImageIndex, nil
 	}
 	previousSample := deploySampleBlockCurrentVersions
 	t.Cleanup(func() { deploySampleBlockCurrentVersions = previousSample })
@@ -333,7 +333,7 @@ func TestInitializeUnsetOrdinaryPromotionRemovesMarker(t *testing.T) {
 	if failure := f.run(25); failure != nil {
 		t.Fatalf("ordinary promotion failed: %v", failure)
 	}
-	f.assertEvents(t, []string{"read:beta", "sample:beta", "inspect", "tag:fixture/test-svc-a:beta-latest<-fixture/test-svc-a:2.0.0", "version:beta"})
+	f.assertEvents(t, []string{"read:beta", "sample:beta", "inspect", "tag:fixture/test-svc-a:beta-latest<-fixture/test-svc-a@" + fixtureImageDigest, "version:beta"})
 	f.assertItem(t, "beta", "2.0.0", "")
 }
 
@@ -348,7 +348,7 @@ func TestInitializationRequestsHonorCancellation(t *testing.T) {
 	if _, err := client.GetDeploymentRecordConsistent(ctx, "test", "svc-a", "beta"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled selector read = %v", err)
 	}
-	if err := client.InitializeVersion(ctx, "test", "svc-a", "beta", "2.0.0"); !errors.Is(err, context.Canceled) {
+	if err := client.InitializeVersion(ctx, "test", "svc-a", "beta", "2.0.0", fixtureImageDigest); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled selector initialization = %v", err)
 	}
 	f.assertEvents(t, nil)
@@ -369,7 +369,7 @@ func TestInitializeVersionConcurrentCreatorsHaveOneWinner(t *testing.T) {
 	for _, version := range []string{"2.0.0", "3.0.0"} {
 		go func() {
 			<-start
-			results <- result{version, client.InitializeVersion(context.Background(), "test", "svc-a", "beta", version)}
+			results <- result{version, client.InitializeVersion(context.Background(), "test", "svc-a", "beta", version, fixtureImageDigest)}
 		}()
 	}
 	close(start)
@@ -423,4 +423,24 @@ func TestInitializeUnsetRefusesLoadBalancerBlockWithSelector(t *testing.T) {
 	}
 	f.assertItem(t, "edge-0.example.com-eth0", "1.0.0", "")
 	f.assertItem(t, "edge-0.example.com-eth1", "", "")
+}
+
+// A block already initialized to the target version is a no-op only when it
+// pins the same image. One initialized with other content, or with none (an
+// older warpctl), is refused, not kept: a host would run other content or
+// refuse the record.
+func TestInitializeUnsetRefusesBlockInitializedWithOtherImageDigest(t *testing.T) {
+	for _, imageDigest := range []string{"", "sha256:" + strings.Repeat("e", 64)} {
+		f := newInitializationFixture(t)
+		item := initializationItem("2.0.0", "2.0.0")
+		if imageDigest != "" {
+			item["image-digest"] = map[string]string{"S": imageDigest}
+		}
+		f.items["beta"] = item
+		failure := f.run(25)
+		if failure == nil || !strings.Contains(fmt.Sprint(failure), "was initialized to 2.0.0 with image digest") {
+			t.Fatalf("block initialized with image digest %q = %v, want a refusal", imageDigest, failure)
+		}
+		f.assertEvents(t, []string{"read:beta"})
+	}
 }
