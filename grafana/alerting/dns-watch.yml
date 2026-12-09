@@ -4,8 +4,9 @@
 #
 # Every 5 minutes one taskworker judges each of our domains' records against
 # the expected records in code (server dnswatch.DefaultDomains): the apex NS,
-# MX, CAA and DS, and the A, AAAA and CNAME records and the HTTPS record's
-# presence at each key name. It asks three sources, the domain's
+# MX, CAA and DS, the A, AAAA and CNAME records and the HTTPS record's
+# presence at each key name, and the CNAMEs of the Amazon SES DKIM tokens,
+# which it labels record_type DKIM. It asks three sources, the domain's
 # authoritative servers, 9.9.9.9 and 8.8.8.8, none of them Cloudflare's
 # resolver. The process that ran a run exports for 15 minutes:
 #   - urnetwork_taskworker_dns_watch_mismatches{domain, record_type, source}:
@@ -25,6 +26,12 @@
 # DnsMxChanged pages when a domain's MX differ: its mail, and every password
 # reset sent to it, goes to whoever the new MX names (CLOUDFLARE.md G2, R4
 # step 7).
+#
+# DnsDkimChanged pages when one of a domain's SES DKIM CNAMEs is missing or
+# points elsewhere. SES requires all three of an identity's CNAMEs to stay
+# published, the standbys whose keys are empty too; without them SES fails the
+# identity's DKIM, and the account mail it sends (sign-in codes, password
+# resets, security notices) loses its DKIM signature as the domain.
 #
 # DnsRecordChanged warns on any other change: CAA or DS at the apex, or a key
 # name's A, AAAA, CNAME or HTTPS record. A proxied name turned DNS-only answers
@@ -130,6 +137,44 @@ groups:
           summary: "{{ $labels.env }}: the MX records of {{ $labels.domain }} served by {{ $labels.source }} have differed from the expected records for two watch runs, so its mail, password resets included, may go elsewhere. Read the served values in the taskworker log ([dnswatch]), check with dig +short MX {{ $labels.domain }} @8.8.8.8, and follow CLOUDFLARE.md R4 steps 5 and 7 (xops) unless this was our change, then update server dnswatch.DefaultDomains."
         isPaused: false
 
+      - uid: dns-dkim-changed
+        title: DnsDkimChanged
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env, domain, source) (urnetwork_taskworker_dns_watch_mismatches{record_type="DKIM"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: dns-watch, severity: page}
+        annotations:
+          summary: "{{ $labels.env }}: {{ $values.A }} SES DKIM CNAME(s) of {{ $labels.domain }} served by {{ $labels.source }} have been missing or pointed elsewhere for two watch runs. SES requires all three of an identity's DKIM CNAMEs to stay published, the standbys with empty keys too, or the account mail it sends loses its DKIM signature. The taskworker log ([dnswatch]) names each token; restore <token>._domainkey.{{ $labels.domain }} as a DNS-only CNAME to <token>.dkim.amazonses.com (aws sesv2 get-email-identity lists the tokens) unless this was our change, then update server dnswatch.DefaultDomains."
+        isPaused: false
+
       - uid: dns-record-changed
         title: DnsRecordChanged
         condition: B
@@ -139,7 +184,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'max by (env, domain, record_type, source) (urnetwork_taskworker_dns_watch_mismatches{record_type!~"NS|MX"})'
+              expr: 'max by (env, domain, record_type, source) (urnetwork_taskworker_dns_watch_mismatches{record_type!~"NS|MX|DKIM"})'
               instant: true
               range: false
               intervalMs: 1000
