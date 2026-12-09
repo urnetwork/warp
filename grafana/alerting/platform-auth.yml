@@ -8,7 +8,7 @@
 # 72 hours (owner decision D4). Every issue is a row of the issue log. Every
 # 10 minutes one taskworker reads it and exports, for 30 minutes:
 #   - urnetwork_taskworker_platform_auth_unscheduled_issues: issues in the
-#     last two days the daily schedule did not make, by hand or outside its
+#     last 6 hours the daily schedule did not make, by hand or outside its
 #     window;
 #   - urnetwork_taskworker_platform_auth_key_end_timestamp_seconds{front_host}:
 #     when each front host's newest key ends, 0 for a host with none (its
@@ -18,8 +18,8 @@
 # host, time, issuer and schedule.
 #
 # PlatformAuthUnscheduledIssue pages on any issue outside the schedule: the
-# owner's own manual issue, which is expected and says so, or a use of the
-# root that nobody planned.
+# owner's own manual issue, which is expected and clears 6 hours later, or a
+# use of the root that nobody planned.
 #
 # PlatformAuthKeyEnding warns when a front host's newest key ends within a
 # day: a daily issue was missed, so the host has a day left before its fronts
@@ -76,7 +76,7 @@ groups:
         for: 1m
         labels: {service: platform-auth, severity: page}
         annotations:
-          summary: "{{ $labels.env }}: {{ $values.A }} post-quantum server key(s) were issued for the fronts outside the daily schedule (00:20-00:50 UTC) in the last two days. The taskworker log's [platformauth] lines name each: host, time, issuer and schedule. If nobody issued by hand, treat the root as exposed: issue under the spare root and rotate (connect PLATFORM-AUTH.md §2)."
+          summary: "{{ $labels.env }}: {{ $values.A }} post-quantum server key(s) were issued for the fronts outside the daily schedule (00:20-00:50 UTC) in the last 6 hours. The taskworker log's [platformauth] lines name each: host, time, issuer and schedule. If nobody issued by hand, treat the root as exposed: issue under the spare root and rotate (connect PLATFORM-AUTH.md §2)."
         isPaused: false
 
       - uid: platform-auth-key-ending
