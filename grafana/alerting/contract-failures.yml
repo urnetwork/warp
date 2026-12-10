@@ -132,8 +132,9 @@ groups:
       # platform creates, and with clients that ask for a companion where the
       # other side has no contract open. Measured as evaluated (the 5-minute
       # rate, 1-minute steps) over 2026-09-27..12-10, by period:
-      # - 10-29..11-19: p99 2,075/min, 1.10% of the api's create_contract
-      #   frames (about 300,000/min).
+      # - 09-27..10-28: p99 158/min, 0.20% of the api's create_contract
+      #   frames (about 200,000/min).
+      # - 10-29..11-19: p99 2,075/min, 1.10% (about 300,000/min).
       # - 11-20..12-09 01:00Z: p99 3,176/min, 3.75% (about 100,000/min).
       # - since 12-09 01:00Z: p50 3,542/min, 3.64%; p99 5,469/min, 6.36%.
       #   One provider fleet's update left fewer return contracts open, and
