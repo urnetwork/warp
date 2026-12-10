@@ -403,8 +403,9 @@ func TestNginxWritesNoAccessLogLineForNoAccessLogHosts(t *testing.T) {
 	// sent last, so once their lines are written every earlier request's line
 	// would have been too
 	loggedLines := []string{
-		`test-svc-a.example.com "GET /r/?utm_source=logged-marker HTTP/1.1" 200 `,
-		`test-svc-a.example.com "GET /r/?utm_source=logged-marker HTTP/1.1" 301 `,
+		// the access log writes the path, never the query
+		`test-svc-a.example.com "GET /r/ HTTP/1.1" 200 `,
+		`test-svc-a.example.com "GET /r/ HTTP/1.1" 301 `,
 	}
 	send(lbRequest{url: "https://test-svc-a.example.com/r/?utm_source=logged-marker", status: http.StatusOK})
 	send(lbRequest{url: "http://test-svc-a.example.com/r/?utm_source=logged-marker", status: http.StatusMovedPermanently})
@@ -430,7 +431,7 @@ func TestNginxWritesNoAccessLogLineForNoAccessLogHosts(t *testing.T) {
 	}
 
 	for _, line := range strings.Split(strings.TrimSpace(accessLog), "\n") {
-		if strings.Contains(strings.ToLower(line), "drift.example") || strings.Contains(line, "unlogged-marker") {
+		if strings.Contains(strings.ToLower(line), "drift.example") || strings.Contains(line, "marker") {
 			t.Errorf("the access log has a line for drift.example: %q", line)
 		}
 	}
