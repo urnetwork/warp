@@ -41,8 +41,8 @@ ml-dsa-87 <key id> <signature, base64>
     `urnetwork-build-1`, signs every pin a release deploys. It is the key that
     signs the release's `BUILDER-SHA256SUMS`; that list starts with another
     first line, so neither can stand for the other.
-  - The deploy key, label `urnetwork-deploy-1`, signs the pins of hand
-    deploys. It is a key file in the private release repo,
+  - The deploy key, id `991905aed2de1432`, label `urnetwork-deploy-1`,
+    signs the pins of hand deploys. It is a key file in the private release repo,
     `deploy/ml-dsa-87-deploy.key`, locked by git-crypt only, so anyone who
     can unlock the release repo can sign a hand deploy. Its label lets it sign
     neither an update nor a builder list. factury `release/deploy-key.sh`

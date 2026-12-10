@@ -110,13 +110,17 @@ func TestVerifyImagePinRefusesEverythingElse(t *testing.T) {
 
 // The built-in keys are the build machine's ML-DSA-87 key, id
 // f16e7e1d7bd53451 (factury release/builderlist.go), under the build
-// purpose's label, and the release repo's deploy key under the deploy label.
+// purpose's label, and the release repo's deploy key, id 991905aed2de1432
+// (release repo commit 76c8b45), under the deploy label.
 func TestBuiltInImagePinKeys(t *testing.T) {
 	if len(builtInImagePinKeys) != 2 {
 		t.Fatalf("built-in keys = %d, want the build machine's and the release repo's deploy key", len(builtInImagePinKeys))
 	}
 	if deploy := builtInImagePinKeys[1]; deploy.name != "release repo deploy" || deploy.context != "urnetwork-deploy-1" || deploy.publicKey != deployImagePinPublicKey {
 		t.Fatalf("built-in deploy key %q context %q", deploy.name, deploy.context)
+	}
+	if deployImagePinKeyId != "991905aed2de1432" {
+		t.Fatalf("built-in deploy key id %q, want the release repo's 991905aed2de1432", deployImagePinKeyId)
 	}
 	key := builtInImagePinKeys[0]
 	publicKey, err := base64.StdEncoding.Strict().DecodeString(key.publicKey)
