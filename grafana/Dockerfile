@@ -38,7 +38,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
       -X github.com/grafana/loki/v3/pkg/util/build.Revision=82cdcdc0+tail-close-once+tail-backend-addr+forward-ingester-drops+tail-burst-handoff+quiet-table-lookups" \
     -o /out/loki ./cmd/loki
 
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 # see https://docs.docker.com/develop/develop-images/dockerfile_best-practices/
 
 ARG TARGETPLATFORM

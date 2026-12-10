@@ -1834,8 +1834,12 @@ func logs(opts docopt.Opts) {
 
 // The lego image certsIssue runs, pinned to an exact v4 release whose flags match
 // the arguments below. lego v5 rejects `--accept-tos`, so the unpinned image
-// failed every issuance once `latest` moved to v5 (2026-10-12).
-const legoImage = "goacme/lego:v4.35.2"
+// failed every issuance once `latest` moved to v5 (2026-10-12). The tag is
+// also pinned to its image index's digest (as read from the registry on
+// 2026-12-09 and 2026-12-10): lego holds the DNS credentials and makes the
+// certificates' private keys, so a swapped image must not run. To move to
+// another release, change both together.
+const legoImage = "goacme/lego:v4.35.2@sha256:ae124a405844759b201b31efbd7a0ba302dbd16e86f2fb177c4b6db8bdc782c8"
 
 // The key type of every certificate certsIssue issues, as lego names it: ECDSA
 // P-384. Let's Encrypt signs a P-384 leaf with the same P-384 intermediates as a
