@@ -36,12 +36,28 @@ urnetwork-signatures 1
 ml-dsa-87 <key id> <signature, base64>
 ```
 
-- **Built-in keys.** The build machine's key, id `f16e7e1d7bd53451`, label
-  `urnetwork-build-1`, signs every pin a release deploys. It is the key that
-  signs the release's `BUILDER-SHA256SUMS`; that list starts with another
-  first line, so neither can stand for the other.
-- **Hand deploys** need a pin signed by a built-in key too. Until a key for
-  hand deploys is built in, only pins the builder signed can be deployed.
+- **Built-in keys.**
+  - The build machine's key, id `f16e7e1d7bd53451`, label
+    `urnetwork-build-1`, signs every pin a release deploys. It is the key that
+    signs the release's `BUILDER-SHA256SUMS`; that list starts with another
+    first line, so neither can stand for the other.
+  - The deploy key, label `urnetwork-deploy-1`, signs the pins of hand
+    deploys. It is a key file in the private release repo,
+    `deploy/ml-dsa-87-deploy.key`, locked by git-crypt only, so anyone who
+    can unlock the release repo can sign a hand deploy. Its label lets it sign
+    neither an update nor a builder list. factury `release/deploy-key.sh`
+    makes it.
+- **Hand deploys.** Sign the pin with the deploy key file, then deploy:
+
+  ```
+  warpctl image-pin <env> <service> <version> <digest> --sign-key=<release repo>/deploy/ml-dsa-87-deploy.key > <service>.pin.sigs
+  warpctl deploy <env> <service> <version> ... --image-digest=<digest> --image-signatures=<service>.pin.sigs
+  ```
+
+  `warpctl image-pin --sign-key` reads the key into memory only. It signs
+  only with the built-in deploy key, checks its own signature, and prints the
+  signature file, which holds nothing secret. One signature file serves every
+  wave of the same version.
 - **Checks.** A signature file must be strict: the header, one line per
   signature, a newline at the end, no key twice, at most 64 KiB. Lines of
   other kinds and from unknown keys are skipped. A built-in key's signature

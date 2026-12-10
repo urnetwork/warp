@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/mldsa"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,11 +108,15 @@ func TestVerifyImagePinRefusesEverythingElse(t *testing.T) {
 	}
 }
 
-// The built-in key is the build machine's ML-DSA-87 key, id f16e7e1d7bd53451
-// (factury release/builderlist.go), under the build purpose's label.
+// The built-in keys are the build machine's ML-DSA-87 key, id
+// f16e7e1d7bd53451 (factury release/builderlist.go), under the build
+// purpose's label, and the release repo's deploy key under the deploy label.
 func TestBuiltInImagePinKeys(t *testing.T) {
-	if len(builtInImagePinKeys) != 1 {
-		t.Fatalf("built-in keys = %d, want the build machine's", len(builtInImagePinKeys))
+	if len(builtInImagePinKeys) != 2 {
+		t.Fatalf("built-in keys = %d, want the build machine's and the release repo's deploy key", len(builtInImagePinKeys))
+	}
+	if deploy := builtInImagePinKeys[1]; deploy.name != "release repo deploy" || deploy.context != "urnetwork-deploy-1" || deploy.publicKey != deployImagePinPublicKey {
+		t.Fatalf("built-in deploy key %q context %q", deploy.name, deploy.context)
 	}
 	key := builtInImagePinKeys[0]
 	publicKey, err := base64.StdEncoding.Strict().DecodeString(key.publicKey)
@@ -147,5 +152,159 @@ func TestImagePinCommandPrintsTheLineToSign(t *testing.T) {
 	want := "urnetwork-image-pin 1 main api 2026.10.27-outerwerld+1083625630 " + imagePinTestDigest + "\n"
 	if string(printed) != want {
 		t.Fatalf("image-pin printed %q, want %q", printed, want)
+	}
+}
+
+// The release repo's deploy key must be built in before signed pins land:
+// without it no hand deploy could be signed. factury release/deploy-key.sh
+// makes the key and prints its public key and key id, which go into
+// deployImagePinPublicKey and deployImagePinKeyId.
+func TestBuiltInImagePinKeysIncludeTheReleaseRepoDeployKey(t *testing.T) {
+	if deployImagePinPublicKey == "" {
+		t.Fatal("the release repo's deploy key is not built in yet: make it with factury release/deploy-key.sh, then set deployImagePinPublicKey and deployImagePinKeyId to the public key and key id it prints")
+	}
+	publicKey, err := base64.StdEncoding.Strict().DecodeString(deployImagePinPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mldsa.NewPublicKey(mldsa.MLDSA87(), publicKey); err != nil {
+		t.Fatal(err)
+	}
+	if id := mlDsa87KeyId(publicKey); id != deployImagePinKeyId {
+		t.Fatalf("the deploy key's id is %s, not the built-in %q", id, deployImagePinKeyId)
+	}
+}
+
+// A pin the deploy key signed under its own label verifies, and names the
+// deploy key.
+func TestVerifyImagePinAcceptsTheDeployKey(t *testing.T) {
+	sigs := signTestImagePin(testDeployImagePinPrivateKey, mlDsaDeployContext, "main", "api", "1.0.0", imagePinTestDigest)
+	signer, err := verifyImagePin(testImagePinKeys, "main", "api", "1.0.0", imagePinTestDigest, []byte(sigs))
+	if err != nil || signer != "test deploy" {
+		t.Fatalf("verify = %q, %v; want the deploy key", signer, err)
+	}
+}
+
+// Each key counts only under its own purpose's label: the deploy key under
+// the build label, and the build key under the deploy label, are refused.
+func TestVerifyImagePinRefusesAKeyUnderAnotherPurposesLabel(t *testing.T) {
+	for _, sigs := range []string{
+		signTestImagePin(testDeployImagePinPrivateKey, mlDsaBuildContext, "main", "api", "1.0.0", imagePinTestDigest),
+		signTestImagePin(testImagePinPrivateKey, mlDsaDeployContext, "main", "api", "1.0.0", imagePinTestDigest),
+		signTestImagePin(testDeployImagePinPrivateKey, "urnetwork-release-1", "main", "api", "1.0.0", imagePinTestDigest),
+	} {
+		if signer, err := verifyImagePin(testImagePinKeys, "main", "api", "1.0.0", imagePinTestDigest, []byte(sigs)); err == nil {
+			t.Errorf("a signature under another purpose's label verified (signer %q)", signer)
+		}
+	}
+}
+
+// A builder list's signature cannot stand for a pin: neither the build key's
+// signature of a builder list under the build label, nor the deploy key's
+// signature of one, verifies as the pin of anything. (factury
+// TestBuilderListGuards holds the reverse: a deploy key's signature is no
+// builder list's.)
+func TestBuilderListSignaturesCannotStandForAPin(t *testing.T) {
+	builderList := []byte("urnetwork-build-sums 1 v2026.12.10-1120000000\n" + strings.Repeat("a", 64) + "  URnetwork-2026.12.10-1120000000.apk\n")
+	for _, key := range []struct {
+		privateKey *mldsa.PrivateKey
+		context    string
+	}{
+		{testImagePinPrivateKey, mlDsaBuildContext},
+		{testDeployImagePinPrivateKey, mlDsaDeployContext},
+	} {
+		signature, err := key.privateKey.SignDeterministic(builderList, &mldsa.Options{Context: key.context})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigs := fmt.Sprintf("%s\n%s %s %s\n", imagePinSigsHeader, mlDsa87Name, mlDsa87KeyId(key.privateKey.PublicKey().Bytes()), base64.StdEncoding.EncodeToString(signature))
+		if signer, err := verifyImagePin(testImagePinKeys, "main", "api", "2026.12.10+1120000000", imagePinTestDigest, []byte(sigs)); err == nil {
+			t.Errorf("a builder list's signature under %s verified as a pin (signer %q)", key.context, signer)
+		}
+	}
+}
+
+// Runs `warpctl image-pin ... --sign-key=path` and returns what it printed and
+// its panic, if any.
+func runImagePinSign(t *testing.T, path string) (string, any) {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "stdout")
+	stdout, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStdout, oldArgs := os.Stdout, os.Args
+	failure := func() (failure any) {
+		defer func() { failure = recover() }()
+		os.Stdout = stdout
+		os.Args = []string{"warpctl", "image-pin", "main", "api", "2026.12.10-1120000000", imagePinTestDigest, "--sign-key=" + path}
+		main()
+		return nil
+	}()
+	os.Stdout, os.Args = oldStdout, oldArgs
+	stdout.Close()
+	printed, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(printed), failure
+}
+
+// A hand deploy signs its pin with the release repo's deploy key file: the
+// signature file it prints verifies as the deploy key's, and holds nothing of
+// the key file.
+func TestImagePinCommandSignsWithTheDeployKeyFile(t *testing.T) {
+	path, content := writeTestImagePinKeyFile(t, testDeployImagePinPrivateKey)
+	printed, failure := runImagePinSign(t, path)
+	if failure != nil {
+		t.Fatalf("image-pin --sign-key failed: %v", failure)
+	}
+	signer, err := verifyImagePin(testImagePinKeys, "main", "api", "2026.12.10+1120000000", imagePinTestDigest, []byte(printed))
+	if err != nil || signer != "test deploy" {
+		t.Fatalf("printed signature file verifies as %q, %v; want the deploy key", signer, err)
+	}
+	if strings.Contains(printed, strings.TrimSpace(content)) {
+		t.Fatal("the key file's seed was printed")
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != content {
+		t.Fatal("the key file changed")
+	}
+}
+
+// A key file the command cannot sign with is refused, and neither the output
+// nor the error carries its content: an unknown key, a trusted key of another
+// purpose, a file that holds no seed, one too large, and none at all.
+func TestImagePinCommandRefusesKeyFilesItCannotSignWith(t *testing.T) {
+	unknown, unknownContent := writeTestImagePinKeyFile(t, newTestImagePinKey(0x17))
+	build, buildContent := writeTestImagePinKeyFile(t, testImagePinPrivateKey)
+	directory := t.TempDir()
+	notASeed := filepath.Join(directory, "not-a-seed")
+	notASeedContent := "c2VjcmV0LWJ1dC1ub3QtYS1zZWVk\n"
+	if err := os.WriteFile(notASeed, []byte(notASeedContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tooLarge := filepath.Join(directory, "too-large")
+	tooLargeContent := strings.Repeat("QUFB", imagePinKeyFileMaxSize)
+	if err := os.WriteFile(tooLarge, []byte(tooLargeContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, keyFile := range []struct{ path, content, want string }{
+		{unknown, unknownContent, "is not a key warpctl trusts"},
+		{build, buildContent, "signs only as the deploy key"},
+		{notASeed, notASeedContent, "does not hold an ML-DSA-87 seed"},
+		{tooLarge, tooLargeContent, "too large"},
+		{filepath.Join(directory, "absent"), "", "open the key file"},
+	} {
+		printed, failure := runImagePinSign(t, keyFile.path)
+		message := fmt.Sprint(failure)
+		if failure == nil || !strings.Contains(message, keyFile.want) {
+			t.Errorf("key file %s: failure %v, want %q", filepath.Base(keyFile.path), failure, keyFile.want)
+		}
+		if printed != "" {
+			t.Errorf("key file %s: printed %q", filepath.Base(keyFile.path), printed)
+		}
+		if secret := strings.TrimSpace(keyFile.content); secret != "" && strings.Contains(message, secret[:16]) {
+			t.Errorf("key file %s: the error carries its content", filepath.Base(keyFile.path))
+		}
 	}
 }

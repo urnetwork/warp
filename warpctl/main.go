@@ -73,7 +73,7 @@ Usage:
     warpctl deploy-local <env> <service> [--percent=<percent>] [--image-digest=<image_digest>] [--image-signatures=<image_signatures>]
     warpctl deploy-beta <env> <service> [--percent=<percent>] [--image-digest=<image_digest>] [--image-signatures=<image_signatures>]
     warpctl deploy-release <env> <service> [--percent=<percent>] [--image-digest=<image_digest>] [--image-signatures=<image_signatures>]
-    warpctl image-pin <env> <service> <version> <image_digest>
+    warpctl image-pin <env> <service> <version> <image_digest> [--sign-key=<key_file>]
     warpctl ls version [-b] [-d]
     warpctl ls version-code
     warpctl ls docker-namespace
@@ -219,6 +219,9 @@ Options:
                                record and checked again by every host.
     --repo                     List versions from the docker repo.
     --digests                  List each block's deployment record with the image digest that pins it and the key that signed the pin.
+    --sign-key=<key_file>      For image-pin: sign the pin with this key file, the release repo's deploy key
+                               (deploy/ml-dsa-87-deploy.key), and print the signature file instead of the line.
+                               The key is read into memory only and never printed or copied.
     --sample                   List versions from sampling deployed status (the method used by deploy).
     --timeout=<timeout>        Convergence timeout as a duration (default 120s).
                                0 promotes the version without polling; negative waits indefinitely.
@@ -888,14 +891,25 @@ func deploy(opts docopt.Opts) {
 	announceDeployEnded(env, service, deployBlocks, deployVersion)
 }
 
-// Prints the line a pin's signature covers, for a hand deploy to sign
-// (IMAGE-DIGESTS.md). The version may be given in its docker tag form.
+// Prints the line a pin's signature covers or, with --sign-key, the pin's
+// signature file made with the release repo's deploy key, for a hand deploy's
+// --image-signatures (IMAGE-DIGESTS.md). The version may be given in its
+// docker tag form.
 func printImagePin(opts docopt.Opts) {
 	env, _ := opts.String("<env>")
 	service, _ := opts.String("<service>")
 	version, _ := opts.String("<version>")
 	imageDigest, _ := opts.String("<image_digest>")
-	statement, err := imagePinStatement(env, service, convertVersionFromDocker(version), imageDigest)
+	version = convertVersionFromDocker(version)
+	if keyFile, _ := opts.String("--sign-key"); keyFile != "" {
+		sigs, err := signImagePinWithKeyFile(imagePinKeys, env, service, version, imageDigest, keyFile)
+		if err != nil {
+			panic(fmt.Errorf("image pin of %s %s at %s not signed: %w", service, version, imageDigest, err))
+		}
+		os.Stdout.Write(sigs)
+		return
+	}
+	statement, err := imagePinStatement(env, service, version, imageDigest)
 	if err != nil {
 		panic(err)
 	}

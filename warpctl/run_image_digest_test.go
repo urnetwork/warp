@@ -298,3 +298,17 @@ func TestRunWorkerRefusesPinNotSignedByATrustedKey(t *testing.T) {
 		}
 	}
 }
+
+// A hand deploy's pin, signed by the release repo's deploy key under its own
+// label, runs like a release's.
+func TestRunWorkerRunsAPinSignedWithTheDeployKey(t *testing.T) {
+	imageRef := "fixture/test-api@" + pinRunImageDigest
+	record := pinRunSignedRecord(pinRunImageDigest)
+	record["image-signatures"] = map[string]string{
+		"S": signTestImagePin(testDeployImagePinPrivateKey, mlDsaDeployContext, "test", "api", "2.0.0", pinRunImageDigest),
+	}
+	result := runPinnedImageWorker(t, record, func(pulled string) string { return " " + pulled })
+	if !slices.Equal(result.pulls, []string{imageRef}) || len(result.runs) != 1 {
+		t.Fatalf("pulls %v, runs %d; want the deploy-key pin started once\n%s", result.pulls, len(result.runs), result.log)
+	}
+}

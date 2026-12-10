@@ -376,3 +376,21 @@ func TestDeployRecordsThePinSignatures(t *testing.T) {
 		}
 	}
 }
+
+// A hand deploy pinned and signed with the release repo's deploy key goes
+// through, and every record carries its signature file.
+func TestDeployAcceptsAPinSignedWithTheDeployKey(t *testing.T) {
+	f := newPinDeployFixture(t)
+	imageDigest := pinDeployDigest(pinDeployReleasedIndex)
+	sigs := signTestImagePin(testDeployImagePinPrivateKey, mlDsaDeployContext, "test", "svc-a", "2.0.0", imageDigest)
+	if failure := f.deploy(f.pinOptions(t, imageDigest, sigs)...); failure != nil {
+		t.Fatalf("deploy failed: %v", failure)
+	}
+	f.stateLock.Lock()
+	defer f.stateLock.Unlock()
+	for _, block := range []string{"beta", "g1"} {
+		if got := f.records["test-svc-a-"+block]["image-signatures"]["S"]; got != sigs {
+			t.Errorf("block %s record signatures = %.60q, want the deploy key's signature file", block, got)
+		}
+	}
+}

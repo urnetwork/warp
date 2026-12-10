@@ -6,20 +6,31 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 )
 
-// The synthetic key every test trusts in place of the built-in keys
-// (TestMain), and signs fixture pins with. A fixed seed and deterministic
-// signing make the key and every fixture signature the same on every run.
+// The synthetic keys every test trusts in place of the built-in keys
+// (TestMain): one under the build label, which signs fixture pins, and one
+// under the deploy label, a stand-in for the release repo's deploy key. A
+// fixed seed and deterministic signing make the keys and every fixture
+// signature the same on every run.
 var testImagePinPrivateKey = newTestImagePinKey(0x5a)
+var testDeployImagePinPrivateKey = newTestImagePinKey(0x6b)
 
-var testImagePinKeys = []imagePinKey{{
-	name:      "test",
-	context:   mlDsaBuildContext,
-	publicKey: base64.StdEncoding.EncodeToString(testImagePinPrivateKey.PublicKey().Bytes()),
-}}
+var testImagePinKeys = []imagePinKey{
+	{
+		name:      "test",
+		context:   mlDsaBuildContext,
+		publicKey: base64.StdEncoding.EncodeToString(testImagePinPrivateKey.PublicKey().Bytes()),
+	},
+	{
+		name:      "test deploy",
+		context:   mlDsaDeployContext,
+		publicKey: base64.StdEncoding.EncodeToString(testDeployImagePinPrivateKey.PublicKey().Bytes()),
+	},
+}
 
 // A deterministic ML-DSA-87 key from a one-byte seed pattern.
 func newTestImagePinKey(seedByte byte) *mldsa.PrivateKey {
@@ -74,4 +85,16 @@ func testImagePinSigsOrNone(env string, service string, version string, imageDig
 		return ""
 	}
 	return testImagePinSigs(env, service, version, imageDigest)
+}
+
+// A key file as factury release/keytool writes it: the key's 32-byte seed,
+// base64, one line. Returns its path and its content.
+func writeTestImagePinKeyFile(t *testing.T, key *mldsa.PrivateKey) (string, string) {
+	t.Helper()
+	content := base64.StdEncoding.EncodeToString(key.Bytes()) + "\n"
+	path := filepath.Join(t.TempDir(), "ml-dsa-87-deploy.key")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path, content
 }
