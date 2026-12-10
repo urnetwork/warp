@@ -1,7 +1,7 @@
 package main
 
-// Hosts run only the content a block's deployment record pins
-// (IMAGE-DIGESTS.md). These drive a fresh worker's actual Run loop to its
+// Hosts run only the content a block's deployment record pins, and only when
+// a key warpctl trusts signed the pin (IMAGE-DIGESTS.md). These drive a fresh worker's actual Run loop to its
 // first decision: the record is read by the real DynamoDB client from a
 // loopback table, and Docker is the command hooks plus a PATH fixture that
 // lists no container. No registry, Docker daemon, firewall or AWS endpoint is
@@ -33,6 +33,16 @@ const (
 	pinRunOtherImageDigest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
 	pinRunImageId          = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
 )
+
+// A record of api 2.0.0 pinned to imageDigest and signed by the test key every
+// test trusts (TestMain).
+func pinRunSignedRecord(imageDigest string) map[string]map[string]string {
+	return map[string]map[string]string{
+		"version":          {"S": "2.0.0"},
+		"image-digest":     {"S": imageDigest},
+		"image-signatures": {"S": testImagePinSigs("test", "api", "2.0.0", imageDigest)},
+	}
+}
 
 // What one Run of a fresh worker did with its deployment record.
 type pinRunResult struct {
@@ -204,7 +214,7 @@ func runPinnedImageWorker(t *testing.T, record map[string]map[string]string, sto
 func TestRunWorkerRunsOnlyThePinnedImage(t *testing.T) {
 	imageRef := "fixture/test-api@" + pinRunImageDigest
 	result := runPinnedImageWorker(t,
-		map[string]map[string]string{"version": {"S": "2.0.0"}, "image-digest": {"S": pinRunImageDigest}},
+		pinRunSignedRecord(pinRunImageDigest),
 		func(pulled string) string { return " " + pulled },
 	)
 	if !slices.Equal(result.pulls, []string{imageRef}) {
@@ -247,7 +257,7 @@ func TestRunWorkerRefusesRecordWithoutImageDigest(t *testing.T) {
 func TestRunWorkerRefusesImageStoredUnderOtherDigest(t *testing.T) {
 	imageRef := "fixture/test-api@" + pinRunImageDigest
 	result := runPinnedImageWorker(t,
-		map[string]map[string]string{"version": {"S": "2.0.0"}, "image-digest": {"S": pinRunImageDigest}},
+		pinRunSignedRecord(pinRunImageDigest),
 		func(string) string { return " fixture/test-api@" + pinRunOtherImageDigest },
 	)
 	if !slices.Equal(result.pulls, []string{imageRef}) {
@@ -258,5 +268,33 @@ func TestRunWorkerRefusesImageStoredUnderOtherDigest(t *testing.T) {
 	}
 	if !strings.Contains(result.log, "not stored under its pinned digest") {
 		t.Fatalf("refusal not logged\n%s", result.log)
+	}
+}
+
+// A record whose pin no trusted key signed for this block's env, service,
+// version and digest is refused: nothing is pulled or started. The pin's
+// signature is missing, by an unknown key, for other content, under another
+// purpose's label, or not a signature file.
+func TestRunWorkerRefusesPinNotSignedByATrustedKey(t *testing.T) {
+	otherKey := newTestImagePinKey(0x17)
+	for _, sigs := range []string{
+		"",
+		signTestImagePin(otherKey, mlDsaBuildContext, "test", "api", "2.0.0", pinRunImageDigest),
+		testImagePinSigs("test", "api", "2.0.0", pinRunOtherImageDigest),
+		testImagePinSigs("test", "api", "2.0.1", pinRunImageDigest),
+		testImagePinSigs("test", "connect", "2.0.0", pinRunImageDigest),
+		testImagePinSigs("main", "api", "2.0.0", pinRunImageDigest),
+		signTestImagePin(testImagePinPrivateKey, "urnetwork-release-1", "test", "api", "2.0.0", pinRunImageDigest),
+		"urnetwork-signatures 1\n",
+	} {
+		record := pinRunSignedRecord(pinRunImageDigest)
+		record["image-signatures"] = map[string]string{"S": sigs}
+		result := runPinnedImageWorker(t, record, func(pulled string) string { return " " + pulled })
+		if len(result.pulls) != 0 || len(result.runs) != 0 {
+			t.Errorf("signatures %.60q: pulls %v, runs %d; want none", sigs, result.pulls, len(result.runs))
+		}
+		if !strings.Contains(result.log, "Refusing version=2.0.0") {
+			t.Errorf("signatures %.60q: refusal not logged\n%s", sigs, result.log)
+		}
 	}
 }

@@ -27,18 +27,27 @@ type queuedTargetLogWriter struct {
 	selected chan struct{}
 }
 
-// A deployment record that always selects version, pinned to imageDigest.
+// A deployment record that always selects version, pinned to imageDigest and
+// signed by the test key.
 type fixedDeploymentVersionClient struct {
 	version     string
 	imageDigest string
 }
 
-func (c fixedDeploymentVersionClient) GetLatestTarget(ctx context.Context, _, _, _ string) (dynamo.DeploymentTarget, error) {
-	return dynamo.DeploymentTarget{Version: c.version, ImageDigest: c.imageDigest}, ctx.Err()
+func (c fixedDeploymentVersionClient) target(env string, service string) dynamo.DeploymentTarget {
+	return dynamo.DeploymentTarget{
+		Version:         c.version,
+		ImageDigest:     c.imageDigest,
+		ImageSignatures: testImagePinSigsOrNone(env, service, c.version, c.imageDigest),
+	}
 }
 
-func (c fixedDeploymentVersionClient) GetLatestTargetConsistent(ctx context.Context, _, _, _ string) (dynamo.DeploymentTarget, error) {
-	return dynamo.DeploymentTarget{Version: c.version, ImageDigest: c.imageDigest}, ctx.Err()
+func (c fixedDeploymentVersionClient) GetLatestTarget(ctx context.Context, env, service, _ string) (dynamo.DeploymentTarget, error) {
+	return c.target(env, service), ctx.Err()
+}
+
+func (c fixedDeploymentVersionClient) GetLatestTargetConsistent(ctx context.Context, env, service, _ string) (dynamo.DeploymentTarget, error) {
+	return c.target(env, service), ctx.Err()
 }
 
 // The digest each selected version's record pins: one image per release.
@@ -163,8 +172,9 @@ func testRunWorkerQueuedTarget(t *testing.T, control queuedTargetControl) {
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		version := selected.Load().(string)
 		json.NewEncoder(w).Encode(map[string]any{"Item": map[string]any{
-			"version":      map[string]string{"S": version},
-			"image-digest": map[string]string{"S": queuedTargetImageDigests[version]},
+			"version":          map[string]string{"S": version},
+			"image-digest":     map[string]string{"S": queuedTargetImageDigests[version]},
+			"image-signatures": map[string]string{"S": testImagePinSigs("test", "connect", version, queuedTargetImageDigests[version])},
 		}})
 	}))
 	defer selector.Close()

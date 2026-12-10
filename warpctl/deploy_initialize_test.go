@@ -97,6 +97,9 @@ func newInitializationFixture(t *testing.T) *initializationFixture {
 				if request.Item["image-digest"]["S"] != fixtureImageDigest {
 					t.Errorf("initialization pinned image digest %q, want %s", request.Item["image-digest"]["S"], fixtureImageDigest)
 				}
+				if request.Item["image-signatures"]["S"] == "" {
+					t.Error("initialization wrote an unsigned pin")
+				}
 				event := "initialize:" + block
 				f.record(event)
 				if _, exists := f.items[block]; exists {
@@ -116,6 +119,9 @@ func newInitializationFixture(t *testing.T) *initializationFixture {
 			} else {
 				if request.Item["image-digest"]["S"] != fixtureImageDigest {
 					t.Errorf("promotion pinned image digest %q, want %s", request.Item["image-digest"]["S"], fixtureImageDigest)
+				}
+				if request.Item["image-signatures"]["S"] == "" {
+					t.Error("promotion wrote an unsigned pin")
 				}
 				f.record("version:" + block)
 				f.items[block] = request.Item
@@ -348,7 +354,7 @@ func TestInitializationRequestsHonorCancellation(t *testing.T) {
 	if _, err := client.GetDeploymentRecordConsistent(ctx, "test", "svc-a", "beta"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled selector read = %v", err)
 	}
-	if err := client.InitializeVersion(ctx, "test", "svc-a", "beta", "2.0.0", fixtureImageDigest); !errors.Is(err, context.Canceled) {
+	if err := client.InitializeVersion(ctx, "test", "svc-a", "beta", "2.0.0", fixtureImageDigest, testImagePinSigs("test", "svc-a", "2.0.0", fixtureImageDigest)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled selector initialization = %v", err)
 	}
 	f.assertEvents(t, nil)
@@ -369,7 +375,7 @@ func TestInitializeVersionConcurrentCreatorsHaveOneWinner(t *testing.T) {
 	for _, version := range []string{"2.0.0", "3.0.0"} {
 		go func() {
 			<-start
-			results <- result{version, client.InitializeVersion(context.Background(), "test", "svc-a", "beta", version, fixtureImageDigest)}
+			results <- result{version, client.InitializeVersion(context.Background(), "test", "svc-a", "beta", version, fixtureImageDigest, testImagePinSigs("test", "svc-a", version, fixtureImageDigest))}
 		}()
 	}
 	close(start)

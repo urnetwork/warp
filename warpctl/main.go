@@ -66,13 +66,14 @@ Usage:
     warpctl deploy <env> <service>
         (latest-local | latest-beta | latest | <version>)
         (<blocks>... | --percent=<percent>)
-        [--image-digest=<image_digest>]
+        [--image-digest=<image_digest>] [--image-signatures=<image_signatures>]
         [--only-older] [--initialize-unset] [--timeout=<timeout>]
         [--preflight] [--allow-missing-image]
         [--set-latest]
-    warpctl deploy-local <env> <service> [--percent=<percent>] [--image-digest=<image_digest>]
-    warpctl deploy-beta <env> <service> [--percent=<percent>] [--image-digest=<image_digest>]
-    warpctl deploy-release <env> <service> [--percent=<percent>] [--image-digest=<image_digest>]
+    warpctl deploy-local <env> <service> [--percent=<percent>] [--image-digest=<image_digest>] [--image-signatures=<image_signatures>]
+    warpctl deploy-beta <env> <service> [--percent=<percent>] [--image-digest=<image_digest>] [--image-signatures=<image_signatures>]
+    warpctl deploy-release <env> <service> [--percent=<percent>] [--image-digest=<image_digest>] [--image-signatures=<image_signatures>]
+    warpctl image-pin <env> <service> <version> <image_digest>
     warpctl ls version [-b] [-d]
     warpctl ls version-code
     warpctl ls docker-namespace
@@ -212,8 +213,12 @@ Options:
                                docker buildx imagetools inspect after the push). Required: deploy refuses
                                without it, refuses when the registry's tag names other content, and pins it
                                in each block's deployment record. Hosts pull and run only <image>@<digest>.
+    --image-signatures=<image_signatures>  The pin's signature file: an ML-DSA-87 signature, by a key built into
+                               warpctl, of the line warpctl image-pin prints for the version and digest. Required
+                               with --image-digest; checked before the registry is read, stored in each block's
+                               record and checked again by every host.
     --repo                     List versions from the docker repo.
-    --digests                  List each block's deployment record with the image digest that pins it.
+    --digests                  List each block's deployment record with the image digest that pins it and the key that signed the pin.
     --sample                   List versions from sampling deployed status (the method used by deploy).
     --timeout=<timeout>        Convergence timeout as a duration (default 120s).
                                0 promotes the version without polling; negative waits indefinitely.
@@ -254,6 +259,8 @@ func main() {
 		deployBeta(opts)
 	} else if deployRelease_, _ := opts.Bool("deploy-release"); deployRelease_ {
 		deployRelease(opts)
+	} else if imagePin_, _ := opts.Bool("image-pin"); imagePin_ {
+		printImagePin(opts)
 	} else if ls, _ := opts.Bool("ls"); ls {
 		if namespace, _ := opts.Bool("docker-namespace"); namespace {
 			Out.Printf("%s\n", getWarpState().warpSettings.RequireDockerNamespace())
@@ -623,7 +630,7 @@ func deploy(opts docopt.Opts) {
 	if initializeUnset && (!onlyOlder || setLatest) {
 		panic("--initialize-unset requires --only-older and cannot be combined with --set-latest.")
 	}
-	imageDigest, err := deployImageDigest(opts, preflight && allowMissingImage)
+	imageDigest, imageSignatures, err := deployImagePin(opts, preflight && allowMissingImage)
 	if err != nil {
 		panic(err)
 	}
@@ -783,6 +790,13 @@ func deploy(opts docopt.Opts) {
 	// workers pull and run only it, never a tag.
 	pinnedImageName := fmt.Sprintf("%s@%s", imageName, imageDigest)
 	if !allowMissingImage {
+		// The pin must be signed by a key warpctl trusts before the registry
+		// is read; every host checks the same signatures again.
+		signer, err := verifyImagePin(imagePinKeys, env, service, deployVersion, imageDigest, imageSignatures)
+		if err != nil {
+			panic(fmt.Errorf("image pin of %s %s at %s: %w; nothing was deployed", service, deployVersion, imageDigest, err))
+		}
+		Err.Printf("Image pin of %s %s at %s is signed by the %s key\n", service, deployVersion, imageDigest, signer)
 		// Prove the version's tag names exactly the pinned content before any
 		// selector can start it. A tag moved since the build is refused.
 		if err := verifyRegistryImageDigest(sourceImageName, imageDigest, state.warpVersionHome); err != nil {
@@ -802,7 +816,7 @@ func deploy(opts docopt.Opts) {
 
 	for _, block := range deployBlocks {
 		if initializeBlocks[block] {
-			if err := dc.InitializeVersion(context.Background(), env, service, block, deployVersion, imageDigest); err != nil {
+			if err := dc.InitializeVersion(context.Background(), env, service, block, deployVersion, imageDigest, string(imageSignatures)); err != nil {
 				panic(err)
 			}
 			Err.Printf("Initialized %s block %s to %s through its deployment selector; latest tag unchanged.", service, block, deployVersion)
@@ -822,7 +836,7 @@ func deploy(opts docopt.Opts) {
 			panic(err)
 		}
 
-		err = dc.UpdateVersion(context.Background(), env, service, block, deployVersion, imageDigest)
+		err = dc.UpdateVersion(context.Background(), env, service, block, deployVersion, imageDigest, string(imageSignatures))
 		if err != nil {
 			panic(err)
 		}
@@ -872,6 +886,20 @@ func deploy(opts docopt.Opts) {
 	}
 
 	announceDeployEnded(env, service, deployBlocks, deployVersion)
+}
+
+// Prints the line a pin's signature covers, for a hand deploy to sign
+// (IMAGE-DIGESTS.md). The version may be given in its docker tag form.
+func printImagePin(opts docopt.Opts) {
+	env, _ := opts.String("<env>")
+	service, _ := opts.String("<service>")
+	version, _ := opts.String("<version>")
+	imageDigest, _ := opts.String("<image_digest>")
+	statement, err := imagePinStatement(env, service, convertVersionFromDocker(version), imageDigest)
+	if err != nil {
+		panic(err)
+	}
+	os.Stdout.Write(statement)
 }
 
 func deployLocal(opts docopt.Opts) {
@@ -1158,7 +1186,7 @@ func lsVersions(opts docopt.Opts) {
 						if err != nil {
 							panic(err)
 						}
-						Out.Printf("[%s][%s] %s\n", service, block, deploymentTargetSummary(target))
+						Out.Printf("[%s][%s] %s\n", service, block, deploymentTargetSummary(env, service, target))
 						continue
 					}
 					latestVersion, err := dynamoClient.GetLatestVersion(ctx, env, service, block)
@@ -1172,16 +1200,21 @@ func lsVersions(opts docopt.Opts) {
 	}
 }
 
-// A deployment record as `ls versions --digests` lists it: the version and
-// the digest pinning it, or why a host would refuse the record.
-func deploymentTargetSummary(target dynamo.DeploymentTarget) string {
+// A deployment record as `ls versions --digests` lists it: the version, the
+// digest pinning it and the key that signed the pin, or why a host would
+// refuse the record.
+func deploymentTargetSummary(env string, service string, target dynamo.DeploymentTarget) string {
 	if target.Version == "" {
 		return "(no deployment record)"
 	}
 	if err := dynamo.CheckImageDigest(target.ImageDigest); err != nil {
 		return fmt.Sprintf("%s (refused by hosts: %s)", target.Version, err)
 	}
-	return fmt.Sprintf("%s %s", target.Version, target.ImageDigest)
+	signer, err := verifyImagePin(imagePinKeys, env, service, target.Version, target.ImageDigest, []byte(target.ImageSignatures))
+	if err != nil {
+		return fmt.Sprintf("%s %s (refused by hosts: %s)", target.Version, target.ImageDigest, err)
+	}
+	return fmt.Sprintf("%s %s signed by the %s key", target.Version, target.ImageDigest, signer)
 }
 
 func lbLsBlocks(opts docopt.Opts) {

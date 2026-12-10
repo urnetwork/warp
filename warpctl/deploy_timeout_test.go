@@ -29,8 +29,11 @@ type deployTimeoutFixture struct {
 	events []string
 	output bytes.Buffer
 	// the --image-digest each deploy passes; "" passes none. A deploy with
-	// --allow-missing-image never passes one.
+	// --allow-missing-image never passes one, nor a signature file.
 	imageDigest string
+	// the signature file each deploy passes with its digest, by service; nil
+	// signs the pin with the test key, and one returning "" passes none
+	imageSignatures func(service string) string
 	// answers the registry read of an image's index; nil serves
 	// fixtureImageIndex for every image
 	inspectRaw func(image string) ([]byte, error)
@@ -104,6 +107,10 @@ func newDeployFixture(t *testing.T, servicesYaml []byte, failAt string) *deployT
 		}
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		event := fmt.Sprintf("version:%s=%s@%s", request.Item["env-service-block"].S, request.Item["version"].S, request.Item["image-digest"].S)
+		// every record carries the signature file the deploy checked
+		if request.Item["image-signatures"].S == "" {
+			event += " unsigned"
+		}
 		if err := record(event); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"__type":"ValidationException","message":"fixture deployment failed"}`)
@@ -177,6 +184,17 @@ func (f *deployTimeoutFixture) deploy(service string, options ...string) (failur
 	os.Args = append([]string{"warpctl", "deploy", "test", service, "2.0.0"}, options...)
 	if f.imageDigest != "" && !slices.Contains(options, "--allow-missing-image") {
 		os.Args = append(os.Args, "--image-digest="+f.imageDigest)
+		sigs := testImagePinSigsOrNone("test", service, "2.0.0", f.imageDigest)
+		if f.imageSignatures != nil {
+			sigs = f.imageSignatures(service)
+		}
+		if sigs != "" {
+			path := filepath.Join(os.Getenv("WARP_HOME"), service+".pin.sigs")
+			if err := os.WriteFile(path, []byte(sigs), 0o600); err != nil {
+				panic(err)
+			}
+			os.Args = append(os.Args, "--image-signatures="+path)
+		}
 	}
 	main()
 	return nil

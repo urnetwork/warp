@@ -18,12 +18,12 @@ func TestGetLatestVersionLogsNothing(t *testing.T) {
 		configMountMode: MOUNT_MODE_NO,
 	}
 	for i := 0; i < 3; i += 1 {
-		latestVersion, latestImageDigest, latestConfigVersion, err := worker.getLatestVersion()
+		latestVersion, latestTarget, latestConfigVersion, err := worker.getLatestVersion()
 		if err != nil {
 			t.Fatalf("read %d: %s", i, err)
 		}
-		if latestVersion == nil || latestVersion.String() != "1.2.3" || latestImageDigest != fixtureImageDigest || latestConfigVersion != nil {
-			t.Fatalf("read %d: versions %v at %q, %v", i, latestVersion, latestImageDigest, latestConfigVersion)
+		if latestVersion == nil || latestVersion.String() != "1.2.3" || latestTarget.ImageDigest != fixtureImageDigest || latestConfigVersion != nil {
+			t.Fatalf("read %d: versions %v at %q, %v", i, latestVersion, latestTarget.ImageDigest, latestConfigVersion)
 		}
 	}
 	if output.Len() != 0 {

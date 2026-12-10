@@ -1,9 +1,10 @@
 package main
 
-// A deploy pins the version's image by the digest its build recorded
-// (IMAGE-DIGESTS.md). These run the real CLI parser and deploy command: the
-// DynamoDB SDK reaches a loopback table with fixture credentials, and the
-// registry is the command hooks. No AWS endpoint or registry is reached.
+// A deploy pins the version's image by the digest its build recorded, and the
+// pin is signed by a key warpctl trusts (IMAGE-DIGESTS.md). These run the real
+// CLI parser and deploy command: the DynamoDB SDK reaches a loopback table with
+// fixture credentials, and the registry is the command hooks. No AWS endpoint
+// or registry is reached. Tests trust only the synthetic test key (TestMain).
 
 import (
 	"bytes"
@@ -36,7 +37,8 @@ func pinDeployDigest(index []byte) string {
 // A deploy's external effects in order: registry reads of an image index
 // ("index:<image>") or of a tag's existence ("exists:<image>"), tags set
 // ("tag:<tag><-<source>"), and deployment records written
-// ("record:<key>=<version>@<image digest or none>").
+// ("record:<key>=<version>@<image digest or none>", and " unsigned" when the
+// record has no signature file).
 type pinDeployFixture struct {
 	stateLock sync.Mutex
 	effects   []string
@@ -101,7 +103,11 @@ func newPinDeployFixture(t *testing.T) *pinDeployFixture {
 			if attribute, ok := request.Item["image-digest"]; ok {
 				imageDigest = attribute["S"]
 			}
-			f.effects = append(f.effects, fmt.Sprintf("record:%s=%s@%s", key, request.Item["version"]["S"], imageDigest))
+			effect := fmt.Sprintf("record:%s=%s@%s", key, request.Item["version"]["S"], imageDigest)
+			if request.Item["image-signatures"]["S"] == "" {
+				effect += " unsigned"
+			}
+			f.effects = append(f.effects, effect)
 			f.records[key] = request.Item
 			io.WriteString(w, "{}")
 		default:
@@ -171,6 +177,17 @@ func (f *pinDeployFixture) warpctl(args ...string) (failure any) {
 	return nil
 }
 
+// The options of a deploy of svc-a 2.0.0 pinned to imageDigest, with the
+// signature file sigs.
+func (f *pinDeployFixture) pinOptions(t *testing.T, imageDigest string, sigs string) []string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "svc-a.pin.sigs")
+	if err := os.WriteFile(path, []byte(sigs), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"--image-digest=" + imageDigest, "--image-signatures=" + path}
+}
+
 // Deploys svc-a 2.0.0 to every block, without convergence polling.
 func (f *pinDeployFixture) deploy(options ...string) (failure any) {
 	return f.warpctl(append([]string{"deploy", "test", "svc-a", "2.0.0", "--percent=100", "--timeout=0"}, options...)...)
@@ -202,7 +219,7 @@ func TestDeployWithoutImageDigestChangesNothing(t *testing.T) {
 func TestDeployPinsTheBuildsImageDigest(t *testing.T) {
 	f := newPinDeployFixture(t)
 	imageDigest := pinDeployDigest(pinDeployReleasedIndex)
-	if failure := f.deploy("--image-digest=" + imageDigest); failure != nil {
+	if failure := f.deploy(f.pinOptions(t, imageDigest, testImagePinSigs("test", "svc-a", "2.0.0", imageDigest))...); failure != nil {
 		t.Fatalf("deploy failed: %v", failure)
 	}
 	f.assertEffects(t, []string{
@@ -221,7 +238,7 @@ func TestDeployRefusesRegistryImageOtherThanPinned(t *testing.T) {
 	f := newPinDeployFixture(t)
 	f.registryIndex = pinDeployTamperedIndex
 	imageDigest := pinDeployDigest(pinDeployReleasedIndex)
-	failure := f.deploy("--image-digest=" + imageDigest)
+	failure := f.deploy(f.pinOptions(t, imageDigest, testImagePinSigs("test", "svc-a", "2.0.0", imageDigest))...)
 	want := fmt.Sprintf("is %s in the registry, not the pinned %s", pinDeployDigest(pinDeployTamperedIndex), imageDigest)
 	if failure == nil || !strings.Contains(fmt.Sprint(failure), want) {
 		t.Fatalf("deploy of a registry image other than pinned = %v, want %q", failure, want)
@@ -269,6 +286,11 @@ func TestLsVersionsDigestsListsPinsAndUnpinnedRecords(t *testing.T) {
 	f := newPinDeployFixture(t)
 	imageDigest := pinDeployDigest(pinDeployReleasedIndex)
 	f.records["test-svc-a-beta"] = map[string]map[string]string{
+		"version":          {"S": "2.0.0"},
+		"image-digest":     {"S": imageDigest},
+		"image-signatures": {"S": testImagePinSigs("test", "svc-a", "2.0.0", imageDigest)},
+	}
+	f.records["test-svc-a-g1"] = map[string]map[string]string{
 		"version":      {"S": "2.0.0"},
 		"image-digest": {"S": imageDigest},
 	}
@@ -277,11 +299,80 @@ func TestLsVersionsDigestsListsPinsAndUnpinnedRecords(t *testing.T) {
 	}
 	want := strings.Join([]string{
 		"[svc-a]",
-		"[svc-a][beta] 2.0.0 " + imageDigest,
-		"[svc-a][g1] 1.0.0 (refused by hosts: no image digest)",
+		"[svc-a][beta] 2.0.0 " + imageDigest + " signed by the test key",
+		"[svc-a][g1] 2.0.0 " + imageDigest + " (refused by hosts: the pin is not signed)",
 	}, "\n") + "\n"
 	if f.output.String() != want {
 		t.Fatalf("ls versions --digests output:\n%s\nwant:\n%s", f.output.String(), want)
 	}
 	f.assertEffects(t, nil)
+}
+
+// A pin without a signature file is refused before the registry is read or
+// any tag or record changes.
+func TestDeployWithoutImageSignaturesChangesNothing(t *testing.T) {
+	f := newPinDeployFixture(t)
+	failure := f.deploy("--image-digest=" + pinDeployDigest(pinDeployReleasedIndex))
+	if failure == nil || !strings.Contains(fmt.Sprint(failure), "needs --image-signatures") {
+		t.Fatalf("deploy without a signature file = %v, want a refusal", failure)
+	}
+	f.assertEffects(t, nil)
+}
+
+// A pin that no trusted key signed, or that was signed for other content, is
+// refused before the registry is read or any tag or record changes: a signature
+// by an unknown key, a signature for another digest, version, service or env,
+// a signature under another purpose's label, a broken signature from the
+// trusted key, and a file that is not a signature file.
+func TestDeployRefusesPinNotSignedByATrustedKey(t *testing.T) {
+	released := pinDeployDigest(pinDeployReleasedIndex)
+	tampered := pinDeployDigest(pinDeployTamperedIndex)
+	otherKey := newTestImagePinKey(0x17)
+	good := testImagePinSigs("test", "svc-a", "2.0.0", released)
+	broken := []byte(good)
+	// flip one base64 character of the signature, keeping it valid base64
+	at := len(broken) - 10
+	if broken[at] == 'A' {
+		broken[at] = 'B'
+	} else {
+		broken[at] = 'A'
+	}
+	for _, sigs := range []string{
+		signTestImagePin(otherKey, mlDsaBuildContext, "test", "svc-a", "2.0.0", released),
+		testImagePinSigs("test", "svc-a", "2.0.0", tampered),
+		testImagePinSigs("test", "svc-a", "2.0.1", released),
+		testImagePinSigs("test", "svc-b", "2.0.0", released),
+		testImagePinSigs("main", "svc-a", "2.0.0", released),
+		signTestImagePin(testImagePinPrivateKey, "urnetwork-release-1", "test", "svc-a", "2.0.0", released),
+		string(broken),
+		"",
+		strings.Replace(good, imagePinSigsHeader, "urnetwork-signatures 2", 1),
+		strings.TrimSuffix(good, "\n"),
+		good + good[len(imagePinSigsHeader)+1:],
+	} {
+		f := newPinDeployFixture(t)
+		failure := f.deploy(f.pinOptions(t, released, sigs)...)
+		if failure == nil || !strings.Contains(fmt.Sprint(failure), "image pin of svc-a 2.0.0") {
+			t.Errorf("deploy with signature file %.60q = %v, want a refusal", sigs, failure)
+		}
+		f.assertEffects(t, nil)
+	}
+}
+
+// The signed pin is checked and every block's record carries its signature
+// file for the hosts to check again.
+func TestDeployRecordsThePinSignatures(t *testing.T) {
+	f := newPinDeployFixture(t)
+	imageDigest := pinDeployDigest(pinDeployReleasedIndex)
+	sigs := testImagePinSigs("test", "svc-a", "2.0.0", imageDigest)
+	if failure := f.deploy(f.pinOptions(t, imageDigest, sigs)...); failure != nil {
+		t.Fatalf("deploy failed: %v", failure)
+	}
+	f.stateLock.Lock()
+	defer f.stateLock.Unlock()
+	for _, block := range []string{"beta", "g1"} {
+		if got := f.records["test-svc-a-"+block]["image-signatures"]["S"]; got != sigs {
+			t.Errorf("block %s record signatures = %.60q, want the deploy's signature file", block, got)
+		}
+	}
 }

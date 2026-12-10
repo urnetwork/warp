@@ -18,6 +18,10 @@ import (
 // A synthetic image index digest; no registry holds it.
 const testImageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+// A stand-in for a pin's signature file. This package stores and reads it;
+// warpctl checks it.
+const testImageSignatures = "urnetwork-signatures 1\nml-dsa-87 0123456789abcdef AAAA\n"
+
 // TestClientLive writes and reads the real deployment-blocks table in
 // us-west-1 (key dev-warpctl-test) with the AWS credentials in the
 // environment. It runs only with WARP_DYNAMO_LIVE=1;
@@ -34,7 +38,7 @@ func TestClientLive(t *testing.T) {
 
 	ctx := context.Background()
 
-	err = dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", testImageDigest)
+	err = dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", testImageDigest, testImageSignatures)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +48,7 @@ func TestClientLive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if target != (dynamo.DeploymentTarget{Version: "1.0.0", ImageDigest: testImageDigest}) {
+	if target != (dynamo.DeploymentTarget{Version: "1.0.0", ImageDigest: testImageDigest, ImageSignatures: testImageSignatures}) {
 		t.Fatalf("expected 1.0.0 at %s, got %+v", testImageDigest, target)
 	}
 
@@ -108,8 +112,8 @@ func (self *loopbackDynamo) recorded() []loopbackRequest {
 	return append([]loopbackRequest(nil), self.requests...)
 }
 
-// The TestClientLive round trip offline: the version and its image digest are
-// written in one item and read back together.
+// The TestClientLive round trip offline: the version, its image digest and
+// the pin's signature file are written in one item and read back together.
 func TestClientUpdateThenGetLatestVersion(t *testing.T) {
 	var item any
 	loopback, dc := newLoopbackDynamo(t, func(target string, body map[string]any) any {
@@ -124,7 +128,7 @@ func TestClientUpdateThenGetLatestVersion(t *testing.T) {
 		return map[string]any{}
 	})
 	ctx := context.Background()
-	if err := dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", testImageDigest); err != nil {
+	if err := dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", testImageDigest, testImageSignatures); err != nil {
 		t.Fatal(err)
 	}
 	lv, err := dc.GetLatestVersion(ctx, "dev", "warpctl", "test")
@@ -138,8 +142,8 @@ func TestClientUpdateThenGetLatestVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if target != (dynamo.DeploymentTarget{Version: "1.0.0", ImageDigest: testImageDigest}) {
-		t.Fatalf("target = %+v, want 1.0.0 at %s", target, testImageDigest)
+	if target != (dynamo.DeploymentTarget{Version: "1.0.0", ImageDigest: testImageDigest, ImageSignatures: testImageSignatures}) {
+		t.Fatalf("target = %+v, want 1.0.0 at %s, signed", target, testImageDigest)
 	}
 
 	key := map[string]any{"S": "dev-warpctl-test"}
@@ -150,6 +154,7 @@ func TestClientUpdateThenGetLatestVersion(t *testing.T) {
 				"env-service-block": key,
 				"version":           map[string]any{"S": "1.0.0"},
 				"image-digest":      map[string]any{"S": testImageDigest},
+				"image-signatures":  map[string]any{"S": testImageSignatures},
 			},
 		}},
 		{target: "DynamoDB_20120810.GetItem", body: map[string]any{
@@ -168,8 +173,8 @@ func TestClientUpdateThenGetLatestVersion(t *testing.T) {
 	}
 }
 
-// No write can leave a block's record without a valid image digest: the
-// client refuses before sending anything.
+// No write can leave a block's record without a valid image digest or a
+// signature file: the client refuses before sending anything.
 func TestClientRefusesWriteWithoutValidImageDigest(t *testing.T) {
 	loopback, dc := newLoopbackDynamo(t, func(target string, body map[string]any) any {
 		t.Errorf("a refused write reached the table: %s", target)
@@ -183,12 +188,18 @@ func TestClientRefusesWriteWithoutValidImageDigest(t *testing.T) {
 		"sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	} {
-		if err := dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", imageDigest); err == nil {
+		if err := dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", imageDigest, testImageSignatures); err == nil {
 			t.Errorf("UpdateVersion accepted image digest %q", imageDigest)
 		}
-		if err := dc.InitializeVersion(ctx, "dev", "warpctl", "test", "1.0.0", imageDigest); err == nil {
+		if err := dc.InitializeVersion(ctx, "dev", "warpctl", "test", "1.0.0", imageDigest, testImageSignatures); err == nil {
 			t.Errorf("InitializeVersion accepted image digest %q", imageDigest)
 		}
+	}
+	if err := dc.UpdateVersion(ctx, "dev", "warpctl", "test", "1.0.0", testImageDigest, ""); err == nil {
+		t.Error("UpdateVersion accepted an unsigned pin")
+	}
+	if err := dc.InitializeVersion(ctx, "dev", "warpctl", "test", "1.0.0", testImageDigest, ""); err == nil {
+		t.Error("InitializeVersion accepted an unsigned pin")
 	}
 	if requests := loopback.recorded(); len(requests) != 0 {
 		t.Fatalf("refused writes sent %d requests", len(requests))
@@ -219,6 +230,11 @@ func TestClientReadsRecordWithoutImageDigest(t *testing.T) {
 		t.Fatalf("record = %+v, want version 1.0.0 with no image digest", *record)
 	}
 
+	item["image-signatures"] = map[string]any{"N": "1"}
+	if _, err := dc.GetLatestTarget(ctx, "dev", "warpctl", "test"); err == nil {
+		t.Fatal("a non-string signature file was read")
+	}
+	delete(item, "image-signatures")
 	item["image-digest"] = map[string]any{"N": "1"}
 	if _, err := dc.GetLatestTarget(ctx, "dev", "warpctl", "test"); err == nil {
 		t.Fatal("a non-string image digest was read")

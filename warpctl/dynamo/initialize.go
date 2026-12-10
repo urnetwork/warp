@@ -13,11 +13,13 @@ import (
 // DeploymentRecord distinguishes an absent selector from an existing invalid
 // one. InitializedVersion identifies an exact first deployment, allowing its
 // later cumulative waves to be no-ops before LB status routes exist.
-// ImageDigest is "" for a record written before digests were pinned.
+// ImageDigest is "" for a record written before digests were pinned, and
+// ImageSignatures for one written before pins were signed.
 type DeploymentRecord struct {
 	Version            string
 	InitializedVersion string
 	ImageDigest        string
+	ImageSignatures    string
 }
 
 // This bounds initialization's control-plane operations independently of the
@@ -52,11 +54,16 @@ func (c *Client) GetDeploymentRecordConsistent(ctx context.Context, env, service
 		}
 		record.InitializedVersion = initialized.Value
 	}
-	imageDigest, err := recordImageDigest(out.Item)
+	imageDigest, err := recordString(out.Item, imageDigestAttribute)
 	if err != nil {
 		return nil, fmt.Errorf("deployment record for block %q: %w", block, err)
 	}
 	record.ImageDigest = imageDigest
+	imageSignatures, err := recordString(out.Item, imageSignaturesAttribute)
+	if err != nil {
+		return nil, fmt.Errorf("deployment record for block %q: %w", block, err)
+	}
+	record.ImageSignatures = imageSignatures
 	return record, nil
 }
 
@@ -65,22 +72,26 @@ func (c *Client) GetDeploymentRecordConsistent(ctx context.Context, env, service
 // from this selector. A competing selector always makes this creation fail.
 // UpdateVersion replaces the complete item on an ordinary deployment, removing
 // the initialization marker and restoring ordinary live-version checks.
-func (c *Client) InitializeVersion(ctx context.Context, env, service, block, version, imageDigest string) error {
+func (c *Client) InitializeVersion(ctx context.Context, env, service, block, version, imageDigest, imageSignatures string) error {
 	if version == "" {
 		return fmt.Errorf("initial deployment version must not be empty")
 	}
 	if err := CheckImageDigest(imageDigest); err != nil {
 		return fmt.Errorf("unable to initialize deployment record for block %q: %w", block, err)
 	}
+	if imageSignatures == "" {
+		return fmt.Errorf("unable to initialize deployment record for block %q: the image pin is not signed", block)
+	}
 	ctx, cancel := context.WithTimeout(ctx, initializationRequestTimeout)
 	defer cancel()
 	_, err := c.cl.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName: aws.String(deploymentBlocksTableName),
 		Item: map[string]types.AttributeValue{
-			"env-service-block":   &types.AttributeValueMemberS{Value: fmt.Sprintf("%s-%s-%s", env, service, block)},
-			"version":             &types.AttributeValueMemberS{Value: version},
-			"initialized-version": &types.AttributeValueMemberS{Value: version},
-			imageDigestAttribute:  &types.AttributeValueMemberS{Value: imageDigest},
+			"env-service-block":      &types.AttributeValueMemberS{Value: fmt.Sprintf("%s-%s-%s", env, service, block)},
+			"version":                &types.AttributeValueMemberS{Value: version},
+			"initialized-version":    &types.AttributeValueMemberS{Value: version},
+			imageDigestAttribute:     &types.AttributeValueMemberS{Value: imageDigest},
+			imageSignaturesAttribute: &types.AttributeValueMemberS{Value: imageSignatures},
 		},
 		ConditionExpression: aws.String("attribute_not_exists(#key)"),
 		ExpressionAttributeNames: map[string]string{

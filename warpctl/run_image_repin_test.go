@@ -12,7 +12,7 @@ import (
 func TestRunWorkerDeploysVersionRepinnedToOtherImage(t *testing.T) {
 	imageRef := "fixture/test-api@" + pinRunImageDigest
 	result := runPinnedImageWorker(t,
-		map[string]map[string]string{"version": {"S": "2.0.0"}, "image-digest": {"S": pinRunImageDigest}},
+		pinRunSignedRecord(pinRunImageDigest),
 		func(pulled string) string { return " " + pulled },
 		func(worker *RunWorker) {
 			worker.deployedVersion = semver.New("2.0.0")

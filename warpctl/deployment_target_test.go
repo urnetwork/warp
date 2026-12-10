@@ -127,7 +127,11 @@ func TestRunWorkerTargetChangesDuringPromotedDrain(t *testing.T) {
 	worker := f.workers[0]
 	worker.deployedVersion = nil
 	var selected atomic.Value
-	selected.Store(dynamo.DeploymentTarget{Version: "1.0.0", ImageDigest: fixtureImageDigest})
+	selected.Store(dynamo.DeploymentTarget{
+		Version:         "1.0.0",
+		ImageDigest:     fixtureImageDigest,
+		ImageSignatures: testImagePinSigs("test", "connect", "1.0.0", fixtureImageDigest),
+	})
 	get := func(ctx context.Context) (dynamo.DeploymentTarget, error) {
 		return selected.Load().(dynamo.DeploymentTarget), ctx.Err()
 	}
@@ -192,7 +196,11 @@ esac
 	promotionLeaseAwait(t, f.draining[0], "candidate A did not promote before old drain")
 	// the next release: a new version pinned to its own image
 	nextImageDigest := "sha256:" + strings.Repeat("2", 64)
-	selected.Store(dynamo.DeploymentTarget{Version: "2.0.0", ImageDigest: nextImageDigest})
+	selected.Store(dynamo.DeploymentTarget{
+		Version:         "2.0.0",
+		ImageDigest:     nextImageDigest,
+		ImageSignatures: testImagePinSigs("test", "connect", "2.0.0", nextImageDigest),
+	})
 	if pulls.Load() != 1 {
 		t.Fatal("another candidate started before original drain completed")
 	}

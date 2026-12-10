@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,8 +121,8 @@ type RunWorker struct {
 	// the digest pinning deployedVersion's image, from the same record
 	deployedImageDigest   string
 	deployedConfigVersion *semver.Version
-	// the record last refused for its image digest (acceptsImageDigest);
-	// logged once per record
+	// the record last refused for its image pin (acceptsImagePin); logged
+	// once per record
 	refusedImageTarget string
 	// the config version whose `restart: false` holds this block on
 	// deployedConfigVersion (see holdConfigVersion); logged once per version
@@ -199,22 +200,26 @@ func inspectPinnedImage(imageRef string) (string, error) {
 	)
 }
 
-// A record must pin its version's image with a valid digest. A record that
-// does not is refused: nothing is pulled and no container starts for it, so a
+// A record must pin its version's image with a valid digest, and the pin
+// must be signed by a key built into warpctl (image_pin.go). A record that is
+// not is refused: nothing is pulled and no container starts for it, so a
 // running container keeps serving and a stopped block stays down until a
-// deploy pins the image. The refusal is logged once per record.
-func (self *RunWorker) acceptsImageDigest(version *semver.Version, imageDigest string) bool {
-	err := dynamo.CheckImageDigest(imageDigest)
+// deploy pins and signs the image. The refusal is logged once per record.
+func (self *RunWorker) acceptsImagePin(target dynamo.DeploymentTarget) bool {
+	err := dynamo.CheckImageDigest(target.ImageDigest)
+	if err == nil {
+		_, err = verifyImagePin(imagePinKeys, self.env, self.service, target.Version, target.ImageDigest, []byte(target.ImageSignatures))
+	}
 	if err == nil {
 		self.refusedImageTarget = ""
 		return true
 	}
-	refused := fmt.Sprintf("%s@%s", version, imageDigest)
+	refused := fmt.Sprintf("%s@%s %x", target.Version, target.ImageDigest, sha256.Sum256([]byte(target.ImageSignatures)))
 	if self.refusedImageTarget != refused {
 		self.refusedImageTarget = refused
 		Err.Printf(
-			"Refusing version=%s: its deployment record has %s. Nothing is pulled or started until a deploy pins the image (warpctl deploy --image-digest)\n",
-			version,
+			"Refusing version=%s: its deployment record's image pin is refused: %s. Nothing is pulled or started until a deploy pins and signs the image (warpctl deploy --image-digest --image-signatures)\n",
+			target.Version,
 			err,
 		)
 	}
@@ -371,7 +376,8 @@ func (self *RunWorker) Run() {
 			// generation between deploys (lbalt_worker.go)
 			self.refreshLbAltWorkerChainsIfDue(time.Now())
 
-			latestVersion, latestImageDigest, latestConfigVersion, err := self.getLatestVersion()
+			latestVersion, latestTarget, latestConfigVersion, err := self.getLatestVersion()
+			latestImageDigest := latestTarget.ImageDigest
 
 			var deployable bool
 
@@ -390,9 +396,9 @@ func (self *RunWorker) Run() {
 					if self.needsConfigVersion() && latestConfigVersion == nil {
 						return false
 					}
-					// A record that pins no valid image digest deploys nothing;
+					// A record without a valid, signed image pin deploys nothing;
 					// the block keeps what it runs, with the housekeeping below.
-					pinned := self.acceptsImageDigest(latestVersion, latestImageDigest)
+					pinned := self.acceptsImagePin(latestTarget)
 					// the version and the digest pinning it are one target
 					targetChanged := self.deployedVersion == nil ||
 						*self.deployedVersion != *latestVersion ||
@@ -530,21 +536,21 @@ func (self *RunWorker) needsConfigVersion() bool {
 	}
 }
 
-// service version and the image digest its record pins (checked by the run
-// loop, acceptsImageDigest), config version
-func (self *RunWorker) getLatestVersion() (latestVersion *semver.Version, latestImageDigest string, latestConfigVersion *semver.Version, returnErr error) {
+// service version and its whole record (the image pin is checked by the run
+// loop, acceptsImagePin), config version
+func (self *RunWorker) getLatestVersion() (latestVersion *semver.Version, latestTarget dynamo.DeploymentTarget, latestConfigVersion *semver.Version, returnErr error) {
 
 	target, err := self.dynamoClient.GetLatestTarget(context.Background(), self.env, self.service, self.block)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("unable to get latest version: %w", err)
+		return nil, dynamo.DeploymentTarget{}, nil, fmt.Errorf("unable to get latest version: %w", err)
 	}
 
 	// the run loop logs the polled versions (polledVersionsLog), not every read
 	latestVersion, err = semver.NewVersion(target.Version)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("unable to parse latest version: %w", err)
+		return nil, dynamo.DeploymentTarget{}, nil, fmt.Errorf("unable to parse latest version: %w", err)
 	}
-	latestImageDigest = target.ImageDigest
+	latestTarget = target
 
 	if !self.needsConfigVersion() {
 		return

@@ -23,6 +23,11 @@ const deploymentBlocksTableName = "deployment-blocks"
 // and run only that content (see warpctl/IMAGE-DIGESTS.md).
 const imageDigestAttribute = "image-digest"
 
+// The deployment record attribute that holds the pin's signature file: the
+// signatures, by keys built into warpctl, of the version and its digest.
+// warpctl checks them; this package only stores and reads them.
+const imageSignaturesAttribute = "image-signatures"
+
 var imageDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // CheckImageDigest accepts only a full sha256 content digest in lowercase hex,
@@ -38,12 +43,14 @@ func CheckImageDigest(imageDigest string) error {
 	return nil
 }
 
-// DeploymentTarget is what a block's deployment record selects: a version and
-// the digest that pins its image. A record written before digests were pinned
-// has an empty ImageDigest.
+// DeploymentTarget is what a block's deployment record selects: a version,
+// the digest that pins its image, and the pin's signature file. A record
+// written before digests were pinned has an empty ImageDigest, and one written
+// before pins were signed has empty ImageSignatures.
 type DeploymentTarget struct {
-	Version     string
-	ImageDigest string
+	Version         string
+	ImageDigest     string
+	ImageSignatures string
 }
 
 func NewClient() (*Client, error) {
@@ -58,20 +65,26 @@ func NewClient() (*Client, error) {
 
 }
 
-// UpdateVersion replaces the block's whole record with the version and its
-// pinned image digest. A missing or malformed digest is refused before any
-// request, so no write can leave a block without one.
-func (c *Client) UpdateVersion(ctx context.Context, env, service, block, version, imageDigest string) error {
+// UpdateVersion replaces the block's whole record with the version, its
+// pinned image digest and the pin's signature file. A missing or malformed
+// digest, or no signatures, is refused before any request, so no write can
+// leave a block without them. warpctl verifies the signatures before it
+// writes.
+func (c *Client) UpdateVersion(ctx context.Context, env, service, block, version, imageDigest, imageSignatures string) error {
 	if err := CheckImageDigest(imageDigest); err != nil {
 		return fmt.Errorf("unable to update version: %w", err)
+	}
+	if imageSignatures == "" {
+		return errors.New("unable to update version: the image pin is not signed")
 	}
 
 	_, err := c.cl.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName: aws.String(deploymentBlocksTableName),
 		Item: map[string]types.AttributeValue{
-			"env-service-block":  &types.AttributeValueMemberS{Value: fmt.Sprintf("%s-%s-%s", env, service, block)},
-			"version":            &types.AttributeValueMemberS{Value: version},
-			imageDigestAttribute: &types.AttributeValueMemberS{Value: imageDigest},
+			"env-service-block":      &types.AttributeValueMemberS{Value: fmt.Sprintf("%s-%s-%s", env, service, block)},
+			"version":                &types.AttributeValueMemberS{Value: version},
+			imageDigestAttribute:     &types.AttributeValueMemberS{Value: imageDigest},
+			imageSignaturesAttribute: &types.AttributeValueMemberS{Value: imageSignatures},
 		},
 	})
 
@@ -126,22 +139,26 @@ func (c *Client) getLatestTarget(ctx context.Context, env, service, block string
 	if !ok {
 		return DeploymentTarget{}, fmt.Errorf("version attribute is not a string for %s-%s-%s", env, service, block)
 	}
-	imageDigest, err := recordImageDigest(out.Item)
+	imageDigest, err := recordString(out.Item, imageDigestAttribute)
 	if err != nil {
 		return DeploymentTarget{}, fmt.Errorf("%w for %s-%s-%s", err, env, service, block)
 	}
-	return DeploymentTarget{Version: s.Value, ImageDigest: imageDigest}, nil
+	imageSignatures, err := recordString(out.Item, imageSignaturesAttribute)
+	if err != nil {
+		return DeploymentTarget{}, fmt.Errorf("%w for %s-%s-%s", err, env, service, block)
+	}
+	return DeploymentTarget{Version: s.Value, ImageDigest: imageDigest, ImageSignatures: imageSignatures}, nil
 }
 
-// The record's image digest, "" when the record has none.
-func recordImageDigest(item map[string]types.AttributeValue) (string, error) {
-	attribute, exists := item[imageDigestAttribute]
+// The record's string attribute, "" when the record has none.
+func recordString(item map[string]types.AttributeValue, name string) (string, error) {
+	attribute, exists := item[name]
 	if !exists {
 		return "", nil
 	}
-	imageDigest, ok := attribute.(*types.AttributeValueMemberS)
+	value, ok := attribute.(*types.AttributeValueMemberS)
 	if !ok {
-		return "", errors.New("image digest attribute is not a string")
+		return "", fmt.Errorf("%s attribute is not a string", name)
 	}
-	return imageDigest.Value, nil
+	return value.Value, nil
 }
