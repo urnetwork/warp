@@ -1,0 +1,200 @@
+# SES reputation watch rules (server taskworker/work/ses_watch.go), file
+# provisioned into grafana unified alerting (written to
+# <runDir>/provisioning/alerting by main.go at container start).
+#
+# AWS reviews an SES account whose bounce rate reaches 5% or whose complaint
+# rate reaches 0.1%, and may pause its sending at 10% or 0.5%. These rules
+# warn earlier, at 4% bounces and 0.08% complaints, so there is time to find
+# the cause first.
+#
+# Every 10 minutes one taskworker reads the latest datapoint of SES's
+# Reputation.BounceRate and Reputation.ComplaintRate from CloudWatch
+# (account-wide, fractions; SES publishes each about every 15 to 20 minutes).
+# The process that ran a run exports for 30 minutes:
+#   - urnetwork_taskworker_ses_watch_bounce_rate and
+#     urnetwork_taskworker_ses_watch_complaint_rate: the latest rates read,
+#     kept while a read fails, and never exported before the first one;
+#   - urnetwork_taskworker_ses_watch_datapoint_timestamp_seconds{rate}: the
+#     time of each rate's latest datapoint;
+#   - urnetwork_taskworker_ses_watch_success_timestamp_seconds: the last run
+#     that read both rates (before the first, when the watch began);
+#   - urnetwork_taskworker_ses_watch_run_timestamp_seconds: the last run.
+# The taskworker's [seswatch] log lines carry each run's rates and every
+# failed or empty read.
+#
+# SesBounceRateHigh warns at a bounce rate of 0.04 or more, and
+# SesComplaintRateHigh at a complaint rate of 0.0008 or more. The comparison
+# is in the query, so a rate exactly on the line warns.
+#
+# SesWatchStale warns when no run has read both rates for over an hour:
+# CloudWatch refuses the read (the account mail sender's AWS key needs
+# cloudwatch:GetMetricData), fails, or holds no datapoint of a rate in the
+# last 3 hours. The rate rules then hold the last rates read.
+#
+# SesWatchStopped warns when no taskworker has exported a run for an hour: the
+# chain stopped, or every run fails before it exports.
+#
+# The rate and stale rules are quiet on missing data, so they stay quiet in an
+# env without the watch; SesWatchStopped names env main.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: ses-watch
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: ses-bounce-rate-high
+        title: SesBounceRateHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env) (urnetwork_taskworker_ses_watch_bounce_rate) >= 0.04'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: ses-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: SES's bounce rate for the account is {{ $values.A }} (a fraction), at or over the 0.04 warning line. AWS reviews an account at 0.05 and may pause its sending at 0.10. Find what bounces while there is time: a wave of sign-ups with invalid or disposable addresses, or mail sent to stale addresses. The taskworker log's [seswatch] lines show the rate run by run; the urnetwork / domains dashboard has its history."
+        isPaused: false
+
+      - uid: ses-complaint-rate-high
+        title: SesComplaintRateHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env) (urnetwork_taskworker_ses_watch_complaint_rate) >= 0.0008'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: ses-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: SES's complaint rate for the account is {{ $values.A }} (a fraction), at or over the 0.0008 warning line. AWS reviews an account at 0.001 and may pause its sending at 0.005. Complaints are recipients marking our mail as spam: look for mail sent to people who did not ask for it, such as codes requested with someone else's address. The taskworker log's [seswatch] lines show the rate run by run; the urnetwork / domains dashboard has its history."
+        isPaused: false
+
+      - uid: ses-watch-stale
+        title: SesWatchStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(time() - max by (env) (urnetwork_taskworker_ses_watch_success_timestamp_seconds)) / 3600'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: ses-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the SES watch has not read the bounce and complaint rates from CloudWatch for {{ $values.A }} hours, so the rate alerts hold old values. The taskworker log's [seswatch] lines say whether CloudWatch refuses the read (the account mail sender's AWS key needs cloudwatch:GetMetricData), fails, or holds no datapoint. SES's console shows the rates meanwhile."
+        isPaused: false
+
+      - uid: ses-watch-stopped
+        title: SesWatchStopped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'absent(urnetwork_taskworker_ses_watch_run_timestamp_seconds{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: ses-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: no taskworker has finished an SES watch run for an hour, so the bounce and complaint rate alerts see nothing. Look for the ses_watch task (pending_task, run_once_key ses_watch) and the taskworker log's [seswatch] lines; a taskworker restart schedules the chain again."
+        isPaused: false
