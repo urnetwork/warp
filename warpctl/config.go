@@ -2490,13 +2490,23 @@ func (self *NginxConfig) addServiceBlocks() {
 							// (v2) or X-PAYMENT (v1), and reads the terms in
 							// PAYMENT-REQUIRED and the receipt in PAYMENT-RESPONSE
 							// (v2) or X-PAYMENT-RESPONSE (v1). None is safelisted.
+							// And the idempotency key of a POST (server
+							// router/idempotency.go): a browser client sends it in
+							// X-UR-Idempotency-Key, or a third party in the IETF
+							// draft's Idempotency-Key, and reads Idempotent-Replayed
+							// on a replayed answer and Retry-After on an answer
+							// that asks it to retry with the same key (409 in
+							// progress, 503 unavailable). The allow list must ship
+							// before any browser client sends a key: a preflight
+							// that does not allow it stops the request in the
+							// browser.
 							if 0 < len(corsOrigins) {
 								self.raw(`
 	                            # see https://enable-cors.org/server_nginx.html
 	                            add_header 'Access-Control-Allow-Origin' $cors_origin always;
 	                            add_header 'Access-Control-Allow-Methods' 'GET, POST, OPTIONS' always;
-	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT' always;
-	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE' always;
+	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT,Idempotency-Key,X-UR-Idempotency-Key' always;
+	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE,Idempotent-Replayed,Retry-After' always;
 	                            `)
 								// No service is sent credentialed cross-origin requests:
 								// the browser clients send their jwt in Authorization and
