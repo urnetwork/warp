@@ -773,7 +773,7 @@ func TestSnValidatorIntentsFileEvaluate(t *testing.T) {
 // silent across that move, or stay silent if Grafana deployed after it, so
 // none does: each selects snow's env and host alone.
 func TestSnAlertsSelectNoJob(t *testing.T) {
-	for _, rules := range [][]snValidatorRule{loadSnValidatorRules(t), loadSnCommitmentOracleRules(t)} {
+	for _, rules := range [][]snValidatorRule{loadSnValidatorRules(t), loadSnCommitmentOracleRules(t), loadSnRuntimeUpgradeRules(t)} {
 		if len(rules) == 0 {
 			t.Fatal("no rules read")
 		}
