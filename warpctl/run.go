@@ -189,8 +189,10 @@ func containerIsolationArgs(service string, capNetAdmin bool, containerUser stri
 }
 
 // Resolves regular vault files into read-only mounts while independently
-// rejecting traversal and duplicate inputs from stale hand-written units.
-func scopedSecretMountArgs(vaultHome string, env string, secretFiles []string) ([]string, error) {
+// rejecting traversal and duplicate inputs from stale hand-written units. Each
+// file comes from the scoped vault home when it is there, else from the vault
+// home (resolveScopedSecretFile).
+func scopedSecretMountArgs(scopedVaultHome string, vaultHome string, env string, secretFiles []string) ([]string, error) {
 	args := []string{}
 	seenSecretFiles := map[string]bool{}
 	for _, secretFile := range secretFiles {
@@ -202,17 +204,9 @@ func scopedSecretMountArgs(vaultHome string, env string, secretFiles []string) (
 		}
 		seenSecretFiles[secretFile] = true
 
-		secretPath := filepath.Join(vaultHome, env, secretFile)
-		secretInfo, err := os.Lstat(secretPath)
-		if errors.Is(err, os.ErrNotExist) {
-			secretPath = filepath.Join(vaultHome, secretFile)
-			secretInfo, err = os.Lstat(secretPath)
-		}
+		secretPath, err := resolveScopedSecretFile(scopedVaultHome, vaultHome, env, secretFile)
 		if err != nil {
-			return nil, fmt.Errorf("stat scoped secret %q: %w", secretFile, err)
-		}
-		if !secretInfo.Mode().IsRegular() {
-			return nil, fmt.Errorf("scoped secret %q is not a regular file", secretFile)
+			return nil, err
 		}
 		args = append(args,
 			"--mount",
@@ -220,6 +214,37 @@ func scopedSecretMountArgs(vaultHome string, env string, secretFiles []string) (
 		)
 	}
 	return args, nil
+}
+
+// The first of <scoped>/<env>/<file>, <scoped>/<file>, <vault>/<env>/<file>
+// and <vault>/<file> that exists. The scoped vault home holds the files that
+// must stay out of the vault every vault-mounting service sees whole
+// (WarpSettings.RequireScopedVaultHome); an empty one is skipped. What is
+// found must be a regular file: a symlink, or anything else, is refused rather
+// than passed over, so a later candidate can never stand in for it.
+func resolveScopedSecretFile(scopedVaultHome string, vaultHome string, env string, secretFile string) (string, error) {
+	candidates := []string{}
+	for _, home := range []string{scopedVaultHome, vaultHome} {
+		if home != "" {
+			candidates = append(candidates, filepath.Join(home, env, secretFile), filepath.Join(home, secretFile))
+		}
+	}
+	var err error = os.ErrNotExist
+	for _, secretPath := range candidates {
+		var secretInfo os.FileInfo
+		secretInfo, err = os.Lstat(secretPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("stat scoped secret %q: %w", secretFile, err)
+		}
+		if !secretInfo.Mode().IsRegular() {
+			return "", fmt.Errorf("scoped secret %q is not a regular file", secretFile)
+		}
+		return secretPath, nil
+	}
+	return "", fmt.Errorf("stat scoped secret %q: %w", secretFile, err)
 }
 
 // containerLogArgs selects host-managed journal collection and a parseable,
@@ -2286,7 +2311,12 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		}...)
 	}
 
-	secretMountArgs, err := scopedSecretMountArgs(self.warpState.warpSettings.RequireVaultHome(), self.env, self.secretFiles)
+	secretMountArgs, err := scopedSecretMountArgs(
+		self.warpState.warpSettings.RequireScopedVaultHome(),
+		self.warpState.warpSettings.RequireVaultHome(),
+		self.env,
+		self.secretFiles,
+	)
 	if err != nil {
 		return "", err
 	}

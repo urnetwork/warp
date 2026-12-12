@@ -228,6 +228,8 @@ A new config version restarts every running service that mounts config, so it ta
 
 This is where you put sensistive files that should never be in a docker repo. These are usually stored in some encrypoted way and set up on the target host in some secure way.
 
+A service with the vault mounted (`mount: vault: yes`, the default) sees the whole vault home. Files that only some services may read go in the host's scoped vault home instead, `$WARP_HOME/vault-scoped` (`WARP_SCOPED_VAULT_HOME`, or `scopedVaultHome` in `warp.json`), which no unit mounts whole. A service gets one of them by listing it in its `secret_files`; each listed file is mounted read-only at `/srv/warp/secrets/<file>`, taken from `<scoped>/<env>/<file>`, `<scoped>/<file>`, `<vault>/<env>/<file>` or `<vault>/<file>`, the first that exists. A symlink at any of them is refused.
+
 
 ## Local routing
 

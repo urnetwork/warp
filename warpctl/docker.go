@@ -99,6 +99,7 @@ type WarpSettings struct {
 	DockerHubUsername *string `json:"dockerHubUsername,omitempty"`
 	DockerHubToken    *string `json:"dockerHubToken,omitempty"`
 	VaultHome         *string `json:"vaultHome,omitempty"`
+	ScopedVaultHome   *string `json:"scopedVaultHome,omitempty"`
 	ConfigHome        *string `json:"configHome,omitempty"`
 	SiteHome          *string `json:"siteHome,omitempty"`
 }
@@ -141,6 +142,23 @@ func (self *WarpSettings) RequireVaultHome() string {
 		return warpVaultHome
 	}
 	return filepath.Join(self.RequireWarpHome(), "vault")
+}
+
+// RequireScopedVaultHome is where a host keeps the vault files only some
+// services may read, such as the keys of their address hashes. No unit mounts
+// the directory whole: a service gets each file its secret_files lists, read
+// only at /srv/warp/secrets/<file> (scopedSecretMountArgs), and a file absent
+// here is taken from the vault home as before. The edges install it beside
+// the vault, at $WARP_HOME/vault-scoped (xops playbook-edges.yml).
+func (self *WarpSettings) RequireScopedVaultHome() string {
+	if self.ScopedVaultHome != nil {
+		return *self.ScopedVaultHome
+	}
+	warpScopedVaultHome := os.Getenv("WARP_SCOPED_VAULT_HOME")
+	if warpScopedVaultHome != "" {
+		return warpScopedVaultHome
+	}
+	return filepath.Join(self.RequireWarpHome(), "vault-scoped")
 }
 
 func (self *WarpSettings) RequireConfigHome() string {

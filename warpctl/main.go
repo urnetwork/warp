@@ -187,7 +187,7 @@ Options:
     --mount_data=<mount_data_mode>             One of: no, yes. Mounts a persistent docker volume that survives redeploys
     --cap_net_admin=<cap_net_admin>             One of: no, yes. Grants the capability only to an explicitly marked service
     --user=<user>                               Numeric uid or uid:gid used to run the container
-    --secret-file=<secret_file>                 Vault basename mounted read-only beneath /srv/warp/secrets
+    --secret-file=<secret_file>                 Vault basename mounted read-only beneath /srv/warp/secrets, from the scoped vault home ($WARP_HOME/vault-scoped) when it is there, else the vault home
     --status=<status_mode>                     One of: no, standard
     --target_warp_home=<target_warp_home>      WARP_HOME for the unit.
     --outdir=<outdir>          Output dir.

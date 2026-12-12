@@ -46,6 +46,7 @@ func setTestWarpHome(t *testing.T, home string) {
 	t.Setenv("WARP_HOME", home)
 	t.Setenv("WARP_VERSION_HOME", home)
 	t.Setenv("WARP_VAULT_HOME", "")
+	t.Setenv("WARP_SCOPED_VAULT_HOME", "")
 	t.Setenv("WARP_CONFIG_HOME", "")
 	t.Setenv("WARP_SITE_HOME", "")
 }
@@ -54,6 +55,7 @@ func setTestWarpHome(t *testing.T, home string) {
 func TestSetTestWarpHomeIsolatesInheritedPaths(t *testing.T) {
 	inheritedHome := t.TempDir()
 	t.Setenv("WARP_VAULT_HOME", filepath.Join(inheritedHome, "vault"))
+	t.Setenv("WARP_SCOPED_VAULT_HOME", filepath.Join(inheritedHome, "vault-scoped"))
 	t.Setenv("WARP_CONFIG_HOME", filepath.Join(inheritedHome, "config"))
 	t.Setenv("WARP_SITE_HOME", filepath.Join(inheritedHome, "site"))
 	home := t.TempDir()
@@ -62,9 +64,10 @@ func TestSetTestWarpHomeIsolatesInheritedPaths(t *testing.T) {
 
 	settings := getWarpState().warpSettings
 	for name, got := range map[string]string{
-		"vault":  settings.RequireVaultHome(),
-		"config": settings.RequireConfigHome(),
-		"site":   settings.RequireSiteHome(),
+		"vault":        settings.RequireVaultHome(),
+		"vault-scoped": settings.RequireScopedVaultHome(),
+		"config":       settings.RequireConfigHome(),
+		"site":         settings.RequireSiteHome(),
 	} {
 		if want := filepath.Join(home, name); got != want {
 			t.Errorf("%s home = %q, want %q", name, got, want)
