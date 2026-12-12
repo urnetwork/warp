@@ -474,17 +474,24 @@ groups:
           summary: "The SN25 validator missed a native epoch and recorded its own gap edge, then restarted once to resume. Find out why it missed the epoch."
         isPaused: false
 
-      # UID 1's weight age is the younger of two commit ages (runtime 490
+      # UID 1's weight age. The validator reads it from chain itself every
+      # minute from its process start, through the hour-long startup after a
+      # restart (sn, 12-12; a failed read, a stalled finalized head or a
+      # reading over five minutes old publishes none), and that reading wins.
+      # Without it the age is the younger of two commit ages (runtime 490
       # moves LastUpdate at the commit). The fallback logs its chain read only
       # while its timer runs, so the other is the time since the validator's
       # newest finalized commit block first appeared, at 12 seconds a block.
       # Reading the fallback alone, its stopped timer paged on missing data
       # from 11-11 06:03Z for three days while the validator committed every
-      # epoch. The fallback submits at 760 and reads every 10 minutes, so its
+      # epoch. On 12-11 its last reading, 7, held for 30 minutes after its
+      # timer stopped for the 21:50Z deploy while the age climbed through the
+      # startup. The fallback submits at 760 and reads every 10 minutes, so its
       # reading peaks near 810 before its own commit lands; 860 is one more
       # reading. A fallback commit shows only in that reading, which ends 30
-      # minutes after its timer stops. Missing data means no fallback reading
-      # in 30 minutes and no finalized commit in four hours.
+      # minutes after its timer stops. Missing data means no reading of the
+      # validator's own, no fallback reading in 30 minutes and no finalized
+      # commit in four hours.
       - uid: sn-validator-weights-stale
         title: SnValidatorWeightsStale
         condition: B
@@ -494,7 +501,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'min(label_replace(max(urnetwork_sn_validator_weights_age_blocks{env="main",host="snow"}), "source", "fallback", "", "") or label_replace((time() - min(min_over_time(timestamp(urnetwork_sn_validator_intent_finalized_block{env="main",host="snow"} >= scalar(max(max_over_time(urnetwork_sn_validator_intent_finalized_block{env="main",host="snow"}[4h] @ end()))))[4h:1m]))) / 12, "source", "validator", "", ""))'
+              expr: 'max(urnetwork_sn_validator_own_weights_age_blocks{env="main",host="snow"}) or min(label_replace(max(urnetwork_sn_validator_weights_age_blocks{env="main",host="snow"}), "source", "fallback", "", "") or label_replace((time() - min(min_over_time(timestamp(urnetwork_sn_validator_intent_finalized_block{env="main",host="snow"} >= scalar(max(max_over_time(urnetwork_sn_validator_intent_finalized_block{env="main",host="snow"}[4h] @ end()))))[4h:1m]))) / 12, "source", "validator", "", ""))'
               instant: true
               range: false
               intervalMs: 1000
@@ -520,7 +527,53 @@ groups:
         for: 5m
         labels: {service: sn-validator, severity: page}
         annotations:
-          summary: "Neither the validator nor the weight fallback shows a commit of UID 1's SN25 weights in the last 860 blocks."
+          summary: "UID 1's SN25 weights are over 860 blocks old, by the validator's own chain read or, without one, because neither the validator nor the weight fallback shows a commit in the last 860 blocks."
+        isPaused: false
+
+      # A restarted validator replays and verifies history for up to an hour
+      # before it steers, and commits nothing in that time; for a deploy the
+      # weight fallback's timer is stopped too (12-11 21:50Z: 196 blocks old
+      # and climbing at 22:20Z). The fallback commits at 760 only while its
+      # timer runs, so this warns from 600, with time to decide, while the
+      # validator is still starting. A steering validator's commits are the
+      # epoch rules'. A validator before sn's 12-12 startup metrics publishes
+      # neither gauge, and this resolves.
+      - uid: sn-validator-starting-weights-aging
+        title: SnValidatorStartingWeightsAging
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max(urnetwork_sn_validator_own_weights_age_blocks{env="main",host="snow"} and on() (urnetwork_sn_validator_phase{env="main",host="snow"} == 0))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [600], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: sn-validator, severity: warn}
+        annotations:
+          summary: "The SN25 validator is still starting and UID 1's weights are over 600 blocks old. Nothing commits them until it steers; the weight fallback commits at 760 only while its timer runs."
         isPaused: false
 
       # The replay scratch grows tens of GB a day until the cleanup fix ships.
