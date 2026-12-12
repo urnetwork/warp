@@ -1333,10 +1333,24 @@ func mimirTSDBConfig() map[string]any {
 // their shutdown flush. With Mimir's 15m default, the flushed blocks then
 // stayed unreadable for up to 16.5 minutes after the deploy (10% jitter). One
 // tenant with about 150 index entries keeps a 5-minute update cheap.
+//
+// It also bounds the compactor's transfers to object storage, which Mimir
+// cannot rate-limit. With Mimir's defaults a job downloads up to 8 source
+// blocks at once and uploads up to 8 segment files beside the index, each file
+// with 4 parts in flight. The nightly 24h job (two 12h blocks into one 14.6 GB
+// block) then wrote to edge-5's MinIO at about 9 Gb/s for 13 s with 36 part
+// uploads in flight. From crisp, each night from 2026-12-10 to 12-12, that
+// congested the LAN for about 15 s and failed 200-740 Redis dials a minute.
+// One source block and one segment file at a time (with
+// compactor_max_per_block_upload_concurrency in mimirLimitsConfig) leave one
+// GET stream and at most 8 part uploads. The fleet compacts for about 16
+// minutes a day in hourly runs, so slower transfers build no backlog.
 func mimirCompactorConfig(lanIp string, grpcPort int) map[string]any {
 	return map[string]any{
 		"data_dir":         "/var/lib/mimir/compactor",
 		"cleanup_interval": "5m",
+		// one source block at a time
+		"block_sync_concurrency": 1,
 		"sharding_ring": map[string]any{
 			"instance_addr": lanIp,
 			"instance_port": grpcPort,
@@ -1355,6 +1369,9 @@ func mimirLimitsConfig(settings *MimirConfig) map[string]any {
 	limits := map[string]any{
 		// retention is enforced by the compactor
 		"compactor_blocks_retention_period": retention,
+		// one segment file of a compacted block at a time; see
+		// mimirCompactorConfig
+		"compactor_max_per_block_upload_concurrency": 1,
 	}
 	if settings.MaxGlobalSeriesPerUser != nil {
 		if *settings.MaxGlobalSeriesPerUser < 0 {
