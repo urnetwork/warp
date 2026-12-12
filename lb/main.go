@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/urnetwork/connect"
+	"github.com/urnetwork/connect/v2026"
 	"github.com/urnetwork/warp"
 )
 
