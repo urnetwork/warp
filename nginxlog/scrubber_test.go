@@ -1,4 +1,4 @@
-package main
+package nginxlog
 
 import (
 	"testing"
@@ -13,8 +13,8 @@ func TestLogIdScrubberIsConnectsHasher(t *testing.T) {
 	// an onboarding link's token, with a synthetic signature
 	onboardingToken := "eyJuIjoiMDEyMzQ1NjctODlhYi1jZGVmLTAxMjMtNDU2Nzg5YWJjZGVmIiwicyI6ImUxIiwiZSI6MTc2NTE5NTIwMH0.c3ludGhldGljLXNpZ25hdHVyZS1mb3ItdGVzdHMtMDE"
 	week := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	ids := newLogIdScrubber(key, 7*24*time.Hour)
-	noKey := newLogIdScrubber(nil, 7*24*time.Hour)
+	ids := New(key, 7*24*time.Hour)
+	noKey := New(nil, 7*24*time.Hour)
 	for _, test := range []struct {
 		got  string
 		want string
