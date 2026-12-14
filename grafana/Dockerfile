@@ -5,7 +5,7 @@ ARG loki_go_version=1.27.5
 # still carries the same non-idempotent path, so build the pinned release
 # source with narrow regression-tested lifecycle, backend-attribution,
 # dropped-stream propagation, and bounded tail-handoff patches in this directory.
-FROM --platform=$BUILDPLATFORM golang:${loki_go_version}@sha256:08bcb99a38f85a265f9a93d1d3323e2440eec333380f3ea26ee0dec9264bb41c AS loki-build
+FROM --platform=$BUILDPLATFORM golang:${loki_go_version}@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS loki-build
 ARG TARGETOS
 ARG TARGETARCH
 ARG loki_version=3.7.3
