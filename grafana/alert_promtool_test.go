@@ -77,12 +77,15 @@ func provisionedAlertRuleByUID(t *testing.T, group provisionedAlertGroup, uid st
 	return provisionedAlertRule{}
 }
 
-// One synthetic history and whether the rule fires at evalTime.
+// One synthetic history and whether the rule fires at evalTime. The series'
+// samples are seriesInterval apart, or the rule's evaluation interval apart
+// when it is empty.
 type promtoolAlertCase struct {
-	name     string
-	series   map[string]string
-	evalTime string
-	fires    bool
+	name           string
+	series         map[string]string
+	evalTime       string
+	fires          bool
+	seriesInterval string
 }
 
 // Evaluates a rule whose noDataState is OK through promtool, the official
@@ -134,9 +137,13 @@ func evaluateAlertRuleWithPromtool(t *testing.T, rule provisionedAlertRule, inte
 		if testCase.fires {
 			expected = append(expected, map[string]any{"exp_labels": firingLabels})
 		}
+		seriesInterval := interval
+		if testCase.seriesInterval != "" {
+			seriesInterval = testCase.seriesInterval
+		}
 		tests = append(tests, map[string]any{
 			"name":         testCase.name,
-			"interval":     interval,
+			"interval":     seriesInterval,
 			"input_series": inputSeries,
 			"alert_rule_test": []map[string]any{{
 				"eval_time":  testCase.evalTime,
