@@ -54,11 +54,13 @@ services --push /metrics/job/...--> 127.0.0.1:<local_port> --> go front --> loca
   contact points, including any historical email contact, remain untouched.
   With an empty webhook it leaves the default receiver alone and warns when
   that receiver has no integrations. `bringyourctl grafana test-alert` sends a
-  test notification through Grafana's stored Slack integration. Grafana has no
-  `[smtp]`, so an email contact point is not a delivery path. Reconciliation
-  refuses an unconfigured native main integration rather than creating a dead
-  email destination. Configured routing is not notification-delivery proof;
-  any real test notification requires its own explicit operator approval.
+  test notification through Grafana's stored Slack integration. An email
+  contact point delivers only while grafana.ini has an `[smtp]` section (see
+  "Email transport" below); without one it accepts alerts and sends nothing.
+  Reconciliation refuses an unconfigured native main integration rather than
+  creating a dead email destination. Configured routing is not
+  notification-delivery proof; any real test notification requires its own
+  explicit operator approval.
 - **Alertmanager high availability**: the Grafanas of the ring hosts cluster
   their alertmanagers (grafana.ini `[unified_alerting]` `ha_*`, rendered by
   `renderUnifiedAlertingSection`), so a notification goes out once instead
@@ -192,6 +194,43 @@ warpctl stage version next release --message="grafana"
 warpctl build <env> grafana/Makefile
 warpctl deploy <env> grafana latest --percent=100
 ```
+
+## Email transport
+
+Grafana sends email (email contact points, such as the settlement pages'
+email integration) only through grafana.ini `[smtp]`. The front renders it
+from the `smtp` section of the scoped vault `grafana.yml`
+(`/srv/warp/secrets/grafana.yml`), never from ordinary config, which fails
+startup if it carries one (`smtp.go`):
+
+```yaml
+smtp:
+  enabled: true
+  host: email-smtp.us-west-1.amazonaws.com
+  port: 587
+  user: <SES SMTP user name>
+  password: <SES SMTP password>
+  from_address: <an address of a verified SES identity>
+  from_name: URnetwork Grafana
+  startTLS_policy: MandatoryStartTLS
+```
+
+- `port` defaults to 587, `startTLS_policy` to `MandatoryStartTLS`, its only
+  accepted value, and `skip_verify` is always false: the credential is sent
+  only over TLS to a verified server. `from_name` is optional.
+- Without the section, with `enabled: false`, or with a section that is
+  incomplete or invalid, grafana.ini has no `[smtp]` and Grafana starts
+  without email, as before. The container log says which: on, off, or which
+  fields are wrong. No log line carries the user name or password.
+- The values go into grafana.ini inside `"""` quotes, so `;` and `#` stay part
+  of a value. A value with a line break, `"""`, or Grafana's expansion syntax
+  (`${...}`, `$__name{...}`) is refused.
+- Turning it on, off, or to another sender is a vault delivery of
+  `grafana.yml` to the Grafana hosts and a Grafana restart (a roll); no config
+  release. A front built before this section existed ignores the key, so the
+  vault may carry it before the roll.
+- `bringyourctl grafana reconcile-alerting` (server) reads Grafana's
+  `/api/admin/settings` and warns while `[smtp]` is off.
 
 ## Cloudwatch
 
