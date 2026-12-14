@@ -1,4 +1,4 @@
-ARG loki_go_version=1.27.4
+ARG loki_go_version=1.27.5
 
 # Loki 3.7.3 decrements the active-tail gauges twice when its internal
 # one-hour close is followed by TailHandler's deferred close. Official main
