@@ -292,6 +292,8 @@ type GrafanaConfig struct {
 	Loki          *LokiConfig       `yaml:"loki,omitempty"`
 	Mimir         *MimirConfig      `yaml:"mimir,omitempty"`
 	Users         []*ServiceUser    `yaml:"users,omitempty"`
+	// Grafana's email transport, from the scoped secret file only (smtp.go)
+	Smtp *SmtpConfig `yaml:"smtp,omitempty"`
 }
 
 // Administrator credential for the dashboard child.
@@ -407,6 +409,32 @@ func loadYaml(path string, out any) {
 	}
 }
 
+// loadSecretYaml reads a secret document like loadYaml, but a decode error
+// names only its line numbers: YAML errors quote the document's values, such
+// as a password written where a number belongs.
+func loadSecretYaml(path string, out any) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	if err := unmarshalSecretYaml(data, out); err != nil {
+		panic(fmt.Errorf("%s: %w", path, err))
+	}
+}
+
+var yamlErrorLinePattern = regexp.MustCompile(`line \d+`)
+
+func unmarshalSecretYaml(data []byte, out any) error {
+	if err := yaml.Unmarshal(data, out); err != nil {
+		lines := yamlErrorLinePattern.FindAllString(err.Error(), 8)
+		if len(lines) == 0 {
+			return errors.New("invalid YAML")
+		}
+		return fmt.Errorf("invalid YAML (%s)", strings.Join(lines, ", "))
+	}
+	return nil
+}
+
 func writeFile(path string, data string, mode os.FileMode) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		panic(err)
@@ -418,7 +446,13 @@ func writeFile(path string, data string, mode os.FileMode) {
 
 // Overlays only credentials from the scoped secret file and joins service users
 // by name so the secret document cannot add or change an authorization role.
+// The email transport (smtp) is the one section taken whole from the secret
+// file: it carries a credential and grants no role.
 func mergeGrafanaConfig(config GrafanaConfig, secrets GrafanaConfig) (GrafanaConfig, error) {
+	if config.Smtp != nil {
+		return GrafanaConfig{}, errors.New("ordinary Grafana config contains smtp, which belongs in the scoped vault grafana.yml with its credential")
+	}
+	config.Smtp = secrets.Smtp
 	if config.Grafana != nil && config.Grafana.AdminPassword != "" {
 		return GrafanaConfig{}, errors.New("ordinary Grafana config contains the admin password")
 	}
@@ -540,7 +574,7 @@ func main() {
 	var ordinaryGrafanaConfig GrafanaConfig
 	loadYaml(filepath.Join(configHome, "grafana.yml"), &ordinaryGrafanaConfig)
 	var secretGrafanaConfig GrafanaConfig
-	loadYaml(grafanaSecretsPath, &secretGrafanaConfig)
+	loadSecretYaml(grafanaSecretsPath, &secretGrafanaConfig)
 	grafanaConfig, err := mergeGrafanaConfig(ordinaryGrafanaConfig, secretGrafanaConfig)
 	if err != nil {
 		panic(err)
@@ -1848,9 +1882,11 @@ func renderGrafanaConfig(env string, domain string, lanIp string, grafanaHttpPor
 		panic(err)
 	}
 
+	smtpSection := renderSmtpSection(grafanaConfig.Smtp)
+
 	grafanaHostname := fmt.Sprintf("%s-grafana.%s", env, domain)
 
-	grafanaIni := renderGrafanaIni(grafanaHttpPort, grafanaHostname, databaseSection, remoteCacheSection, unifiedAlertingSection, grafanaConfig.Grafana.AdminPassword, geomapSection)
+	grafanaIni := renderGrafanaIni(grafanaHttpPort, grafanaHostname, databaseSection, remoteCacheSection, unifiedAlertingSection, grafanaConfig.Grafana.AdminPassword, geomapSection, smtpSection)
 	grafanaIniPath := filepath.Join(runDir, "grafana.ini")
 	writeFile(grafanaIniPath, grafanaIni, 0640)
 
@@ -1908,7 +1944,9 @@ func renderGrafanaConfig(env string, domain string, lanIp string, grafanaHttpPor
 // link into Grafana from another site, such as an alert notification, first
 // lands on the login page. Grafana's login is its own form (no OAuth or SAML,
 // which would need lax).
-func renderGrafanaIni(grafanaHttpPort int, grafanaHostname string, databaseSection string, remoteCacheSection string, unifiedAlertingSection string, adminPassword string, geomapSection string) string {
+//
+// smtpSection is the email transport (renderSmtpSection), or "" for none.
+func renderGrafanaIni(grafanaHttpPort int, grafanaHostname string, databaseSection string, remoteCacheSection string, unifiedAlertingSection string, adminPassword string, geomapSection string, smtpSection string) string {
 	return fmt.Sprintf(`
 [server]
 protocol = http
@@ -1943,6 +1981,8 @@ check_for_plugin_updates = false
 
 %s
 
+%s
+
 [plugins]
 ; Logs Drilldown and the Grafana-13 standalone Prometheus and Loki datasources
 ; are checksum-pinned and baked into the image. Do not make container readiness
@@ -1963,6 +2003,7 @@ provisioning = %s/provisioning
 		unifiedAlertingSection,
 		adminPassword,
 		geomapSection,
+		smtpSection,
 		runDir,
 	)
 }
