@@ -23,18 +23,20 @@ users:
     password: push-secret-1
 `
 
-// The same document once the SES SMTP credential is stored. The values are
-// made up; the user name and password are shaped like SES's.
-const vaultGrafanaYamlWithSmtp = vaultGrafanaYamlWithoutSmtp + `
+// The same document once the SES SMTP credential is stored, in the form the
+// owner's store command appends it (comments, then quoted strings). The
+// values are made up; the user name and password are shaped like SES's.
+const vaultGrafanaYamlWithSmtp = vaultGrafanaYamlWithoutSmtp + `# Grafana's email transport (warp grafana/smtp.go), added 2026-12-14T22:00:00Z:
+# Never print this file.
 smtp:
   enabled: true
-  host: email-smtp.us-west-1.amazonaws.com
+  host: "email-smtp.us-west-1.amazonaws.com"
   port: 587
-  user: AKIAEXAMPLESMTPUSER1
-  password: BExampleSmtpPassword/With+Base64Chars0123456789
-  from_address: grafana@example.org
-  from_name: URnetwork Grafana
-  startTLS_policy: MandatoryStartTLS
+  user: "AKIAEXAMPLESMTPUSER1"
+  password: "BExampleSmtpPassword/With+Base64Chars0123456789"
+  from_address: "grafana@example.org"
+  from_name: "URnetwork Grafana"
+  startTLS_policy: "MandatoryStartTLS"
 `
 
 const testSmtpUser = "AKIAEXAMPLESMTPUSER1"
