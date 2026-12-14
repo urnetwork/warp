@@ -1,0 +1,589 @@
+# SN25 settlement epoch steps (server controller/st_publish_step_metrics.go,
+# owner 2026-12-14: "We can't keep missing epoch closes"). Each taskworker sync
+# turn reports, from st_publish and the chain's epoch clock, the steps of the
+# current epoch and the two before it: each epoch's deposit (and its
+# deposit_push), and after a v2 epoch's end the close and commit of its root,
+# the root's finalize once its 48-hour challenge window ends, and answers to
+# demands. Epochs 7 to 10 failed with nothing said: epoch 7's deposit_push
+# failed for a week (2026-11-20 to 27), epoch 7's and epoch 9's commit windows
+# closed with no root (11-27, 12-11), and epoch 10's deposit recorded no row
+# for three days (12-11 to 14).
+#
+# The taskworker publishes, each process its last report, dated by
+# urnetwork_st_publish_step_sample_timestamp_seconds, so every rule reads the
+# newest report (topk(1, sample)):
+#   urnetwork_st_publish_step_outstanding_since_timestamp_seconds{epoch,step}:
+#     when a step became due, while no row concludes it and its deadline has
+#     not passed;
+#   urnetwork_st_publish_step_deadline_timestamp_seconds{epoch,step}: the hard
+#     deadline of an outstanding deposit (its epoch's end), v2 commit (its
+#     window's close, 1,200 blocks after the epoch's end) or v2 finalize (the
+#     next epoch's end, where the root's approvals close);
+#   urnetwork_st_publish_step_outcome_timestamp_seconds{epoch,step,outcome}:
+#     failed (since the step's latest attempts began failing), missed (a row
+#     missed or refused, a deposit concluded after its epoch ended, or a
+#     deadline passed 15 minutes with no conclusion) and skipped (for a reason
+#     other than a zero price or a write already done);
+#   urnetwork_st_publish_epoch_unrecorded_since_timestamp_seconds{epoch}: the
+#     current epoch's start while st_publish holds no row of it.
+# Two rules read the sync turn's own deposit and v2 step gauges (server
+# fix/st-epoch-step-visibility-1214): urnetwork_st_epoch_step_blocked and
+# _epoch{step="deposit"} with their _sample_timestamp_seconds, and
+# urnetwork_st_ledger_v2_step_failures_total{kind}. Each is quiet until a
+# taskworker with its series runs.
+#
+# Pages (missed, a deadline near, failing, blocked, the report stale) take the
+# settlement page route, Slack with a channel mention repeated hourly (server
+# grafana/alert_routing.go, applied by bringyourctl grafana
+# reconcile-alerting); warnings (late, nothing recorded, skipped) go to the
+# default receiver. The v2 commit window's own rules are st-ledger-v2.yml.
+# Remedies: the taskworker log ("[st]epoch", "[st]v2"), st_publish's rows of the
+# epoch (bringyourctl st status), and the epoch's deposit sizing and wallets.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: sn-epoch-steps
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # No taskworker has reported the epoch steps for 15 minutes: no sync turn
+      # reads the chain's epoch clock (the turn fails before it, st is off, or
+      # the deployment key changed), the taskworkers are down, or their push
+      # fails. Every other rule here is then blind. A report never seen counts
+      # from 2026-12-17 00:00 UTC (1797465600), after the next nightly has
+      # rolled a taskworker that reports and before epoch 11 begins (12-18
+      # ~18:38Z). The 15 minutes held cover a Grafana roll, whose Mimir answers
+      # nothing for 5 to 10 minutes.
+      - uid: sn-epoch-step-report-stale
+        title: SnEpochStepReportStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - (max(urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"}) or vector(1797465600))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [900], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'No taskworker has reported the SN25 epoch steps for {{ $values.A }} s (or none has since 2026-12-17 00:00 UTC), so no deposit, close, commit or finalize that is late, failing or missed can alert. Check that the taskworker runs a release with urnetwork_st_publish_step_*, that its sync turn reads the chain ("[st]sync chain state failed" in the taskworker log), and that its metrics push is accepted.'
+        isPaused: false
+
+      # The current epoch began 30 minutes ago and st_publish holds no row of
+      # it. Its deposit writes the first rows; one that waits on its source
+      # epoch's usage statement writes none (epoch 10, 12-11 to 14), and so
+      # does one that waits on a slow commit of the epoch before.
+      - uid: sn-epoch-nothing-recorded
+        title: SnEpochNothingRecorded
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                time() - max by (epoch) (
+                  urnetwork_st_publish_epoch_unrecorded_since_timestamp_seconds{env="main",service="taskworker"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1800], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }} began {{ $values.A }} s ago and st_publish holds no row of it: its deposit has not run, or waits writing nothing (its source epoch''s usage statement, its price sheet, or the commit of the epoch before). Read the taskworker log ("[st]epoch {{ $labels.epoch }} deposit") and the deposit sizing (bringyourctl st status).'
+        isPaused: false
+
+      # A step due and not concluded past its usual time: a deposit 2 hours
+      # after its epoch began (it follows the commit of the epoch before,
+      # minutes after the boundary to 77 minutes on Main), a v2 close 30
+      # minutes after the epoch's end (it takes a minute), a v2 commit 90
+      # minutes after (3 to 77 minutes; its window closes at 4 hours), a v2
+      # finalize an hour after its challenge window (it takes a minute), and
+      # any other step an hour after it became due. The value is how long it
+      # has been due.
+      - uid: sn-epoch-step-late
+        title: SnEpochStepLate
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  time() - max by (epoch, step) (
+                    urnetwork_st_publish_step_outstanding_since_timestamp_seconds{env="main",service="taskworker",step="deposit"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                  ) > 7200
+                )
+                or
+                (
+                  time() - max by (epoch, step) (
+                    urnetwork_st_publish_step_outstanding_since_timestamp_seconds{env="main",service="taskworker",step="v2close"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                  ) > 1800
+                )
+                or
+                (
+                  time() - max by (epoch, step) (
+                    urnetwork_st_publish_step_outstanding_since_timestamp_seconds{env="main",service="taskworker",step="v2commit"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                  ) > 5400
+                )
+                or
+                (
+                  time() - max by (epoch, step) (
+                    urnetwork_st_publish_step_outstanding_since_timestamp_seconds{env="main",service="taskworker",step!~"deposit|v2close|v2commit"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                  ) > 3600
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s {{ $labels.step }} has been due {{ $values.A }} s with no row that concludes it. Read the taskworker log ("[st]epoch {{ $labels.epoch }}", "[st]v2 epoch step") and the epoch''s st_publish rows; the deadline rules page before its window closes.'
+        isPaused: false
+
+      # An epoch's deposit is still due 48 hours before its epoch ends, where
+      # it can no longer land and validators give the pool no weight for the
+      # epoch: time to fund the wallet, fix the chain and send it.
+      - uid: sn-epoch-deposit-deadline-near
+        title: SnEpochDepositDeadlineNear
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (epoch, step) (
+                  urnetwork_st_publish_step_deadline_timestamp_seconds{env="main",service="taskworker",step="deposit"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                ) - time()
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [172800], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s deposit has not landed and its epoch ends in {{ $values.A }} s; after that it cannot land and validators give the pool no weight for the epoch. Read why in the taskworker log ("[st]epoch {{ $labels.epoch }} deposit") and the epoch''s deposit rows, fund the deposit wallet if it is short, and send it before the end (bringyourctl st deposit).'
+        isPaused: false
+
+      # An epoch's v2 commit is still due an hour before its window closes,
+      # 1,200 blocks (about 4 hours) after the epoch's end. A missed window
+      # leaves the epoch with no root and its usage with no statement, so the
+      # next epoch's priced deposit cannot be sized (12-11).
+      - uid: sn-epoch-commit-deadline-near
+        title: SnEpochCommitDeadlineNear
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (epoch, step) (
+                  urnetwork_st_publish_step_deadline_timestamp_seconds{env="main",service="taskworker",step="v2commit"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                ) - time()
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3600], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s v2 root is not committed and its commit window closes in {{ $values.A }} s; a missed window leaves the epoch with no root and the next epoch''s deposit unpriceable. Read the epoch step''s failures in the taskworker log ("[st]v2 epoch step", "ran past its", "failed") and fix them before the window closes.'
+        isPaused: false
+
+      # An epoch's v2 finalize is still due 24 hours before the next epoch
+      # ends, where its root's approvals close; a root not finalized by then
+      # is replaced by the next commit.
+      - uid: sn-epoch-finalize-deadline-near
+        title: SnEpochFinalizeDeadlineNear
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (epoch, step) (
+                  urnetwork_st_publish_step_deadline_timestamp_seconds{env="main",service="taskworker",step="v2finalize"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                ) - time()
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [86400], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s v2 root is not finalized and its approvals close in {{ $values.A }} s, after which the next commit replaces it. Check the root''s approvals against its quorum, open demands and a pause (bringyourctl st status, the taskworker log "[st]v2 finalize").'
+        isPaused: false
+
+      # A step's latest attempts have failed for 20 minutes (a deposit_push
+      # short of USDC retried every 15 minutes, a send that reverts, a deposit
+      # blocked for want of its source epoch's statement).
+      - uid: sn-epoch-step-failing
+        title: SnEpochStepFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                time() - max by (epoch, step) (
+                  urnetwork_st_publish_step_outcome_timestamp_seconds{env="main",service="taskworker",outcome="failed"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1200], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s {{ $labels.step }} attempts have failed for {{ $values.A }} s. The error of its newest row in st_publish (bringyourctl st status) and the taskworker log ("[st]epoch {{ $labels.epoch }}") say why; it retries until it lands or its deadline passes.'
+        isPaused: false
+
+      # A step missed, for a day after: a row says missed or refused, a
+      # deposit concluded only after its epoch ended (epoch 7, 11-27), or a
+      # deadline passed 15 minutes with no conclusion (a commit window, a
+      # deposit's epoch, a finalize's approvals). It cannot be redone; the
+      # recovery is the owner's.
+      - uid: sn-epoch-step-missed
+        title: SnEpochStepMissed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                time() - max by (epoch, step) (
+                  urnetwork_st_publish_step_outcome_timestamp_seconds{env="main",service="taskworker",outcome="missed"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [86400], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s {{ $labels.step }} MISSED {{ $values.A }} s ago: it can no longer happen for the epoch. A missed commit leaves the epoch with no root, which the next root pays, and the next epoch''s priced deposit without its usage statement; a missed deposit leaves the pool without weight for the epoch. Read the epoch''s st_publish rows and plan the recovery with the owner.'
+        isPaused: false
+
+      # A step concluded skipped for a reason other than a zero price or a
+      # write already done, for a day after: a deposit sized zero at a price,
+      # a root whose total does not exceed the finalized one, an epoch not v2.
+      - uid: sn-epoch-step-skipped
+        title: SnEpochStepSkipped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                time() - max by (epoch, step) (
+                  urnetwork_st_publish_step_outcome_timestamp_seconds{env="main",service="taskworker",outcome="skipped"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [86400], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s {{ $labels.step }} concluded skipped {{ $values.A }} s ago, for a reason that is not a zero price or a write already done. Read the row''s error in st_publish (bringyourctl st status): the step did not do its work for the epoch.'
+        isPaused: false
+
+      # The current epoch's deposit cannot be priced: its source epoch has no
+      # usage statement and never will (a root missed its window), so it sends
+      # nothing whatever is retried, and validators give the pool no weight
+      # for the epoch (epoch 10, 12-11). Only the owner can end it, with a
+      # signed price that makes the epoch zero-price or a make-good. The value
+      # is the epoch.
+      - uid: sn-epoch-deposit-blocked
+        title: SnEpochDepositBlocked
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max(
+                  urnetwork_st_epoch_step_epoch{env="main",service="taskworker",step="deposit"}
+                  and on (env, service, block, host, instance, step)
+                  (urnetwork_st_epoch_step_blocked{env="main",service="taskworker",step="deposit"} > 0)
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_epoch_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $values.A }}''s deposit is BLOCKED: its source epoch has no usage statement and never will, so it cannot be priced, nothing is sent, and validators give the pool no weight this epoch. The deposit row''s error ("blocked: ...") says why; the owner decides: a signed price that makes the epoch zero-price, or a make-good.'
+        isPaused: false
+
+      # The v2 epoch step has failed and retried at least 3 times in 30
+      # minutes. It runs only while the commit window is open, and its
+      # failures write no row: on 12-11 epoch 9's step failed 53 times, logged
+      # at Info, until the window closed with no root.
+      - uid: sn-epoch-commit-attempts-failing
+        title: SnEpochCommitAttemptsFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_st_ledger_v2_step_failures_total{env="main",service="taskworker",kind="epoch"}[30m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'The settlement v2 epoch step failed about {{ $values.A }} times in 30 minutes while its commit window is open; each failure is logged at Error ("[st]v2 epoch step ... failed"). Fix the cause before the window closes, 4 hours after the epoch''s end, or the epoch gets no root.'
+        isPaused: false
