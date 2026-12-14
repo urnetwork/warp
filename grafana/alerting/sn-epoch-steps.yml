@@ -17,8 +17,11 @@
 #     not passed;
 #   urnetwork_st_publish_step_deadline_timestamp_seconds{epoch,step}: the hard
 #     deadline of an outstanding deposit (its epoch's end), v2 commit (its
-#     window's close, 1,200 blocks after the epoch's end) or v2 finalize (the
-#     next epoch's end, where the root's approvals close);
+#     window's close: the epoch's end plus the root commit window of the
+#     epoch's coordinator policy, read from the chain; 1,200 blocks, about 4
+#     hours, until the owner Safe widens it from a later epoch, up to 14,400
+#     blocks, two days) or v2 finalize (the next epoch's end, where the root's
+#     approvals close);
 #   urnetwork_st_publish_step_outcome_timestamp_seconds{epoch,step,outcome}:
 #     failed (since the step's latest attempts began failing), missed (a row
 #     missed or refused, a deposit concluded after its epoch ended, or a
@@ -143,7 +146,8 @@ groups:
       # after its epoch began (it follows the commit of the epoch before,
       # minutes after the boundary to 77 minutes on Main), a v2 close 30
       # minutes after the epoch's end (it takes a minute), a v2 commit 90
-      # minutes after (3 to 77 minutes; its window closes at 4 hours), a v2
+      # minutes after (3 to 77 minutes; its window closes 4 hours after the
+      # end at 1,200 blocks, two days at 14,400, whatever its window), a v2
       # finalize an hour after its challenge window (it takes a minute), and
       # any other step an hour after it became due. The value is how long it
       # has been due.
@@ -262,10 +266,15 @@ groups:
           summary: 'Epoch {{ $labels.epoch }}''s deposit has not landed and its epoch ends in {{ $values.A }} s; after that it cannot land and validators give the pool no weight for the epoch. Read why in the taskworker log ("[st]epoch {{ $labels.epoch }} deposit") and the epoch''s deposit rows, fund the deposit wallet if it is short, and send it before the end (bringyourctl st deposit).'
         isPaused: false
 
-      # An epoch's v2 commit is still due an hour before its window closes,
-      # 1,200 blocks (about 4 hours) after the epoch's end. A missed window
-      # leaves the epoch with no root and its usage with no statement, so the
-      # next epoch's priced deposit cannot be sized (12-11).
+      # An epoch's v2 commit is still due an hour before its window closes:
+      # the epoch's end plus its policy's root commit window, 1,200 blocks
+      # (about 4 hours) until the owner Safe widens it from a later epoch, up
+      # to 14,400 (two days); the deadline series reads it from the chain. A
+      # wider window moves this last call later, not the early pages: the
+      # commit window at risk 45 minutes in (st-ledger-v2.yml) and the
+      # failing rules below. A missed window leaves the epoch with no root and
+      # its usage with no statement, so the next epoch's priced deposit cannot
+      # be sized (12-11).
       - uid: sn-epoch-commit-deadline-near
         title: SnEpochCommitDeadlineNear
         condition: B
@@ -585,5 +594,5 @@ groups:
         for: 0s
         labels: {service: sn-settlement, severity: page}
         annotations:
-          summary: 'The settlement v2 epoch step failed about {{ $values.A }} times in 30 minutes while its commit window is open; each failure is logged at Error ("[st]v2 epoch step ... failed"). Fix the cause before the window closes, 4 hours after the epoch''s end, or the epoch gets no root.'
+          summary: 'The settlement v2 epoch step failed about {{ $values.A }} times in 30 minutes while its commit window is open; each failure is logged at Error ("[st]v2 epoch step ... failed"). Fix the cause before the window closes (the v2commit deadline series: the epoch''s end plus its policy''s root commit window), or the epoch gets no root.'
         isPaused: false
