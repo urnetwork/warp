@@ -169,38 +169,18 @@ func TestSessionChecksUncheckedRisingReplay1213(t *testing.T) {
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "1m", connect, []promtoolAlertCase{
 		{
-			name:           "quiet before the roll, through its reconnect wave, and while pending",
+			name:           "quiet before the roll, through its reconnect wave, while pending, and once under the floor",
 			series:         series,
 			seriesInterval: "5m",
-			evalTimes:      at("2026-12-13T06:00:00Z", "2026-12-13T07:50:00Z", "2026-12-13T08:30:00Z", "2026-12-13T10:00:00Z", "2026-12-13T12:00:00Z", "2026-12-13T13:30:00Z"),
+			evalTimes:      at("2026-12-13T06:00:00Z", "2026-12-13T07:50:00Z", "2026-12-13T08:30:00Z", "2026-12-13T10:00:00Z", "2026-12-13T12:00:00Z", "2026-12-13T13:30:00Z", "2026-12-13T23:00:00Z"),
 			alerts:         []map[string]string{},
 		},
 		{
-			name:           "connect fires from 13:40Z through the busy hours",
+			// connect alone, also at the api's busiest hour (16:02Z)
+			name:           "connect fires from 13:45Z through the busy hours, and again overnight",
 			series:         series,
 			seriesInterval: "5m",
-			evalTimes:      at("2026-12-13T13:45:00Z", "2026-12-13T14:30:00Z", "2026-12-13T15:30:00Z", "2026-12-13T17:00:00Z", "2026-12-13T18:30:00Z", "2026-12-13T20:00:00Z", "2026-12-13T21:30:00Z"),
-			fires:          true,
-		},
-		{
-			name:           "connect alone at the api's busiest hour",
-			series:         series,
-			seriesInterval: "5m",
-			evalTimes:      at("2026-12-13T16:02:00Z"),
-			fires:          true,
-		},
-		{
-			name:           "resolved under the floor, then again from 00:20Z",
-			series:         series,
-			seriesInterval: "5m",
-			evalTimes:      at("2026-12-13T23:00:00Z"),
-			alerts:         []map[string]string{},
-		},
-		{
-			name:           "connect fires again overnight",
-			series:         series,
-			seriesInterval: "5m",
-			evalTimes:      at("2026-12-14T00:30:00Z", "2026-12-14T01:30:00Z"),
+			evalTimes:      at("2026-12-13T13:45:00Z", "2026-12-13T14:30:00Z", "2026-12-13T15:30:00Z", "2026-12-13T16:02:00Z", "2026-12-13T17:00:00Z", "2026-12-13T18:30:00Z", "2026-12-13T20:00:00Z", "2026-12-13T21:30:00Z", "2026-12-14T00:30:00Z", "2026-12-14T01:30:00Z"),
 			fires:          true,
 		},
 	})
@@ -234,19 +214,22 @@ func TestSessionChecksUncheckedRisingQuietOnANormalWeek(t *testing.T) {
 
 // The rule on synthetic hours: a service's counter at one rate for a week and
 // two hours, another rate for some minutes after it, then the first again,
-// read 1-minute samples at a time.
+// sampled and evaluated every 5 minutes.
 func TestSessionChecksUncheckedRisingEvaluate(t *testing.T) {
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/session-auth.yml")["session-auth"], "session-checks-unchecked-rising")
+	const step = 5
 	const before = 7*24*60 + 120
+	// the samples of a counter at perHour for before minutes, at thenPerHour
+	// for minutes, then at perHour for afterMinutes
 	counter := func(perHour float64, thenPerHour float64, minutes int, afterMinutes int) string {
-		perMinute := perHour / 60
-		thenPerMinute := thenPerHour / 60
-		values := []string{fmt.Sprintf("0+%gx%d", perMinute, before)}
-		total := perMinute * before
-		values = append(values, fmt.Sprintf("%g+%gx%d", total+thenPerMinute, thenPerMinute, minutes-1))
-		total += thenPerMinute * float64(minutes)
+		perStep := perHour / 60 * step
+		thenPerStep := thenPerHour / 60 * step
+		values := []string{fmt.Sprintf("0+%gx%d", perStep, before/step)}
+		total := perStep * before / step
+		values = append(values, fmt.Sprintf("%g+%gx%d", total+thenPerStep, thenPerStep, minutes/step-1))
+		total += thenPerStep * float64(minutes/step)
 		if 0 < afterMinutes {
-			values = append(values, fmt.Sprintf("%g+%gx%d", total+perMinute, perMinute, afterMinutes-1))
+			values = append(values, fmt.Sprintf("%g+%gx%d", total+perStep, perStep, afterMinutes/step-1))
 		}
 		return strings.Join(values, " ")
 	}
@@ -257,11 +240,12 @@ func TestSessionChecksUncheckedRisingEvaluate(t *testing.T) {
 		return fmt.Sprintf("%dm", before+minutes)
 	}
 	connect := map[string]string{"env": "main", "service": "connect"}
-	evaluateAlertRuleWithPromtool(t, rule, "1m", connect, []promtoolAlertCase{
+	evaluateAlertRuleWithPromtool(t, rule, "5m", connect, []promtoolAlertCase{
 		// the last hour is over 3 times the week before's from minute 41, over
-		// the floor from minute 21: firing from about minute 131
+		// the floor from minute 21: firing 90 minutes after the first
+		// evaluation past minute 41
 		{name: "connect at 4 times its week before, pending", series: map[string]string{series("connect"): counter(5000, 20000, 240, 0)}, evalTime: after(120)},
-		{name: "connect at 4 times its week before", series: map[string]string{series("connect"): counter(5000, 20000, 240, 0)}, evalTime: after(140), evalTimes: []string{after(200), after(239)}, fires: true},
+		{name: "connect at 4 times its week before", series: map[string]string{series("connect"): counter(5000, 20000, 240, 0)}, evalTime: after(140), evalTimes: []string{after(200), after(235)}, fires: true},
 		{name: "connect at 4 times its week before, under its floor", series: map[string]string{series("connect"): counter(2000, 8000, 240, 0)}, evalTime: after(200)},
 		{name: "connect at 2.5 times its week before", series: map[string]string{series("connect"): counter(5000, 12500, 240, 0)}, evalTime: after(200)},
 		// over 3 times its week before from minute 7 to about minute 83
@@ -270,8 +254,8 @@ func TestSessionChecksUncheckedRisingEvaluate(t *testing.T) {
 		{name: "the api at 4 times its week before, under its floor", series: map[string]string{series("api"): counter(400, 1600, 240, 0)}, evalTime: after(200)},
 	})
 	// a service with no series a week before counts its week before as one
-	fresh := fmt.Sprintf("_x%d 0+%gx%d", before, 3000.0/60, 240)
-	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{"env": "main", "service": "proxy"}, []promtoolAlertCase{
+	fresh := fmt.Sprintf("_x%d 0+%gx%d", before/step, 3000.0/60*step, 240/step)
+	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{"env": "main", "service": "proxy"}, []promtoolAlertCase{
 		{name: "a service with no series a week before, pending", series: map[string]string{series("proxy"): fresh}, evalTime: after(60)},
 		{name: "a service with no series a week before", series: map[string]string{series("proxy"): fresh}, evalTime: after(200), fires: true},
 	})
