@@ -1992,6 +1992,9 @@ admin_user = admin
 admin_password = """%s"""
 cookie_secure = true
 cookie_samesite = strict
+; avatars are not loaded from gravatar.com, whose urls carry a hash of each
+; user's email
+disable_gravatar = true
 
 [users]
 allow_sign_up = false
@@ -2000,6 +2003,10 @@ allow_sign_up = false
 reporting_enabled = false
 check_for_updates = false
 check_for_plugin_updates = false
+
+[news]
+; the home page does not fetch grafana.com's news feed
+news_feed_enabled = false
 
 %s
 
