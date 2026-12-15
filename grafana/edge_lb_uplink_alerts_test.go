@@ -31,8 +31,6 @@ var edgeLbInterfaces = []struct {
 	{"by-us-fmt-5-edge-3", []string{"eno1np0", "eno2np1"}},
 	{"by-us-fmt-5-edge-4", []string{"eno3np2", "eno4np3"}},
 	{"by-us-fmt-5-edge-7", []string{"eno2np1", "eno3np2"}},
-	{"crisp", []string{"eno1np0"}},
-	{"fireside", []string{"eno1np0"}},
 }
 
 // One interface's receive counter as Fluent Bit ships it.
@@ -344,8 +342,6 @@ var edgeLbLowestOfTheWeek = []struct {
 	{"by-us-fmt-5-edge-4", "eno4np3", 106988, 0.526},
 	{"by-us-fmt-5-edge-7", "eno2np1", 75241, 0.491},
 	{"by-us-fmt-5-edge-7", "eno3np2", 59104, 0.515},
-	{"crisp", "eno1np0", 75336, 0.538},
-	{"fireside", "eno1np0", 78375, 0.497},
 }
 
 // The week before the outage does not page: every lb interface at its median
@@ -507,13 +503,13 @@ func TestEdgeLbReceiveCollapsedIgnoresBlips(t *testing.T) {
 // does not cover that, as the counter still reports.
 func TestEdgeLbReceiveCollapsedBaselines(t *testing.T) {
 	rule := edgeLbRule(t, "edge-lb-rx-collapse")
-	crisp := edgeLbSeries("crisp", "eno1np0")
+	eno2np1Edge0 := edgeLbSeries("by-us-fmt-5-edge-0", "eno2np1")
 	const before = 70 * 60
 	noise := edgeLbHistory(before+10*60, 0, map[string][]float64{
-		crisp: edgeLbIncrements(edgeLbStretch{before, 50}, edgeLbStretch{10 * 60, 1}),
+		eno2np1Edge0: edgeLbIncrements(edgeLbStretch{before, 50}, edgeLbStretch{10 * 60, 1}),
 	})
 	light := edgeLbHistory(before+10*60, 0, map[string][]float64{
-		crisp: edgeLbIncrements(edgeLbStretch{before, 1500}, edgeLbStretch{10 * 60, 20}),
+		eno2np1Edge0: edgeLbIncrements(edgeLbStretch{before, 1500}, edgeLbStretch{10 * 60, 20}),
 	})
 	cases := []promtoolAlertCase{
 		{name: "scan noise, 50 a second, falls to 1", series: noise, evalTime: fmt.Sprintf("%ds", before+5*60)},
@@ -522,7 +518,7 @@ func TestEdgeLbReceiveCollapsedBaselines(t *testing.T) {
 	for i := range cases {
 		cases[i].seriesInterval = "15s"
 	}
-	evaluateAlertRuleWithPromtool(t, rule, "15s", edgeLbLabels("crisp", "eno1np0"), cases)
+	evaluateAlertRuleWithPromtool(t, rule, "15s", edgeLbLabels("by-us-fmt-5-edge-0", "eno2np1"), cases)
 
 	eno2np1 := edgeLbSeries("by-us-fmt-5-edge-7", "eno2np1")
 	dark := edgeLbHistory(before+7*3600, 0, map[string][]float64{
@@ -554,30 +550,105 @@ func TestEdgeLbReceiveTelemetryMissingEvaluate(t *testing.T) {
 			edgeLbSeries(host, device): edgeLbIncrements(edgeLbStretch{after, 50000}),
 		})
 	}
+	// every lb interface of edge-3 stops at once
+	edge3Stopped := edgeLbHistory(before+30*60, 0, map[string][]float64{
+		edgeLbSeries("by-us-fmt-5-edge-3", "eno1np0"): edgeLbIncrements(edgeLbStretch{before, 50000}),
+		edgeLbSeries("by-us-fmt-5-edge-3", "eno2np1"): edgeLbIncrements(edgeLbStretch{before, 50000}),
+	})
 	everyLb := edgeLbHistory(before+30*60, 0, nil)
 	renamed := stops("by-us-fmt-5-edge-1", "eno3", before)
 	renamed[edgeLbSeries("by-us-fmt-5-edge-1", "eno3np2")] = "_x" + strconv.Itoa(before/edgeLbSampleSeconds) + " " +
 		edgeLbCounter(edgeLbIncrements(edgeLbStretch{30 * 60, 50000}), 0)
 	for name, expected := range map[string]struct {
 		host    string
-		device  string
+		devices []string
 		history map[string]string
 	}{
-		"eno3np2 stopped":            {"by-us-fmt-5-edge-7", "eno3np2", stops("by-us-fmt-5-edge-7", "eno3np2", before)},
-		"crisp's Fluent Bit stopped": {"crisp", "eno1np0", stops("crisp", "eno1np0", before)},
-		"eno3 renamed eno3np2":       {"by-us-fmt-5-edge-1", "eno3", renamed},
+		"eno3np2 stopped":             {"by-us-fmt-5-edge-7", []string{"eno3np2"}, stops("by-us-fmt-5-edge-7", "eno3np2", before)},
+		"edge-3's Fluent Bit stopped": {"by-us-fmt-5-edge-3", []string{"eno1np0", "eno2np1"}, edge3Stopped},
+		"eno3 renamed eno3np2":        {"by-us-fmt-5-edge-1", []string{"eno3"}, renamed},
 	} {
 		t.Run(name, func(t *testing.T) {
+			alerts := []map[string]string{}
+			for _, device := range expected.devices {
+				alerts = append(alerts, edgeLbLabels(expected.host, device))
+			}
 			cases := []promtoolAlertCase{
 				{name: "every lb interface reports", series: everyLb, evalTime: fmt.Sprintf("%ds", before+20*60)},
 				{name: "stopped 12 minutes ago", series: expected.history, evalTime: fmt.Sprintf("%ds", before+12*60)},
-				{name: "stopped 16 minutes ago", series: expected.history, evalTime: fmt.Sprintf("%ds", before+16*60), fires: true},
-				{name: "stopped 30 minutes ago", series: expected.history, evalTime: fmt.Sprintf("%ds", before+30*60), fires: true},
+				{name: "stopped 16 minutes ago", series: expected.history, evalTime: fmt.Sprintf("%ds", before+16*60), alerts: alerts},
+				{name: "stopped 30 minutes ago", series: expected.history, evalTime: fmt.Sprintf("%ds", before+30*60), alerts: alerts},
 			}
 			for i := range cases {
 				cases[i].seriesInterval = "15s"
 			}
-			evaluateAlertRuleWithPromtool(t, rule, "1m", edgeLbLabels(expected.host, expected.device), cases)
+			evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{}, cases)
 		})
 	}
+}
+
+// crisp and fireside are retiring as proxy hosts (2026-12-15): their names move
+// to edge-3 and edge-7 by weighted dns, and their proxy blocks stop once their
+// clients are gone. Their eno1np0 then falls from about 75k received packets a
+// second to scan noise by design, which must not page, and neither rule
+// watches them: an lb interface of a host that serves no client is no uplink
+// of the data path. A host that served about 75k a second, drained over 10
+// minutes to 2,000 and then stopped (0), pages on no evaluation, and its
+// counter stopping altogether (the host powered off) does not warn.
+func TestEdgeLbUplinkAlertsSkipTheRetiredProxyHosts(t *testing.T) {
+	retired := []string{"crisp", "fireside"}
+	group, ok := loadProvisionedAlertGroups(t, edgeLbUplinkAlertsFile)["edge-lb-uplink"]
+	if !ok {
+		t.Fatalf("%s has no edge-lb-uplink group", edgeLbUplinkAlertsFile)
+	}
+	for _, uid := range []string{"edge-lb-rx-collapse", "edge-lb-rx-telemetry-missing"} {
+		expr := provisionedAlertRuleByUID(t, group, uid).Data[0].Model.Expr
+		for _, host := range retired {
+			if strings.Contains(expr, fmt.Sprintf("host=%q", host)) {
+				t.Errorf("%s still watches %s, a retired proxy host", uid, host)
+			}
+		}
+	}
+	for _, lb := range edgeLbInterfaces {
+		for _, host := range retired {
+			if lb.host == host {
+				t.Errorf("edgeLbInterfaces lists %s, a retired proxy host", host)
+			}
+		}
+	}
+
+	const before = 70 * 60
+	drained := map[string][]float64{}
+	stopped := map[string][]float64{}
+	for _, host := range retired {
+		drained[edgeLbSeries(host, "eno1np0")] = edgeLbIncrements(
+			edgeLbStretch{before, 75000},
+			edgeLbStretch{5 * 60, 20000},
+			edgeLbStretch{5 * 60, 2000},
+			edgeLbStretch{20 * 60, 0},
+		)
+		stopped[edgeLbSeries(host, "eno1np0")] = edgeLbIncrements(edgeLbStretch{before, 75000})
+	}
+	drain := edgeLbHistory(before+30*60, 0, drained)
+	off := edgeLbHistory(before+30*60, 0, stopped)
+
+	collapse := edgeLbRule(t, "edge-lb-rx-collapse")
+	cases := []promtoolAlertCase{}
+	for seconds := before + 60; seconds <= before+30*60; seconds += 60 {
+		cases = append(cases, promtoolAlertCase{name: fmt.Sprintf("drained, then stopped, %ds in", seconds-before), series: drain, evalTime: fmt.Sprintf("%ds", seconds)})
+	}
+	for i := range cases {
+		cases[i].seriesInterval = "15s"
+	}
+	evaluateAlertRuleWithPromtool(t, collapse, "1m", map[string]string{}, cases)
+
+	telemetry := edgeLbRule(t, "edge-lb-rx-telemetry-missing")
+	cases = []promtoolAlertCase{
+		{name: "counter stopped 16 minutes ago", series: off, evalTime: fmt.Sprintf("%ds", before+16*60)},
+		{name: "counter stopped 30 minutes ago", series: off, evalTime: fmt.Sprintf("%ds", before+30*60)},
+	}
+	for i := range cases {
+		cases[i].seriesInterval = "15s"
+	}
+	evaluateAlertRuleWithPromtool(t, telemetry, "1m", map[string]string{}, cases)
 }
