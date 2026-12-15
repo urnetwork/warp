@@ -2056,6 +2056,33 @@ func newLoopbackPublishMux(handlers publishHandlers) *http.ServeMux {
 	return loopbackMux
 }
 
+// frontHandlers carries the backends only the public front on the service
+// port serves, beside the backends it shares with the publish listeners.
+type frontHandlers struct {
+	status       http.Handler
+	statsHtml    http.Handler
+	statsJson    http.Handler
+	grafanaProxy http.Handler
+}
+
+// newFrontMux serves the public front on the service port, which the lb
+// publishes on the grafana hostnames (see the route list at the top of this
+// file). Every path no route below names goes to grafana, which handles its
+// own auth.
+func newFrontMux(handlers publishHandlers, front frontHandlers) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/status", front.status)
+	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(handlers.users, maxLokiPushBodyBytes, handlers.lokiProxy))
+	mux.Handle("/loki/", requireRole(handlers.users, "query", handlers.lokiProxy))
+	mux.Handle("/metrics/job/", requireRole(handlers.users, "push", handlers.statsPushHandler))
+	mux.Handle("/api/v1/push", authenticatedPushHandler(handlers.users, maxMimirPushBodyBytes, handlers.mimirProxy))
+	mux.Handle("/prometheus/", requireRole(handlers.users, "query", handlers.mimirProxy))
+	mux.Handle("/stats", front.statsHtml)
+	mux.Handle("/stats.json", front.statsJson)
+	mux.Handle("/", withLogsDrilldownDatasourceDefault(front.grafanaProxy))
+	return mux
+}
+
 // Rejects an empty, hostname, or wildcard service address so a missing host-
 // networking environment cannot silently restore the original exposure.
 func validateExactListenAddrs(listenAddrs []string) error {
@@ -2678,26 +2705,29 @@ func serve(event *warp.Event, env string, host string, lanIp string, publishIps 
 	// child that is not, so the failing poll in the journal says which one.
 	readiness := newReadinessLatch()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if ready, readyErr := readiness.status(); !ready {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write(notReadyStatusJson(readyErr))
-			return
-		}
-		w.Write(status)
+	handlers := publishHandlers{
+		users:            grafanaConfig.Users,
+		lokiProxy:        lokiProxy,
+		mimirProxy:       mimirProxy,
+		statsPushHandler: statsPushHandler,
+	}
+
+	mux := newFrontMux(handlers, frontHandlers{
+		status: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if ready, readyErr := readiness.status(); !ready {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.Write(notReadyStatusJson(readyErr))
+				return
+			}
+			w.Write(status)
+		}),
+		statsHtml: http.HandlerFunc(publicStats.serveHtml),
+		statsJson: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveStatsJson(w, r, publicStats, publicStatsFeed)
+		}),
+		grafanaProxy: grafanaProxy,
 	})
-	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(grafanaConfig.Users, maxLokiPushBodyBytes, lokiProxy))
-	mux.Handle("/loki/", requireRole(grafanaConfig.Users, "query", lokiProxy))
-	mux.Handle("/metrics/job/", requireRole(grafanaConfig.Users, "push", statsPushHandler))
-	mux.Handle("/api/v1/push", authenticatedPushHandler(grafanaConfig.Users, maxMimirPushBodyBytes, mimirProxy))
-	mux.Handle("/prometheus/", requireRole(grafanaConfig.Users, "query", mimirProxy))
-	mux.HandleFunc("/stats", publicStats.serveHtml)
-	mux.HandleFunc("/stats.json", func(w http.ResponseWriter, r *http.Request) {
-		serveStatsJson(w, r, publicStats, publicStatsFeed)
-	})
-	mux.Handle("/", withLogsDrilldownDatasourceDefault(grafanaProxy))
 
 	server := &http.Server{
 		Handler: mux,
@@ -2708,12 +2738,6 @@ func serve(event *warp.Event, env string, host string, lanIp string, publishIps 
 	}
 
 	// SO_REUSEPORT lets old and new containers overlap on the stable publisher.
-	handlers := publishHandlers{
-		users:            grafanaConfig.Users,
-		lokiProxy:        lokiProxy,
-		mimirProxy:       mimirProxy,
-		statsPushHandler: statsPushHandler,
-	}
 
 	localMux := newPublishMux(handlers)
 	localServer := &http.Server{
