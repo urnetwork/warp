@@ -7,6 +7,8 @@ package main
 //   /loki/api/v1/push -> loki, basic auth for service users with the push role
 //   /loki/...       -> loki, basic auth for service users with the query role
 //   /metrics/job/... -> stats push receiver (see push.go), push role
+//   /metrics, /metrics/... -> 404 (grafana's own process metrics are not
+//                      published; see newFrontMux)
 //   /api/v1/push    -> mimir remote write, push role
 //   /prometheus/... -> mimir query api, query role
 //   /stats          -> public dashboards directory (html, no auth), less
@@ -1965,6 +1967,19 @@ root_url = https://%s/
 [auth]
 login_cookie_name = __Host-grafana_session
 
+[auth.anonymous]
+; anonymous access stays off (the default); this only keeps grafana's version
+; and commit out of the answers a caller who is not signed in gets
+; (/api/health, the login page's build info)
+hide_version = true
+
+[metrics]
+; grafana's own process metrics (/metrics, /metrics/plugins/<id>) are served
+; to anyone when enabled, and nothing reads them: the services push their
+; metrics and nothing scrapes grafana. The front also answers 404 there
+; (newFrontMux).
+enabled = false
+
 [security]
 admin_user = admin
 admin_password = """%s"""
@@ -2054,6 +2069,43 @@ func newLoopbackPublishMux(handlers publishHandlers) *http.ServeMux {
 	loopbackMux.Handle("/loki/", handlers.lokiProxy)
 	loopbackMux.Handle("/prometheus/", handlers.mimirProxy)
 	return loopbackMux
+}
+
+// frontHandlers carries the backends only the public front on the service
+// port serves, beside the backends it shares with the publish listeners.
+type frontHandlers struct {
+	status       http.Handler
+	statsHtml    http.Handler
+	statsJson    http.Handler
+	grafanaProxy http.Handler
+}
+
+// newFrontMux serves the public front on the service port, which the lb
+// publishes on the grafana hostnames (see the route list at the top of this
+// file). Every path no route below names goes to grafana, which handles its
+// own auth.
+//
+// The front answers 404 itself for /metrics and every path under it except
+// the authenticated stats push route /metrics/job/ (the longer pattern wins).
+// Grafana serves its own process metrics there, /metrics and
+// /metrics/plugins/<id>, to anyone unless grafana.ini turns them off
+// (renderGrafanaIni [metrics]), and nothing reads them: the services push
+// their metrics and nothing scrapes grafana. Closing the paths here as well
+// keeps them closed if that grafana.ini switch is ever turned back on.
+func newFrontMux(handlers publishHandlers, front frontHandlers) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/status", front.status)
+	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(handlers.users, maxLokiPushBodyBytes, handlers.lokiProxy))
+	mux.Handle("/loki/", requireRole(handlers.users, "query", handlers.lokiProxy))
+	mux.Handle("/metrics", http.NotFoundHandler())
+	mux.Handle("/metrics/", http.NotFoundHandler())
+	mux.Handle("/metrics/job/", requireRole(handlers.users, "push", handlers.statsPushHandler))
+	mux.Handle("/api/v1/push", authenticatedPushHandler(handlers.users, maxMimirPushBodyBytes, handlers.mimirProxy))
+	mux.Handle("/prometheus/", requireRole(handlers.users, "query", handlers.mimirProxy))
+	mux.Handle("/stats", front.statsHtml)
+	mux.Handle("/stats.json", front.statsJson)
+	mux.Handle("/", withLogsDrilldownDatasourceDefault(front.grafanaProxy))
+	return mux
 }
 
 // Rejects an empty, hostname, or wildcard service address so a missing host-
@@ -2678,26 +2730,29 @@ func serve(event *warp.Event, env string, host string, lanIp string, publishIps 
 	// child that is not, so the failing poll in the journal says which one.
 	readiness := newReadinessLatch()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if ready, readyErr := readiness.status(); !ready {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write(notReadyStatusJson(readyErr))
-			return
-		}
-		w.Write(status)
+	handlers := publishHandlers{
+		users:            grafanaConfig.Users,
+		lokiProxy:        lokiProxy,
+		mimirProxy:       mimirProxy,
+		statsPushHandler: statsPushHandler,
+	}
+
+	mux := newFrontMux(handlers, frontHandlers{
+		status: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if ready, readyErr := readiness.status(); !ready {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.Write(notReadyStatusJson(readyErr))
+				return
+			}
+			w.Write(status)
+		}),
+		statsHtml: http.HandlerFunc(publicStats.serveHtml),
+		statsJson: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveStatsJson(w, r, publicStats, publicStatsFeed)
+		}),
+		grafanaProxy: grafanaProxy,
 	})
-	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(grafanaConfig.Users, maxLokiPushBodyBytes, lokiProxy))
-	mux.Handle("/loki/", requireRole(grafanaConfig.Users, "query", lokiProxy))
-	mux.Handle("/metrics/job/", requireRole(grafanaConfig.Users, "push", statsPushHandler))
-	mux.Handle("/api/v1/push", authenticatedPushHandler(grafanaConfig.Users, maxMimirPushBodyBytes, mimirProxy))
-	mux.Handle("/prometheus/", requireRole(grafanaConfig.Users, "query", mimirProxy))
-	mux.HandleFunc("/stats", publicStats.serveHtml)
-	mux.HandleFunc("/stats.json", func(w http.ResponseWriter, r *http.Request) {
-		serveStatsJson(w, r, publicStats, publicStatsFeed)
-	})
-	mux.Handle("/", withLogsDrilldownDatasourceDefault(grafanaProxy))
 
 	server := &http.Server{
 		Handler: mux,
@@ -2708,12 +2763,6 @@ func serve(event *warp.Event, env string, host string, lanIp string, publishIps 
 	}
 
 	// SO_REUSEPORT lets old and new containers overlap on the stable publisher.
-	handlers := publishHandlers{
-		users:            grafanaConfig.Users,
-		lokiProxy:        lokiProxy,
-		mimirProxy:       mimirProxy,
-		statsPushHandler: statsPushHandler,
-	}
 
 	localMux := newPublishMux(handlers)
 	localServer := &http.Server{
