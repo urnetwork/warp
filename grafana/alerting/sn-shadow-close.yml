@@ -1,0 +1,224 @@
+# SN25 settlement v2: the scheduled shadow close and the usage statement (server
+# controller/st_ledger_v2_shadow_schedule.go, controller/st_publish_step_metrics.go;
+# sn EPOCH-CLOSE-AUTONOMY.md A4.2, A7). Owner 2026-12-15: "I want each epoch to
+# close on time automatically as part of the normal operation."
+#
+# The taskworker builds the running epoch's root three times before its boundary
+# B, at B-72h, B-24h and B-4h, as the epoch step will build it in the commit
+# window, checks it with the validators' ledger and deposit audits, and records
+# the result as an st_publish row (kinds shadow_close_b72h, _b24h, _b4h). Epochs
+# 7 and 9 (2026-11-27, 2026-12-11) missed their roots on defects that a build
+# days earlier would have shown; epoch 9's was there 4.1 days before its window.
+# A failure at B-72h leaves three days to fix it in a normal nightly.
+#
+# Each taskworker's epoch step report (newest report: topk(1, sample)) serves:
+#   urnetwork_st_ledger_v2_shadow_close_failing_since_timestamp_seconds{epoch,offset}:
+#     while the current epoch's latest concluded run failed, until a later run
+#     passes: a failing check, a build past 60 minutes, its own 110-minute bound,
+#     or two runs that stopped before they concluded;
+#   urnetwork_st_ledger_v2_shadow_close_overdue_since_timestamp_seconds{epoch,offset}:
+#     an offset due 30 minutes with no run recorded;
+#   urnetwork_st_ledger_v2_quarantine_timestamp_seconds{epoch}: an epoch whose
+#     root quarantined rows past its commit window's midpoint (server
+#     controller/st_ledger_v2_quarantine.go; owner decision D9), from its
+#     v2quarantine st_publish row; the page lasts a day;
+#   urnetwork_st_ledger_v2_usage_statement_missing_since_timestamp_seconds{epoch}:
+#     a v2 epoch whose root commit confirmed 45 minutes ago or more with no
+#     usage statement recorded. The next priced deposit is sized from it,
+#     validators audit that deposit against it, and the site's price watcher
+#     waits for it at /sn/evidence/history before it publishes the next entry.
+#
+# Pages take the settlement page route (service sn-settlement: Slack with a
+# channel mention, repeated hourly, and email; server grafana/alert_routing.go);
+# the warning goes to the default receiver. All quiet on missing data: the
+# series exist only while there is something to say, and the epoch step
+# report's stale rule (sn-epoch-steps.yml) covers a taskworker that stopped
+# reporting. Remedies: read the row (bringyourctl st status, or st_publish.error
+# of the shadow_close_* kind) and the taskworker log ("[st]v2 B-72h scheduled
+# shadow close"); fix the defect and ship it before the window; for a missing
+# statement, the usage step in the taskworker log ("usage_statement",
+# "v2_usage_statement").
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: sn-shadow-close
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # The current epoch's latest scheduled shadow close failed.
+      - uid: sn-shadow-close-failing
+        title: SnShadowCloseFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (epoch, offset) (
+                  urnetwork_st_ledger_v2_shadow_close_failing_since_timestamp_seconds{env="main",service="taskworker"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s {{ $labels.offset }} scheduled shadow close FAILED: the epoch step would hit the same defect when it builds the root in the commit window, and a missed root leaves the epoch without its usage statement. Read the row (bringyourctl st status, st_publish kind shadow_close_*, its error names the first failing check) and the taskworker log ("scheduled shadow close of epoch"), fix the defect and ship it in a normal nightly before the boundary; a later offset''s run that passes clears this.'
+        isPaused: false
+
+      # A scheduled shadow close is overdue: due 30 minutes with no run.
+      - uid: sn-shadow-close-overdue
+        title: SnShadowCloseOverdue
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (epoch, offset) (
+                  urnetwork_st_ledger_v2_shadow_close_overdue_since_timestamp_seconds{env="main",service="taskworker"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s {{ $labels.offset }} scheduled shadow close has not run 45 minutes after it was due, so a defect in the close may go unseen until the commit window. Check that the taskworker runs a release with the scheduled shadow close and that its sync turn plans it ("[st]v2 shadow close sync failed" in the taskworker log); the next offset runs when it is due.'
+        isPaused: false
+
+      # A root is committed and its usage statement is not recorded.
+      - uid: sn-usage-statement-missing
+        title: SnUsageStatementMissing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (epoch) (
+                  urnetwork_st_ledger_v2_usage_statement_missing_since_timestamp_seconds{env="main",service="taskworker"}
+                  and on (env, service, block, host, instance)
+                  topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s root is committed but its usage statement is still not recorded 45 minutes later. The next epoch''s priced deposit cannot be sized from it, validators audit that deposit against it, and the site''s price watcher holds the next price entry until the statement is listed at /sn/evidence/history (kind epoch-usage-v2). Read the usage step in the taskworker log ("usage_statement", "v2_usage_statement") and the epoch''s st_ledger_v2_epoch_usage row.'
+        isPaused: false
+
+      # An epoch's root quarantined rows: for a day after the record.
+      - uid: st-ledger-v2-rows-quarantined
+        title: StLedgerV2RowsQuarantined
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  max by (epoch) (
+                    urnetwork_st_ledger_v2_quarantine_timestamp_seconds{env="main",service="taskworker"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker"})
+                  ) > time() - 86400
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'Epoch {{ $labels.epoch }}''s root quarantined provider rows past its commit window''s midpoint: each row whose boundary binding answers failed a row-level invariant took the validators'' semantics (head excluded when either boundary answers active), so the root committed and validators approve it. Read the v2quarantine row (bringyourctl st status; its error names the count, the first rows and the ledger object listing them all), fix the invariant''s cause before the next boundary, and tell the owner which rows were set aside.'
+        isPaused: false

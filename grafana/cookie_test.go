@@ -60,9 +60,11 @@ func TestGrafanaSessionCookieIsHardened(t *testing.T) {
 	if err != nil || rootUrl.Scheme != "https" || rootUrl.Path != "/" {
 		t.Errorf("root_url %q must be https at the host's root for a __Host- cookie", ini["server"]["root_url"])
 	}
-	// OAuth and SAML logins need SameSite=lax; this Grafana has its own form only
+	// OAuth and SAML logins need SameSite=lax; this Grafana has its own form only.
+	// [auth.anonymous] is no external login: it only hides the version, with
+	// anonymous access off (TestRenderGrafanaIniHidesVersionFromAnonymous)
 	for section := range ini {
-		if strings.HasPrefix(section, "auth.") {
+		if strings.HasPrefix(section, "auth.") && section != "auth.anonymous" {
 			t.Errorf("[%s] configures an external login, which cookie_samesite = strict breaks", section)
 		}
 	}
