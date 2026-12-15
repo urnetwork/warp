@@ -1980,11 +1980,21 @@ hide_version = true
 ; (withoutGrafanaMetrics).
 enabled = false
 
+[snapshots]
+; a snapshot is stored only in this grafana's own database, never published
+; to an outside snapshot server (external_enabled defaults to true, which
+; offers "publish to snapshots.raintank.io"). Local snapshots keep grafana's
+; defaults.
+external_enabled = false
+
 [security]
 admin_user = admin
 admin_password = """%s"""
 cookie_secure = true
 cookie_samesite = strict
+; avatars are not loaded from gravatar.com, whose urls carry a hash of each
+; user's email
+disable_gravatar = true
 
 [users]
 allow_sign_up = false
@@ -1993,6 +2003,10 @@ allow_sign_up = false
 reporting_enabled = false
 check_for_updates = false
 check_for_plugin_updates = false
+
+[news]
+; the home page does not fetch grafana.com's news feed
+news_feed_enabled = false
 
 %s
 
