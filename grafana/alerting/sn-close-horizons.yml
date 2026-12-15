@@ -1,0 +1,168 @@
+# SN25 settlement close horizons (server controller/st_close_horizon_metrics.go;
+# owner 2026-12-15: "we need each epoch to be able to close itself without
+# requiring a deploy or any config/vault update"). The close depends on standing
+# authorities that a person renews every so many epochs, and when one lapses the
+# close stops with nothing said:
+#   - the operator gas policy (st.yml operator_gas_policy), signed by an
+#     independent approver: past its valid_until_unix, or with its lifetime
+#     liability or signing-count cap spent, no deposit, v2 close, commit or
+#     finalize can be signed;
+#   - the coordinator's campaign deposit cap, the lifetime limit on every
+#     deposit: a deposit past it reverts, so the pool has no weight that epoch,
+#     until the governance Safe raises it with schedulePolicy.
+#
+# Each taskworker reports at most every 10 minutes, each process its last
+# report, dated by urnetwork_st_close_horizon_sample_timestamp_seconds, so every
+# rule reads the newest report (topk(1, sample)):
+#   urnetwork_st_close_horizon_timestamp_seconds{authority}: when it lapses
+#     (operator_gas_policy);
+#   urnetwork_st_close_horizon_remaining_ratio{authority}: the unspent fraction
+#     of a lifetime cap (operator_gas_lifetime_liability,
+#     operator_gas_lifetime_attempts);
+#   urnetwork_st_close_horizon_remaining_epochs{authority}: the epoch-cap
+#     deposits a cumulative cap still admits (campaign_deposit_cap).
+#
+# A renewal takes days: a signature off the operator host, then a vault or Safe
+# step and a restart. So the warning comes 60 days, a quarter of a cap or 8
+# epochs ahead, and the page 14 days, a twentieth or 2 epochs ahead. Pages take
+# the settlement page route (service sn-settlement: Slack with a channel
+# mention, repeated hourly, and email; server grafana/alert_routing.go); the
+# warning goes to the default receiver. Both are quiet on missing data: the
+# epoch step report's stale rule (sn-epoch-steps.yml) covers a taskworker that
+# stopped reporting. Remedies: factury sn25/EPOCH-CLOSE-AUTONOMY.md.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: sn-close-horizons
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # One authority the close depends on is within 60 days of lapsing, has a
+      # quarter or less of a lifetime cap left, or admits 8 or fewer more
+      # epoch-cap deposits.
+      - uid: sn-close-horizon-near
+        title: SnCloseHorizonNear
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_timestamp_seconds{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) - time() < 5184000
+                  )
+                  or
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_remaining_ratio{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) <= 0.25
+                  )
+                  or
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_remaining_epochs{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) <= 8
+                  )
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'The SN25 settlement close authority {{ $labels.authority }} is within 60 days of lapsing, has a quarter or less of its lifetime cap left, or admits 8 or fewer more epoch deposits (taskworker dashboard, settlement close horizons). When it lapses the close stops: operator_gas_* means no deposit, v2 close, commit or finalize can be signed until the independent approver signs a new operator gas policy revision; campaign_deposit_cap means deposits revert until the governance Safe raises the campaign cap with schedulePolicy. Start the renewal now (factury sn25/EPOCH-CLOSE-AUTONOMY.md).'
+        isPaused: false
+
+      # The same at 14 days, a twentieth of a cap, or 2 epoch-cap deposits.
+      - uid: sn-close-horizon-critical
+        title: SnCloseHorizonCritical
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_timestamp_seconds{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) - time() < 1209600
+                  )
+                  or
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_remaining_ratio{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) <= 0.05
+                  )
+                  or
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_remaining_epochs{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) <= 2
+                  )
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'URGENT: the SN25 settlement close authority {{ $labels.authority }} lapses within 14 days, has a twentieth or less of its lifetime cap left, or admits 2 or fewer more epoch deposits. When it lapses the close stops with nothing else said: operator_gas_* stops every deposit, v2 close, commit and finalize signature until the independent approver signs a new operator gas policy revision; campaign_deposit_cap makes the next deposits revert, so the pool loses its weight, until the governance Safe raises the campaign cap with schedulePolicy (factury sn25/EPOCH-CLOSE-AUTONOMY.md).'
+        isPaused: false
