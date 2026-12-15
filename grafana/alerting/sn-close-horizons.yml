@@ -33,7 +33,12 @@
 # epochs ahead, and the page 14 days, a twentieth or 2 epochs ahead. A refill is
 # one transfer, and the owner pre-funds four epochs at a time (owner decision
 # D7), so a runway warns below 3 epochs and pages below 1.5: a full prefund
-# reads 4 or more and is green. Pages take
+# reads 4 or more and is green.
+#
+# Runbook: funder_usdc counts the alpha already staked first, so the real
+# deadline is the first deposit past it. As of 2026-12-15 the first conversion
+# need is epoch 13's deposit (~01-01 18:37Z); epochs 11-12 are covered by
+# staked alpha. Pages take
 # the settlement page route (service sn-settlement: Slack with a channel
 # mention, repeated hourly, and email; server grafana/alert_routing.go); the
 # warnings go to the default receiver. Every rule is quiet on missing data
@@ -221,7 +226,7 @@ groups:
         for: 1h
         labels: {service: sn-settlement, severity: warn}
         annotations:
-          summary: 'The SN25 settlement close wallet {{ $labels.wallet }} pays for fewer than 3 more epochs at the current burn (taskworker dashboard, settlement close runway). When it runs dry the deposit is refused, so the pool has no weight that epoch, or the signer signs no close, commit, finalize or deposit. Refill it this week, sized for 4 epochs (owner decision D7, sn EPOCH-CLOSE-AUTONOMY.md): funder_usdc: USDC to the funder''s Solana wallet (or alpha staked by its alpha wallet on the deposit hotkey); funder_sol: SOL to the funder''s Solana wallet; root_signer_tao or deposit_signer_tao: TAO to that signer. A full prefund reads 4 epochs or more.'
+          summary: 'The SN25 settlement close wallet {{ $labels.wallet }} pays for fewer than 3 more epochs at the current burn (taskworker dashboard, settlement close runway). When it runs dry the deposit is refused, so the pool has no weight that epoch, or the signer signs no close, commit, finalize or deposit. Refill it this week, sized for 4 epochs (owner decision D7, sn EPOCH-CLOSE-AUTONOMY.md): funder_usdc: USDC to the funder''s Solana wallet (or alpha staked by its alpha wallet on the deposit hotkey); funder_sol: SOL to the funder''s Solana wallet; root_signer_tao or deposit_signer_tao: TAO to that signer. A full prefund reads 4 epochs or more. funder_usdc counts the alpha already staked first, so the real deadline is the first deposit past it: as of 2026-12-15 the first conversion need is epoch 13''s deposit (~01-01 18:37Z), with epochs 11-12 covered by staked alpha.'
         isPaused: false
 
       # The same below one and a half epochs.
@@ -267,7 +272,7 @@ groups:
         for: 10m
         labels: {service: sn-settlement, severity: page}
         annotations:
-          summary: 'URGENT: the SN25 settlement close wallet {{ $labels.wallet }} pays for fewer than 1.5 more epochs at the current burn. When it runs dry the deposit is refused, so the pool has no weight that epoch, or the signer signs no close, commit, finalize or deposit, with nothing else said. Refill it now, sized for 4 epochs (owner decision D7, sn EPOCH-CLOSE-AUTONOMY.md): funder_usdc: USDC to the funder''s Solana wallet (or alpha staked by its alpha wallet on the deposit hotkey); funder_sol: SOL to the funder''s Solana wallet; root_signer_tao or deposit_signer_tao: TAO to that signer.'
+          summary: 'URGENT: the SN25 settlement close wallet {{ $labels.wallet }} pays for fewer than 1.5 more epochs at the current burn. When it runs dry the deposit is refused, so the pool has no weight that epoch, or the signer signs no close, commit, finalize or deposit, with nothing else said. Refill it now, sized for 4 epochs (owner decision D7, sn EPOCH-CLOSE-AUTONOMY.md): funder_usdc: USDC to the funder''s Solana wallet (or alpha staked by its alpha wallet on the deposit hotkey); funder_sol: SOL to the funder''s Solana wallet; root_signer_tao or deposit_signer_tao: TAO to that signer. funder_usdc counts the alpha already staked first, so the real deadline is the first deposit past it: as of 2026-12-15 the first conversion need is epoch 13''s deposit (~01-01 18:37Z), with epochs 11-12 covered by staked alpha.'
         isPaused: false
 
       # A wallet whose runway was read in the last 3 days is missing from the
