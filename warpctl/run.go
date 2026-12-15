@@ -125,6 +125,17 @@ type RunWorker struct {
 	// the poll line last logged (run_poll_log.go)
 	polledVersionsLog polledVersionsLog
 
+	// the defaults when nil (getRunPollSettings)
+	pollSettings *runPollSettings
+	// Where the loop lists its block's running containers on each pass
+	// (docker_engine.go). `service run` always sets it. A worker without one
+	// lists with the docker client, as the worker tests that fake docker on
+	// PATH do.
+	dockerEngine *dockerEngine
+	// whether the last engine listing failed and the loop listed with the
+	// docker client instead; logged on each change
+	dockerEngineFailed bool
+
 	quitEvent *warp.Event
 
 	retirements             containerRetirements
@@ -323,7 +334,7 @@ func (self *RunWorker) Run() {
 			if self.pendingCandidateCleanup != "" {
 				if err := self.retirements.run(self.quitEvent.Ctx, self.pendingCandidateCleanup, KillTimeout); err != nil {
 					Err.Printf("Failed candidate cleanup remains incomplete: %s\n", err)
-					self.quitEvent.WaitForSet(WarpPollTimeout)
+					self.quitEvent.WaitForSet(self.getRunPollSettings().pollTimeout)
 					continue
 				}
 				self.pendingCandidateCleanup = ""
@@ -337,7 +348,7 @@ func (self *RunWorker) Run() {
 					Err.Printf("Deploy retirement fail version=%s, configVersion=%s: %s\n", self.deployedVersion, self.deployedConfigVersion, err)
 					announceRunFail()
 				}
-				self.quitEvent.WaitForSet(WarpPollTimeout)
+				self.quitEvent.WaitForSet(self.getRunPollSettings().pollTimeout)
 				continue
 			}
 			// a connect block on an lb_alt host keeps its chains on its deployed
@@ -455,7 +466,7 @@ func (self *RunWorker) Run() {
 				announceRunWaitForConfig()
 			}
 
-			self.quitEvent.WaitForSet(WarpPollTimeout)
+			self.quitEvent.WaitForSet(self.getRunPollSettings().pollTimeout)
 		}
 	}
 
@@ -480,6 +491,13 @@ func (self *RunWorker) reconcileRoutingTableIfDue(now time.Time) {
 	}
 	self.initRoutingTable()
 	self.nextRoutingTableReconcile = now.Add(RoutingTableReconcileTimeout)
+}
+
+func (self *RunWorker) getRunPollSettings() *runPollSettings {
+	if self.pollSettings != nil {
+		return self.pollSettings
+	}
+	return defaultRunPollSettings()
 }
 
 func (self *RunWorker) hasDaemon() bool {
@@ -635,6 +653,11 @@ func (self *RunWorker) holdsConfigVersion(latestConfigVersion *semver.Version) b
 	return true
 }
 
+// The block's running containers of version: the run loop's one listing per
+// pass between deploys, which finds a container that exited. It asks the
+// Docker Engine API (docker_engine.go) and starts no process. When the API
+// fails, or the worker has no engine, the pass lists with `docker ps`, as the
+// loop always did, so the loop still finds the container.
 func (self *RunWorker) findServiceBlockContainersWithVersion(version *semver.Version) ([]string, error) {
 	containerNamePrefix := fmt.Sprintf(
 		"%s-%s-%s-%s-",
@@ -643,6 +666,27 @@ func (self *RunWorker) findServiceBlockContainersWithVersion(version *semver.Ver
 		self.block,
 		convertVersionToDocker(version.String()),
 	)
+
+	if self.dockerEngine != nil {
+		containerIds, err := self.findRunningContainersFromEngine(containerNamePrefix)
+		if err == nil {
+			if self.dockerEngineFailed {
+				self.dockerEngineFailed = false
+				Err.Printf("Docker engine listing recovered\n")
+			}
+			if len(containerIds) == 0 {
+				return nil, nil
+			}
+			return containerIds, nil
+		}
+		if self.quitEvent != nil && self.quitEvent.IsSet() {
+			return nil, err
+		}
+		if !self.dockerEngineFailed {
+			self.dockerEngineFailed = true
+			Err.Printf("Docker engine listing failed; listing with docker ps until it recovers: %s\n", err)
+		}
+	}
 
 	psCmd := docker(
 		"ps",
@@ -666,6 +710,22 @@ func (self *RunWorker) findServiceBlockContainersWithVersion(version *semver.Ver
 	}
 
 	return containerIds, nil
+}
+
+// The running containers named with containerNamePrefix, from the worker's
+// engine, within the poll settings' engine timeout. The worker's quit ends the
+// request.
+func (self *RunWorker) findRunningContainersFromEngine(containerNamePrefix string) ([]string, error) {
+	ctx := context.Background()
+	if self.quitEvent != nil {
+		ctx = self.quitEvent.Ctx
+	}
+	if timeout := self.getRunPollSettings().dockerEngineTimeout; 0 < timeout {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return self.dockerEngine.runningContainerIds(ctx, containerNamePrefixPattern(containerNamePrefix))
 }
 
 func (self *RunWorker) findServiceBlockContainers(includeStopped bool) ([]string, error) {
@@ -708,7 +768,13 @@ func (self *RunWorker) findServiceBlockContainers(includeStopped bool) ([]string
 // Docker interprets name filters as unanchored regular expressions. Anchor and
 // quote the prefix so block g1 cannot discover and drain block g10.
 func containerNamePrefixFilter(containerNamePrefix string) string {
-	return "name=^/" + regexp.QuoteMeta(containerNamePrefix)
+	return "name=" + containerNamePrefixPattern(containerNamePrefix)
+}
+
+// The name filter's pattern (containerNamePrefixFilter), as the Docker Engine
+// API takes it.
+func containerNamePrefixPattern(containerNamePrefix string) string {
+	return "^/" + regexp.QuoteMeta(containerNamePrefix)
 }
 
 func containerEnvValue(env []string, key string) (string, bool) {
@@ -1119,53 +1185,63 @@ func (self *RunWorker) initRoutingTable() {
 
 	tableNumberStr := strconv.Itoa(self.routingTable.tableNumber)
 
+	// The table is listed once per family, and a route already in place as
+	// replace writes it is not written again (run_policy_routes.go): on a
+	// converged host the reconcile writes no route. When a listing fails,
+	// every route of its family is written, as before.
+	tableListings := map[bool]*string{}
+	keepRoute := func(ipCommand []string, ipv6 bool, route policyRoute) {
+		listing, listed := tableListings[ipv6]
+		if !listed {
+			if out, err := sudo2(ipCommand, "route", "show", "table", tableNumberStr).Output(); err == nil {
+				outStr := string(out)
+				listing = &outStr
+			}
+			tableListings[ipv6] = listing
+		}
+		if listing != nil && policyRouteListed(*listing, route, ipv6) {
+			return
+		}
+		runAndLog(sudo2(ipCommand, route.replaceArgs(tableNumberStr)...))
+	}
+
 	// services is always via ipv4
 	// lb listens to incoming on both ipv4 and ipv6
 
-	runAndLog(sudo(
-		"ip", "route", "replace", self.servicesDockerNetwork.ipv4.interfaceSubnet,
-		"dev", self.servicesDockerNetwork.ipv4.interfaceName,
-		"src", self.servicesDockerNetwork.ipv4.interfaceIp,
-		"table", tableNumberStr,
-	))
+	keepRoute([]string{"ip"}, false, policyRoute{
+		destination: self.servicesDockerNetwork.ipv4.interfaceSubnet,
+		device:      self.servicesDockerNetwork.ipv4.interfaceName,
+		source:      self.servicesDockerNetwork.ipv4.interfaceIp,
+	})
 
 	for _, networkConfig := range self.getNetworkConfigs() {
 		if networkConfig.routingTable == nil || networkConfig.dockerNetwork == nil {
 			continue
 		}
 
-		// ip route list table <table>
-		runAndLog(sudo2(
-			networkConfig.ipCommand, "route", "replace", networkConfig.routingTable.interfaceSubnet,
-			"dev", networkConfig.routingTable.interfaceName,
-			"src", networkConfig.routingTable.interfaceIp,
-			"table", tableNumberStr,
-		))
-		runAndLog(sudo2(
-			networkConfig.ipCommand, "route", "replace", networkConfig.dockerNetwork.interfaceSubnet,
-			"dev", networkConfig.dockerNetwork.interfaceName,
-			"src", networkConfig.dockerNetwork.interfaceIp,
-			"table", tableNumberStr,
-		))
-		defaultRouteArgs := []string{
-			"via", networkConfig.routingTable.interfaceGateway,
-			"dev", networkConfig.routingTable.interfaceName,
+		keepRoute(networkConfig.ipCommand, networkConfig.ipv6, policyRoute{
+			destination: networkConfig.routingTable.interfaceSubnet,
+			device:      networkConfig.routingTable.interfaceName,
+			source:      networkConfig.routingTable.interfaceIp,
+		})
+		keepRoute(networkConfig.ipCommand, networkConfig.ipv6, policyRoute{
+			destination: networkConfig.dockerNetwork.interfaceSubnet,
+			device:      networkConfig.dockerNetwork.interfaceName,
+			source:      networkConfig.dockerNetwork.interfaceIp,
+		})
+		defaultRoute := policyRoute{
+			destination: "default",
+			gateway:     networkConfig.routingTable.interfaceGateway,
+			device:      networkConfig.routingTable.interfaceName,
 		}
 		if out, err := sudo2(
 			networkConfig.ipCommand, "route", "show", "table", "main", "default",
 		).Output(); err == nil {
 			if gateway, ok := defaultGatewayForInterface(string(out), networkConfig.routingTable.interfaceName); ok {
-				defaultRouteArgs = []string{"dev", networkConfig.routingTable.interfaceName}
-				if gateway != "" {
-					defaultRouteArgs = append([]string{"via", gateway}, defaultRouteArgs...)
-				}
+				defaultRoute.gateway = gateway
 			}
 		}
-		defaultRouteArgs = append(defaultRouteArgs, "table", tableNumberStr)
-		runAndLog(sudo2(
-			networkConfig.ipCommand,
-			append([]string{"route", "replace", "default"}, defaultRouteArgs...)...,
-		))
+		keepRoute(networkConfig.ipCommand, networkConfig.ipv6, defaultRoute)
 
 		// add a masq for the interface
 		// this is not needed for ipv4 if there is a gateway router applying a masq, but do it anyway

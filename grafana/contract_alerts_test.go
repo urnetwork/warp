@@ -224,3 +224,90 @@ func TestContractMissingCompanionOriginAlertsEvaluate(t *testing.T) {
 		})
 	}
 }
+
+// One api process's insufficient-balance failure counter.
+func insufficientBalanceCounter(instance string) string {
+	return `urnetwork_connect_contract_failures_total{env="main",service="api",block="g1",host="h1",instance="` + instance +
+		`",job="api",cause="insufficient_balance",companion="false"}`
+}
+
+// One api process's exhaustion refusal counter for a payer bucket.
+func exhaustedPayerBucketCounter(bucket string, instance string) string {
+	return `urnetwork_contract_exhausted_payer_refusals_total{env="main",service="api",block="g1",host="h1",instance="` + instance +
+		`",job="api",payer_bucket="` + bucket + `"}`
+}
+
+// The insufficient-balance rule discounts the largest payer bucket's share of
+// the exhaustion refusals, and reads the failures as they are without the
+// bucket counter.
+func TestContractInsufficientBalanceRuleShape(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, "alerting/contract-failures.yml")["contract-failures"]
+	rule := provisionedAlertRuleByUID(t, group, "contract-insufficient-balance-spike")
+	failures := `sum by (env) (rate(urnetwork_connect_contract_failures_total{cause="insufficient_balance"}[5m])) * 60`
+	buckets := `urnetwork_contract_exhausted_payer_refusals_total[5m]`
+	want := failures + ` * on (env) (1 - max by (env) (sum by (env, payer_bucket) (rate(` + buckets + `))) / (sum by (env) (rate(` + buckets + `)) > 0)) or ` + failures
+	if rule.Title != "ContractInsufficientBalanceSpike" || rule.Labels["severity"] != "warn" || rule.For != "5m" || rule.NoDataState != "OK" {
+		t.Errorf("rule = %s %v for=%s noData=%s", rule.Title, rule.Labels, rule.For, rule.NoDataState)
+	}
+	if len(rule.Data) != 2 || rule.Data[0].Model.Expr != want {
+		t.Fatalf("expr = %s, want %s", rule.Data[0].Model.Expr, want)
+	}
+	evaluator := rule.Data[1].Model.Conditions[0].Evaluator
+	if evaluator.Type != "gt" || len(evaluator.Params) != 1 || evaluator.Params[0] != 4000 {
+		t.Errorf("threshold = %s %v, want gt 4000", evaluator.Type, evaluator.Params)
+	}
+	if !strings.Contains(rule.Annotations["summary"], "beyond the largest payer bucket's share exceed 4000/min") {
+		t.Errorf("summary does not say what it compares: %s", rule.Annotations["summary"])
+	}
+}
+
+// The rule on synthetic histories at 1-minute samples, each counter split over
+// two api processes, read at 60 minutes.
+//
+// One payer out of balance beside out-of-data users, as from 2026-12-13: a
+// free provider network's 9,000 refusals a minute fill one bucket and 1,000 a
+// minute spread over ten others, and at the 12-14 peak 10,000 and 1,000. The
+// rule stays quiet; before, it fired at 4,000 a minute. A fleet out of balance
+// spread over the 32 buckets fires, and so does a fleet beside that payer. The
+// background of out-of-data users stays quiet, and a release without the
+// bucket counter fires on the failures alone.
+func TestContractInsufficientBalanceAlertEvaluates(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, "alerting/contract-failures.yml")["contract-failures"]
+	split := func(counter func(instance string) string, segments ...counterSegment) map[string]string {
+		halves := make([]counterSegment, len(segments))
+		for i, segment := range segments {
+			halves[i] = counterSegment{segment.perMinute / 2, segment.minutes}
+		}
+		return map[string]string{
+			counter("a1"): counterSamples(halves...),
+			counter("a2"): counterSamples(halves...),
+		}
+	}
+	// the failures at perMinute, and the refusals of one payer at payerPerMinute
+	// in bucket 07 beside the rest spread evenly over otherBuckets others
+	history := func(perMinute float64, payerPerMinute float64, otherBuckets int) map[string]string {
+		series := split(insufficientBalanceCounter, counterSegment{perMinute, 60})
+		add := func(bucket string, rate float64) {
+			for name, values := range split(func(instance string) string { return exhaustedPayerBucketCounter(bucket, instance) }, counterSegment{rate, 60}) {
+				series[name] = values
+			}
+		}
+		if 0 < payerPerMinute {
+			add("07", payerPerMinute)
+		}
+		for index := range otherBuckets {
+			add(fmt.Sprintf("%02d", 8+index), (perMinute-payerPerMinute)/float64(otherBuckets))
+		}
+		return series
+	}
+	cases := []promtoolAlertCase{
+		{name: "one payer out of balance beside out-of-data users", series: history(10000, 9000, 10), evalTime: "60m"},
+		{name: "that payer at its 12-14 peak", series: history(11000, 10000, 10), evalTime: "60m"},
+		{name: "out-of-data users alone", series: history(1000, 0, 24), evalTime: "60m"},
+		{name: "a fleet out of balance", series: history(8000, 0, 24), evalTime: "60m", fires: true},
+		{name: "a fleet beside one payer", series: history(15000, 9000, 24), evalTime: "60m", fires: true},
+		{name: "a release without the bucket counter", series: split(insufficientBalanceCounter, counterSegment{5000, 60}), evalTime: "60m", fires: true},
+		{name: "a fleet for 4 minutes", series: split(insufficientBalanceCounter, counterSegment{1000, 56}, counterSegment{8000, 4}), evalTime: "60m"},
+	}
+	evaluateAlertRuleWithPromtool(t, provisionedAlertRuleByUID(t, group, "contract-insufficient-balance-spike"), "1m", map[string]string{"env": "main"}, cases)
+}
