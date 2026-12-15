@@ -8,7 +8,7 @@ package main
 //   /loki/...       -> loki, basic auth for service users with the query role
 //   /metrics/job/... -> stats push receiver (see push.go), push role
 //   /metrics, /metrics/... -> 404 (grafana's own process metrics are not
-//                      published; see newFrontMux)
+//                      published; see withoutGrafanaMetrics)
 //   /api/v1/push    -> mimir remote write, push role
 //   /prometheus/... -> mimir query api, query role
 //   /stats          -> public dashboards directory (html, no auth), less
@@ -1977,7 +1977,7 @@ hide_version = true
 ; grafana's own process metrics (/metrics, /metrics/plugins/<id>) are served
 ; to anyone when enabled, and nothing reads them: the services push their
 ; metrics and nothing scrapes grafana. The front also answers 404 there
-; (newFrontMux).
+; (withoutGrafanaMetrics).
 enabled = false
 
 [security]
@@ -2085,27 +2085,42 @@ type frontHandlers struct {
 // file). Every path no route below names goes to grafana, which handles its
 // own auth.
 //
-// The front answers 404 itself for /metrics and every path under it except
-// the authenticated stats push route /metrics/job/ (the longer pattern wins).
-// Grafana serves its own process metrics there, /metrics and
-// /metrics/plugins/<id>, to anyone unless grafana.ini turns them off
-// (renderGrafanaIni [metrics]), and nothing reads them: the services push
-// their metrics and nothing scrapes grafana. Closing the paths here as well
-// keeps them closed if that grafana.ini switch is ever turned back on.
+// Grafana never receives a request for its own process metrics: see
+// withoutGrafanaMetrics. The authenticated stats push route /metrics/job/ is
+// the front's own and is matched before the grafana route.
 func newFrontMux(handlers publishHandlers, front frontHandlers) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/status", front.status)
 	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(handlers.users, maxLokiPushBodyBytes, handlers.lokiProxy))
 	mux.Handle("/loki/", requireRole(handlers.users, "query", handlers.lokiProxy))
-	mux.Handle("/metrics", http.NotFoundHandler())
-	mux.Handle("/metrics/", http.NotFoundHandler())
 	mux.Handle("/metrics/job/", requireRole(handlers.users, "push", handlers.statsPushHandler))
 	mux.Handle("/api/v1/push", authenticatedPushHandler(handlers.users, maxMimirPushBodyBytes, handlers.mimirProxy))
 	mux.Handle("/prometheus/", requireRole(handlers.users, "query", handlers.mimirProxy))
 	mux.Handle("/stats", front.statsHtml)
 	mux.Handle("/stats.json", front.statsJson)
-	mux.Handle("/", withLogsDrilldownDatasourceDefault(front.grafanaProxy))
+	mux.Handle("/", withoutGrafanaMetrics(withLogsDrilldownDatasourceDefault(front.grafanaProxy)))
 	return mux
+}
+
+// withoutGrafanaMetrics answers 404 itself for a request Grafana would read as
+// its own process metrics: /metrics, or any path under /metrics/, which
+// covers /metrics/plugins/<id>. Grafana serves these to anyone unless
+// grafana.ini turns them off (renderGrafanaIni [metrics]), and nothing reads
+// them: the services push their metrics and nothing scrapes grafana. Closing
+// them here as well keeps them closed if that switch is ever turned back on.
+//
+// The check reads the decoded path, as Grafana does. A mux pattern is not
+// enough: the mux keeps an escaped slash inside one path segment, so
+// /metrics%2Fplugins%2F<id> matches no /metrics/ pattern and falls through to
+// the grafana route, and the proxy forwards it escaped, for Grafana to decode.
+func withoutGrafanaMetrics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/metrics/") {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Rejects an empty, hostname, or wildcard service address so a missing host-

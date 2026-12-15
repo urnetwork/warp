@@ -37,6 +37,9 @@ func testFrontMux(reached *string) *http.ServeMux {
 
 // The front answers 404 for Grafana's metrics paths itself, without a
 // credential check, so an anonymous request never reaches Grafana there.
+// Grafana reads the decoded path, so the escaped forms are closed too: the
+// mux keeps an escaped slash inside one segment, which no /metrics/ pattern
+// matches.
 func TestFrontMuxAnswersGrafanaMetricsPathsWithNotFound(t *testing.T) {
 	reached := ""
 	mux := testFrontMux(&reached)
@@ -47,6 +50,12 @@ func TestFrontMuxAnswersGrafanaMetricsPathsWithNotFound(t *testing.T) {
 		"/metrics/plugins/loki",
 		"/metrics/plugins/prometheus",
 		"/metrics/plugins/grafana-example-datasource",
+		"/%6Detrics",
+		"/%6detrics/plugins/loki",
+		"/metrics%2Fplugins%2Floki",
+		"/metrics%2fplugins%2fprometheus",
+		"/metrics%2F",
+		"/metrics%2Fjob%2Fexample",
 	} {
 		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
 			reached = ""
