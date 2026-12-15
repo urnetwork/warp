@@ -7,6 +7,8 @@ package main
 //   /loki/api/v1/push -> loki, basic auth for service users with the push role
 //   /loki/...       -> loki, basic auth for service users with the query role
 //   /metrics/job/... -> stats push receiver (see push.go), push role
+//   /metrics, /metrics/... -> 404 (grafana's own process metrics are not
+//                      published; see newFrontMux)
 //   /api/v1/push    -> mimir remote write, push role
 //   /prometheus/... -> mimir query api, query role
 //   /stats          -> public dashboards directory (html, no auth), less
@@ -1965,6 +1967,19 @@ root_url = https://%s/
 [auth]
 login_cookie_name = __Host-grafana_session
 
+[auth.anonymous]
+; anonymous access stays off (the default); this only keeps grafana's version
+; and commit out of the answers a caller who is not signed in gets
+; (/api/health, the login page's build info)
+hide_version = true
+
+[metrics]
+; grafana's own process metrics (/metrics, /metrics/plugins/<id>) are served
+; to anyone when enabled, and nothing reads them: the services push their
+; metrics and nothing scrapes grafana. The front also answers 404 there
+; (newFrontMux).
+enabled = false
+
 [security]
 admin_user = admin
 admin_password = """%s"""
@@ -2069,11 +2084,21 @@ type frontHandlers struct {
 // publishes on the grafana hostnames (see the route list at the top of this
 // file). Every path no route below names goes to grafana, which handles its
 // own auth.
+//
+// The front answers 404 itself for /metrics and every path under it except
+// the authenticated stats push route /metrics/job/ (the longer pattern wins).
+// Grafana serves its own process metrics there, /metrics and
+// /metrics/plugins/<id>, to anyone unless grafana.ini turns them off
+// (renderGrafanaIni [metrics]), and nothing reads them: the services push
+// their metrics and nothing scrapes grafana. Closing the paths here as well
+// keeps them closed if that grafana.ini switch is ever turned back on.
 func newFrontMux(handlers publishHandlers, front frontHandlers) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("/status", front.status)
 	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(handlers.users, maxLokiPushBodyBytes, handlers.lokiProxy))
 	mux.Handle("/loki/", requireRole(handlers.users, "query", handlers.lokiProxy))
+	mux.Handle("/metrics", http.NotFoundHandler())
+	mux.Handle("/metrics/", http.NotFoundHandler())
 	mux.Handle("/metrics/job/", requireRole(handlers.users, "push", handlers.statsPushHandler))
 	mux.Handle("/api/v1/push", authenticatedPushHandler(handlers.users, maxMimirPushBodyBytes, handlers.mimirProxy))
 	mux.Handle("/prometheus/", requireRole(handlers.users, "query", handlers.mimirProxy))
