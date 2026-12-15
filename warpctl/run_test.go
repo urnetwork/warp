@@ -177,7 +177,7 @@ default via 198.51.100.65 dev ens1np0 proto static metric 100
 default via fe80::200:5eff:fe00:5324 dev ens1np0 proto ra metric 1024 pref medium
 `)
 		}
-		if strings.Contains(command, " rule list") {
+		if strings.Contains(command, " rule list") || strings.HasSuffix(command, " route show table 100") {
 			return exec.Command("printf", "%s", "")
 		}
 		return exec.Command("sudo", commandArgs...)
@@ -285,7 +285,7 @@ func TestNonTransparentLbRestoresPolicyRoutingAfterCarrierCycle(t *testing.T) {
 		case "ip -6 route show table main default":
 			return exec.Command("printf", "%s", "default via fe80::200:5eff:fe00:5326 dev ens3 metric 1024\n")
 		}
-		if strings.Contains(command, " rule list") {
+		if strings.Contains(command, " rule list") || strings.HasSuffix(command, " route show table 100") {
 			// Empty listings model the routes and rules removed during the
 			// carrier cycle.
 			return exec.Command("printf", "%s", "")
@@ -393,7 +393,7 @@ func TestTransparentLbDiscoversIpv6AfterNetworkOnline(t *testing.T) {
 		case "ip -6 route show table main default":
 			return exec.Command("printf", "%s", "default via fe80::200:5eff:fe00:5325 dev ens1np0 metric 1024\n")
 		}
-		if strings.Contains(command, " rule list") {
+		if strings.Contains(command, " rule list") || strings.HasSuffix(command, " route show table 100") {
 			return exec.Command("printf", "%s", "")
 		}
 		return exec.Command("sudo", commandArgs...)
