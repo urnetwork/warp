@@ -7,12 +7,14 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"regexp"
 	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"text/template"
 
 	"github.com/coreos/go-semver/semver"
@@ -296,11 +298,25 @@ func outAndLogOutput(cmd *exec.Cmd, logOutput bool) ([]byte, error) {
 	}
 }
 
-func sudo(name string, args ...string) *exec.Cmd {
+// A command that needs root, for the effective user euid: the command itself
+// when euid is root, and the command under sudo otherwise. The warp units on
+// the hosts have no User=, so they run as root, and there sudo only added a
+// process, a PAM session and auth and syslog lines to every command: every
+// 5 s in every unit (docker ps) and every 30 s in every lb unit (ip,
+// iptables). The lb_alt split writer (lbalt_split.go) and
+// conntrackCommandForEuid decide the same way.
+func privilegedCommandForEuid(euid int, name []string, args ...string) *exec.Cmd {
 	flatArgs := []string{}
-	flatArgs = append(flatArgs, name)
+	flatArgs = append(flatArgs, name...)
 	flatArgs = append(flatArgs, args...)
+	if euid == 0 {
+		return exec.Command(flatArgs[0], flatArgs[1:]...)
+	}
 	return exec.Command("sudo", flatArgs...)
+}
+
+func sudo(name string, args ...string) *exec.Cmd {
+	return privilegedCommandForEuid(os.Geteuid(), []string{name}, args...)
 }
 
 var sudo2Func func(name []string, args ...string) *exec.Cmd
@@ -309,23 +325,42 @@ func sudo2(name []string, args ...string) *exec.Cmd {
 	if sudo2Func != nil {
 		return sudo2Func(name, args...)
 	}
-	flatArgs := []string{}
-	flatArgs = append(flatArgs, name...)
-	flatArgs = append(flatArgs, args...)
-	return exec.Command("sudo", flatArgs...)
+	return privilegedCommandForEuid(os.Geteuid(), name, args...)
 }
 
 func docker(name string, args ...string) *exec.Cmd {
+	return dockerCommandForEuid(runtime.GOOS, os.Geteuid(), name, args...)
+}
+
+// The docker client on goos for the effective user euid: as root on linux
+// (privilegedCommandForEuid), and as the user elsewhere. A client that runs
+// as root without sudo gets root's home in HOME, as sudo gave it: the client
+// reads its registry credentials from $HOME/.docker, which on the hosts is
+// /root/.docker, while `service run` points warpctl's own HOME at the vault.
+func dockerCommandForEuid(goos string, euid int, name string, args ...string) *exec.Cmd {
 	flatArgs := []string{}
 	flatArgs = append(flatArgs, name)
 	flatArgs = append(flatArgs, args...)
-	switch runtime.GOOS {
+	switch goos {
 	case "linux":
-		return sudo("docker", flatArgs...)
+		cmd := privilegedCommandForEuid(euid, []string{"docker"}, flatArgs...)
+		if euid == 0 {
+			// the last of duplicate keys wins
+			cmd.Env = append(os.Environ(), "HOME="+rootHomeDir())
+		}
+		return cmd
 	default:
 		return exec.Command("docker", flatArgs...)
 	}
 }
+
+// Root's home from the user database; /root when it has none.
+var rootHomeDir = sync.OnceValue(func() string {
+	if root, err := user.LookupId("0"); err == nil && root.HomeDir != "" {
+		return root.HomeDir
+	}
+	return "/root"
+})
 
 func collapsePorts(ports []int) string {
 	parts := []string{}
