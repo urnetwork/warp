@@ -1980,6 +1980,13 @@ hide_version = true
 ; (withoutGrafanaMetrics).
 enabled = false
 
+[snapshots]
+; a snapshot is stored only in this grafana's own database, never published
+; to an outside snapshot server (external_enabled defaults to true, which
+; offers "publish to snapshots.raintank.io"). Local snapshots keep grafana's
+; defaults.
+external_enabled = false
+
 [security]
 admin_user = admin
 admin_password = """%s"""
