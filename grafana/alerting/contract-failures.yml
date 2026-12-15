@@ -8,6 +8,17 @@ groups:
     folder: urnetwork alerts
     interval: 1m
     rules:
+      # Insufficient-balance failures count refusals, not payers, and one
+      # payer's clients can make thousands a minute: from 2026-12-13 one free
+      # provider network whose own open contracts held its whole daily grant
+      # drew up to about 11,000 a minute at the api, and this rule read it as
+      # a fleet problem. Exhaustion refusals are also counted by a fixed hash
+      # bucket of their payer (server urnetwork_contract_exhausted_payer_refusals_total,
+      # 32 buckets): out-of-data users spread over the buckets, one payer
+      # fills one. The rule discounts the largest bucket's share, so it fires
+      # on what the other 31 buckets' payers make. Without the bucket counter
+      # (a release before it, or no exhaustion refusals in the window) it
+      # reads the failures as before.
       - uid: contract-insufficient-balance-spike
         title: ContractInsufficientBalanceSpike
         condition: B
@@ -19,7 +30,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: sum by (env, companion) (rate(urnetwork_connect_contract_failures_total{cause="insufficient_balance"}[5m])) * 60
+              expr: sum by (env) (rate(urnetwork_connect_contract_failures_total{cause="insufficient_balance"}[5m])) * 60 * on (env) (1 - max by (env) (sum by (env, payer_bucket) (rate(urnetwork_contract_exhausted_payer_refusals_total[5m]))) / (sum by (env) (rate(urnetwork_contract_exhausted_payer_refusals_total[5m])) > 0)) or sum by (env) (rate(urnetwork_connect_contract_failures_total{cause="insufficient_balance"}[5m])) * 60
               instant: true
               range: false
               intervalMs: 1000
@@ -60,7 +71,7 @@ groups:
         labels:
           severity: warn
         annotations:
-          summary: Contract insufficient-balance failures in {{ $labels.env }} companion={{ $labels.companion }} exceed 4000/min ({{ $values.A }}).
+          summary: Contract insufficient-balance failures in {{ $labels.env }} beyond the largest payer bucket's share exceed 4000/min ({{ $values.A }}); one payer's refusals alone do not fire this (signals dashboard, exhaustion refusals by payer bucket).
         isPaused: false
       # Missing companion-origin failures come in two partitions with their
       # own baselines, so each has its rule. Measured as evaluated (the

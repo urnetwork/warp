@@ -1473,6 +1473,13 @@ func serviceRun(opts docopt.Opts) {
 		panic(err)
 	}
 
+	// the run loop lists its block's containers through the engine
+	// (docker_engine.go), with docker ps when the engine is not reachable
+	engine, err := newDockerEngine()
+	if err != nil {
+		Err.Printf("Run loop lists containers with docker ps: %s\n", err)
+	}
+
 	// FIXME add ctx
 	runWorker := &RunWorker{
 		warpState:             state,
@@ -1515,6 +1522,8 @@ func serviceRun(opts docopt.Opts) {
 		lbAltPortHashSources:  lbAltPortHashSources,
 		lbAltSettings:         defaultLbAltWorkerSettings(),
 		lbAltOps:              defaultLbAltWorkerOps(),
+		pollSettings:          defaultRunPollSettings(),
+		dockerEngine:          engine,
 	}
 	runWorker.Run()
 }
