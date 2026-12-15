@@ -24,6 +24,12 @@
 # lists; the telemetry rule warns about a listed interface that no longer
 # reports.
 #
+# crisp and fireside (eno1np0) are not watched: they are retiring as proxy
+# hosts (2026-12-15). their names move to edge-3 and edge-7 by weighted dns,
+# and their proxy blocks stop once their clients are gone, so their receive
+# rate falls to scan noise by design and their uplink no longer carries the
+# data path. edge_lb_uplink_alerts_test.go keeps them out of both lists.
+#
 # levels from Mimir, 2026-12-07 06:00Z to 12-14 06:40Z at 1-minute steps,
 # outside the outage: the lb interfaces ran 2.5k to 347k packets a second
 # (the lightest, edge-0's eno2np1 and eno3np2 and edge-1's eno3 and eno4,
@@ -88,12 +94,6 @@ groups:
                 or (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device=~"eno2np1|eno3np2"}[1m])
                 / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device=~"eno2np1|eno3np2"}[1m]) > 1000)[1h:1m])
                 or rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device=~"eno2np1|eno3np2"}[6h]) > 1000))
-                or (rate(node_network_receive_packets_total{env="main",job="node",host="crisp",device=~"eno1np0"}[1m])
-                / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="crisp",device=~"eno1np0"}[1m]) > 1000)[1h:1m])
-                or rate(node_network_receive_packets_total{env="main",job="node",host="crisp",device=~"eno1np0"}[6h]) > 1000))
-                or (rate(node_network_receive_packets_total{env="main",job="node",host="fireside",device=~"eno1np0"}[1m])
-                / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="fireside",device=~"eno1np0"}[1m]) > 1000)[1h:1m])
-                or rate(node_network_receive_packets_total{env="main",job="node",host="fireside",device=~"eno1np0"}[6h]) > 1000))
               instant: true
               range: false
               intervalMs: 1000
@@ -150,8 +150,6 @@ groups:
                 or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-4",device="eno4np3"})
                 or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device="eno2np1"})
                 or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device="eno3np2"})
-                or absent(node_network_receive_packets_total{env="main",job="node",host="crisp",device="eno1np0"})
-                or absent(node_network_receive_packets_total{env="main",job="node",host="fireside",device="eno1np0"})
               instant: true
               range: false
               intervalMs: 1000
