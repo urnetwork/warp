@@ -31,6 +31,8 @@ var edgeLbInterfaces = []struct {
 	{"by-us-fmt-5-edge-3", []string{"eno1np0", "eno2np1"}},
 	{"by-us-fmt-5-edge-4", []string{"eno3np2", "eno4np3"}},
 	{"by-us-fmt-5-edge-7", []string{"eno2np1", "eno3np2"}},
+	// on by-us-fmt-5-a eth7 and eth8, names pinned by MAC (2026-12-16)
+	{"by-us-fmt-5-edge-8", []string{"eno2", "eno3"}},
 }
 
 // One interface's receive counter as Fluent Bit ships it.
