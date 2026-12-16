@@ -119,6 +119,14 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/theodorsm/covert-dtls v1.5.1 h1:qTp59YIwGpY4eDJbR237R1MAahWLZNryDNknFRGR0FU=
 github.com/theodorsm/covert-dtls v1.5.1/go.mod h1:MTb9IO4aqSxrcrh569UGO4PlC1Yel37M440z+gcm13E=
+github.com/urnetwork/connect/v2026 v2026.12.16-1126618010 h1:VJ5SIljZMFdDBV2amNXYOXw5VqIoLFAEqnhl/ip3OHY=
+github.com/urnetwork/connect/v2026 v2026.12.16-1126618010/go.mod h1:pcoHc+i8riBB072RJJ6YBj2z7HDBW5B3u6z8KhQdWf0=
+github.com/urnetwork/glog/v2026 v2026.12.16-1126618010 h1:GoM8LQKiwlm1PjsYoMWfbSHPlNj2zhZAPS7HgiNXXI0=
+github.com/urnetwork/glog/v2026 v2026.12.16-1126618010/go.mod h1:DLFDf7e2l9WPj7ER5HgqiQOH8j50NrUN2GVUaCGJd+w=
+github.com/urnetwork/gvisor v0.0.0-20261206164923-0e19706f06fb h1:bFCe4nNk68dNx18WlRQQ+QzT7zIbPoMSJYbXPg4/0d0=
+github.com/urnetwork/gvisor v0.0.0-20261206164923-0e19706f06fb/go.mod h1:kqMsvRGFMA/cjJMpP5Rrq4ZeVgfhRyoGVrTgCnegIM8=
+github.com/urnetwork/quic-go/v2026 v2026.12.16-1126618010 h1:P3GwwXGS/s9Vy37PP2M8jrITu+r58nirev7IOvzWgFo=
+github.com/urnetwork/quic-go/v2026 v2026.12.16-1126618010/go.mod h1:TcuXLQEtJAP3Mpi3JbJ577dhVHIJ6FU6iygJI7idnTE=
 github.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
 github.com/wlynxg/anet v0.0.5/go.mod h1:eay5PRQr7fIVAMbTbchTnO9gG65Hg/uYGdc7mguHxoA=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
