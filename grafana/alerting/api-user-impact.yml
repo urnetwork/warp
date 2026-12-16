@@ -21,7 +21,9 @@
 # the api series are the router's own (server router/metrics.go), pushed by
 # each api process with env/service/block/host/instance labels (server
 # grafana.go); the connect series is each connect process's
-# connected_clients gauge (server connect/transport.go). alert exprs carry
+# connected_clients gauge (server connect/transport.go), and the hosted
+# proxy's is each proxy process's window_clients gauge (server
+# proxy/window_client_metrics.go). alert exprs carry
 # no env filter, as in redis-cluster.yml, so each env is judged by itself.
 #
 # the group evaluates every 30 seconds, so a page goes out about a minute
@@ -147,9 +149,29 @@ groups:
           description: "Look first at the api's requests in flight by route and its mean request time (ApiSlowRequests), then PgBouncer's waiting clients, Redis dials failing in the api and connect logs (failed to dial after 1 attempts), and TCP retransmission timeouts on the Redis hosts (CacheHostTcpTimeouts; LAN loss)."
         isPaused: false
 
-      # connected clients across all of connect fell by more than a tenth
-      # from their highest level of the last 5 minutes, and stayed down for a
-      # minute. each block's processes are counted by the larger of them
+      # user sessions across all of connect fell by more than a tenth from
+      # their highest level of the last 5 minutes, and stayed down for a
+      # minute. a user session is a connected client that is not one of the
+      # hosted proxy's window clients: connect's count less the window
+      # clients the proxy's processes hold, each an h1 session into connect.
+      # those were more than half of connect's sessions in 2026-12, and they
+      # swing by tens of thousands within minutes as hosted-proxy demand
+      # builds and closes devices. on 2026-12-15 at 20:56Z and on 2026-12-16
+      # at 08:08Z and 21:42Z such a wave took connect's total 10-12% below
+      # its 5-minute high while the user sessions stayed within 2% of theirs,
+      # and the rule paged for the total; the owner's answer (2026-12-16) was
+      # to leave the proxy's sessions out. from 2026-12-15 18:00Z to
+      # 2026-12-16 22:30Z the user sessions' fall stayed under 6% (the
+      # proxy counts a window client a little before or after connect counts
+      # its session), and under 8% through the proxy's last roll (2026-12-15
+      # 02:40-07:50Z, seven blocks at a time), which took the total 11-13%
+      # down. the proxy's blocks are counted as connect's are, by the larger
+      # of a block's processes (below), so a proxy process that exits is not
+      # counted twice. without proxy series there is no user count, and the
+      # rule stays quiet (noDataState OK).
+      #
+      # the 2026-11 levels below are of connect's total. each block's
+      # processes are counted by the larger of them
       # (max by host and block), not summed: a roll's old container drains
       # while the new one fills, and a process that exits leaves its last
       # value in queries for 5 minutes while its clients reconnect to
@@ -179,8 +201,10 @@ groups:
             model:
               editorMode: code
               expr: >-
-                1 - sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))
-                / max_over_time(sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))[5m:30s])
+                1 - (sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))
+                - sum by (env) (max by (env, host, block, window, ip, protocol) (urnetwork_proxy_window_clients{job="proxy"})))
+                / max_over_time((sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))
+                - sum by (env) (max by (env, host, block, window, ip, protocol) (urnetwork_proxy_window_clients{job="proxy"})))[5m:30s])
               instant: true
               range: false
               intervalMs: 1000
@@ -206,8 +230,8 @@ groups:
         for: 1m
         labels: {service: connect, severity: page}
         annotations:
-          summary: "Connected clients in {{ $labels.env }} fell more than 10% below their 5-minute high and stayed down for a minute (fall {{ $values.A }})."
-          description: "Look first at connected clients by host and block (urnetwork_connect_connected_clients): a fall spread over every host is the clients' path or the api (ApiSlowRequests, ApiUnansweredRequests); one host is an address or that host. Then stop any roll or network change that moves clients."
+          summary: "User sessions in {{ $labels.env }} (connected clients less the hosted proxy's window clients) fell more than 10% below their 5-minute high and stayed down for a minute (fall {{ $values.A }})."
+          description: "Look first at connected clients by host and block (urnetwork_connect_connected_clients) against the hosted proxy's window clients (urnetwork_proxy_window_clients): a fall spread over every host is the clients' path or the api (ApiSlowRequests, ApiUnansweredRequests); one host is an address or that host. Then stop any roll or network change that moves clients."
         isPaused: false
 
       # one connect host lost clients worth more than a tenth of all
