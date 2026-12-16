@@ -358,6 +358,12 @@ func (self *RouterLogin) GetLevel() string {
 type RouterPublicKey struct {
 	Type string `yaml:"type"`
 	Key  string `yaml:"key"`
+	// Options are authorized_keys options the router writes before the key,
+	// comma separated, e.g. restrict for a key that only reads the
+	// configuration. EdgeOS refuses a double quote, a single quote or a
+	// newline in any value, so only bare options can be set; options with a
+	// quoted value (command="...", from="...") cannot.
+	Options string `yaml:"options,omitempty"`
 }
 
 // DefaultRouterNameServers are the resolvers a router uses when the config

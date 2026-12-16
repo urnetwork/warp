@@ -559,6 +559,63 @@ func vyosRuleSummary(chain *vyos.Node) []string {
 	return summary
 }
 
+// A second key on a router's admin login with bare authorized_keys options
+// (restrict: a key that only reads the configuration) renders its options
+// leaf in device order; keys without options render none.
+func TestVyosRouterPublicKeyOptions(t *testing.T) {
+	fleetKey := "                    fleet-2025.7.28:\n                        type: ecdsa-sha2-nistp521\n                        key: AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAEtest\n"
+	generator := newVyosTestGeneratorWith(t, func(servicesYaml string) string {
+		if !strings.Contains(servicesYaml, "    r-us-tst-5-8:\n        management_ipv4") {
+			t.Fatal("fixture lacks r-us-tst-5-8")
+		}
+		at := strings.Index(servicesYaml, "    r-us-tst-5-8:\n        management_ipv4")
+		keyAt := strings.Index(servicesYaml[at:], fleetKey)
+		if keyAt < 0 {
+			t.Fatal("fixture lacks r-us-tst-5-8's fleet key")
+		}
+		keyAt += at + len(fleetKey)
+		return servicesYaml[:keyAt] + "                    archive-reader:\n                        type: ecdsa-sha2-nistp521\n                        key: AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAFreader\n                        options: restrict\n" + servicesYaml[keyAt:]
+	})
+	configs, err := generator.GenerateAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := configs["r-us-tst-5-8"].Root
+	keys := []string{"system", "login", "user", "ubnt", "authentication", "public-keys"}
+	if got := root.LeafValues(append(keys, "archive-reader", "options")...); !reflect.DeepEqual(got, []string{"restrict"}) {
+		t.Fatalf("archive-reader options = %v", got)
+	}
+	if got := root.LeafValues(append(keys, "archive-reader", "type")...); !reflect.DeepEqual(got, []string{"ecdsa-sha2-nistp521"}) {
+		t.Fatalf("archive-reader type = %v", got)
+	}
+	for router, config := range configs {
+		if config.Root.HasLeaf(append(keys, "fleet-2025.7.28", "options")...) {
+			t.Errorf("%s: the fleet key has an options leaf", router)
+		}
+		if router != "r-us-tst-5-8" && config.Root.Lookup(append(keys, "archive-reader")...) != nil {
+			t.Errorf("%s: has the archive-reader key", router)
+		}
+	}
+	rendered := configs["r-us-tst-5-8"].String()
+	if !strings.Contains(rendered, "                public-keys archive-reader {\n                    key AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAFreader\n                    options restrict\n                    type ecdsa-sha2-nistp521\n                }\n") {
+		t.Fatalf("archive-reader block not rendered in device order:\n%s", rendered)
+	}
+	parsed, err := vyos.Parse(rendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.String() != rendered {
+		t.Fatal("rendered config is not in device order")
+	}
+	migration, err := vyos.Migrate(parsed.Root, configs["r-us-tst-5-8"].Root, vyos.MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !migration.Empty() {
+		t.Fatalf("self migration has %d commands", len(migration.Commands()))
+	}
+}
+
 // The golden files are the complete generated config.boot of both routers.
 // Set WARP_UPDATE_GOLDEN=1 to rewrite them after an intentional change.
 func TestVyosGoldenConfigs(t *testing.T) {
