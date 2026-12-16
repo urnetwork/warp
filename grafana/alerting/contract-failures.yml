@@ -211,3 +211,67 @@ groups:
         annotations:
           summary: Missing companion-origin contract failures in {{ $labels.env }} {{ $labels.job }} companion=true are {{ $values.A }}% of its create_contract frames, over 10% and 6000/min.
         isPaused: false
+      # A client asked for a contract to its own client id. The server
+      # refuses it as Invalid before the request id is claimed or anything
+      # is read, and counts it under the rejection cause self_pair (server
+      # controller/connect_controller.go, 2026-12-16). Before that refusal
+      # such a contract was created, and no close of its one client could
+      # settle it: on 2026-12-15 two test harnesses made two, and the close
+      # sweep failed on them every pass until each contract's deadline.
+      # Apps, the sdk and the hosted proxies never ask for their own client
+      # (connect main 3e067f99), so any refusal here is a client build or a
+      # harness that still does; one refusal is enough to look. The api
+      # materializes the counter at zero for every cause, so a missing
+      # series is a release before the refusal, not a quiet one.
+      - uid: contract-self-pair-requests
+        title: ContractSelfPairRequests
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: sum by (env, job) (increase(urnetwork_connect_contract_rejections_total{cause="self_pair"}[1h]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - B
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $labels.job }} in {{ $labels.env }} refused {{ $values.A }} create-contract requests in the last hour that asked for a contract to their own client (cause self_pair, answered Invalid). Apps never do this: find the client build or test harness that does. Nothing is created for a refused request, so the database holds no trace of it."
+        isPaused: false

@@ -311,3 +311,72 @@ func TestContractInsufficientBalanceAlertEvaluates(t *testing.T) {
 	}
 	evaluateAlertRuleWithPromtool(t, provisionedAlertRuleByUID(t, group, "contract-insufficient-balance-spike"), "1m", map[string]string{"env": "main"}, cases)
 }
+
+// One process's create-contract rejection counter for a cause, as the api
+// and connect publish it: materialized at zero for every cause.
+func contractRejectionCounter(job string, instance string, cause string) string {
+	return `urnetwork_connect_contract_rejections_total{env="main",service="` + job + `",block="g1",host="h1",instance="` + instance +
+		`",job="` + job + `",ingress="internal",cause="` + cause + `",companion="false"}`
+}
+
+// A request for a contract to the requesting client is refused as Invalid
+// and counted under cause self_pair (server, 2026-12-16). Before that, two
+// such contracts from test harnesses could not settle (2026-12-15). Apps
+// never make one, so the rule warns at the first refusal in an hour, for
+// each env and job, at once.
+func TestContractSelfPairRuleShape(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, "alerting/contract-failures.yml")["contract-failures"]
+	rule := provisionedAlertRuleByUID(t, group, "contract-self-pair-requests")
+	want := `sum by (env, job) (increase(urnetwork_connect_contract_rejections_total{cause="self_pair"}[1h]))`
+	if rule.Title != "ContractSelfPairRequests" || rule.Labels["severity"] != "warn" || rule.For != "0s" ||
+		rule.NoDataState != "OK" || rule.ExecErrState != "Error" {
+		t.Errorf("rule = %s %v for=%s noData=%s execErr=%s", rule.Title, rule.Labels, rule.For, rule.NoDataState, rule.ExecErrState)
+	}
+	if len(rule.Data) != 2 || rule.Data[0].DatasourceUID != "warp-mimir" || rule.Data[0].Model.Expr != want ||
+		rule.Data[0].RelativeTimeRange.From != 3600 || len(rule.Data[1].Model.Conditions) != 1 {
+		t.Fatalf("data = %+v, want the expr %s over an hour and one threshold", rule.Data, want)
+	}
+	evaluator := rule.Data[1].Model.Conditions[0].Evaluator
+	if evaluator.Type != "gt" || len(evaluator.Params) != 1 || evaluator.Params[0] != 0 {
+		t.Errorf("threshold = %s %v, want gt 0", evaluator.Type, evaluator.Params)
+	}
+	for _, says := range []string{"{{ $labels.job }}", "{{ $labels.env }}", "{{ $values.A }}", "cause self_pair", "test harness"} {
+		if !strings.Contains(rule.Annotations["summary"], says) {
+			t.Errorf("summary does not say %q: %s", says, rule.Annotations["summary"])
+		}
+	}
+}
+
+// The rule on synthetic histories at 1-minute samples, read at 90 minutes:
+// the materialized zero stays quiet, and so do other causes and a refusal
+// more than an hour old; one refusal within the hour fires for its job, and
+// refusals in two jobs fire one alert each.
+func TestContractSelfPairAlertEvaluates(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, "alerting/contract-failures.yml")["contract-failures"]
+	zero := "0x90"
+	cases := []promtoolAlertCase{
+		{name: "the materialized zero", series: map[string]string{
+			contractRejectionCounter("connect", "c1", "self_pair"): zero,
+			contractRejectionCounter("api", "a1", "self_pair"):     zero,
+		}, evalTime: "90m"},
+		{name: "other causes rising", series: map[string]string{
+			contractRejectionCounter("connect", "c1", "self_pair"):            zero,
+			contractRejectionCounter("connect", "c1", "insufficient_balance"): "0+50x90",
+		}, evalTime: "90m"},
+		{name: "one refusal 70 minutes ago", series: map[string]string{
+			contractRejectionCounter("connect", "c1", "self_pair"): "0x19 1x70",
+		}, evalTime: "90m"},
+		{name: "one refusal 30 minutes ago", series: map[string]string{
+			contractRejectionCounter("connect", "c1", "self_pair"): "0x59 1x30",
+			contractRejectionCounter("connect", "c2", "self_pair"): zero,
+		}, evalTime: "90m", fires: true},
+		{name: "refusals in two jobs", series: map[string]string{
+			contractRejectionCounter("connect", "c1", "self_pair"): "0x59 1x30",
+			contractRejectionCounter("api", "a1", "self_pair"):     "0x79 3x10",
+		}, evalTime: "90m", alerts: []map[string]string{
+			{"env": "main", "job": "api"},
+			{"env": "main", "job": "connect"},
+		}},
+	}
+	evaluateAlertRuleWithPromtool(t, provisionedAlertRuleByUID(t, group, "contract-self-pair-requests"), "1m", map[string]string{"env": "main", "job": "connect"}, cases)
+}
