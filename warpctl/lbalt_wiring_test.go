@@ -274,8 +274,8 @@ func TestLbAltWiringStartsAGenerationWithItsRouteFile(t *testing.T) {
 		t.Fatalf("route file listens on %+v", listen)
 	}
 	// warpctl's constant is the one source of the whodis tlds (§7)
-	if !slices.Equal(table.Front.WhodisTlds, []string{lbAltDefaultWhodisTld}) {
-		t.Fatalf("route file whodis tlds %v, want %s", table.Front.WhodisTlds, lbAltDefaultWhodisTld)
+	if !slices.Equal(table.Front.WhodisTlds, lbAltDefaultWhodisTlds) {
+		t.Fatalf("route file whodis tlds %v, want %v", table.Front.WhodisTlds, lbAltDefaultWhodisTlds)
 	}
 	wantMount := fmt.Sprintf("type=bind,source=%s,target=/srv/warp/lbalt/route.json,readonly", hostPath)
 	if !slices.Contains(lbAltDockerRunValues(runArgs, "--mount"), wantMount) {
