@@ -284,6 +284,19 @@ func TestLoadServicesConfigAcceptsRouters(t *testing.T) {
 	}
 }
 
+// A router key can carry bare authorized_keys options, such as restrict for
+// a key that only reads the configuration; the router writes them before the
+// key.
+func TestLoadServicesConfigAcceptsRouterKeyOptions(t *testing.T) {
+	servicesConfig, err := loadInlineServicesConfig(t, strings.Replace(routerFixtureHead+routerFixtureVersions, "                        key: AAAA\n", "                        key: AAAA\n                        options: restrict,no-X11-forwarding\n", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := servicesConfig.Routers["r-us-tst-5-8"].Login["ubnt"].PublicKeys["fleet"].Options; got != "restrict,no-X11-forwarding" {
+		t.Fatalf("options = %q", got)
+	}
+}
+
 func TestLoadServicesConfigRejectsBadRouters(t *testing.T) {
 	cases := map[string]struct {
 		mutate func(string) string
@@ -446,6 +459,24 @@ func TestLoadServicesConfigRejectsBadRouters(t *testing.T) {
 				return strings.Replace(s, "                encrypted_password: \"$5$x$y\"\n", "", 1)
 			},
 			"encrypted_password",
+		},
+		"key options with a quoted value": {
+			func(s string) string {
+				return strings.Replace(s, "                        key: AAAA\n", "                        key: AAAA\n                        options: 'restrict,command=\"cat /config/config.boot\"'\n", 1)
+			},
+			"options",
+		},
+		"key options with a space": {
+			func(s string) string {
+				return strings.Replace(s, "                        key: AAAA\n", "                        key: AAAA\n                        options: \"restrict, no-pty\"\n", 1)
+			},
+			"options",
+		},
+		"key options with an empty option": {
+			func(s string) string {
+				return strings.Replace(s, "                        key: AAAA\n", "                        key: AAAA\n                        options: restrict,,no-pty\n", 1)
+			},
+			"options",
 		},
 		"key without type": {
 			func(s string) string { return strings.Replace(s, "                        type: ssh-ed25519\n", "", 1) },

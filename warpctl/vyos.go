@@ -1520,6 +1520,9 @@ func vyosSystem(root *vyos.Node, router string, routerConfig *services.RouterCon
 		for _, keyName := range keyNames {
 			publicKey := authentication.Tag("public-keys", keyName)
 			publicKey.SetLeaf("key", login.PublicKeys[keyName].Key)
+			if options := login.PublicKeys[keyName].Options; options != "" {
+				publicKey.SetLeaf("options", options)
+			}
 			publicKey.SetLeaf("type", login.PublicKeys[keyName].Type)
 		}
 		user.SetLeaf("level", login.GetLevel())
