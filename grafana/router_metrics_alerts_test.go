@@ -102,6 +102,13 @@ func TestRouterMetricsAlertsShape(t *testing.T) {
 		}
 	}
 
+	// busy is the share of a core's time not idle, so a window the push covers
+	// in part reads the same as a full one
+	hot := provisionedAlertRuleByUID(t, group, "router-core-hot").Data[0].Model.Expr
+	if !strings.Contains(hot, `sum by (router, cpu) (rate(urnetwork_router_cpu_seconds_total{env="main",job="router",mode="idle"}[3m])) / sum by (router, cpu) (rate(urnetwork_router_cpu_seconds_total{env="main",job="router"}[3m]))`) {
+		t.Errorf("router-core-hot is not 1 - the idle share of every mode's time: %s", hot)
+	}
+
 	// the missing rule expects every router, and only those
 	missing := provisionedAlertRuleByUID(t, group, "router-metrics-missing").Data[0].Model.Expr
 	listed := regexp.MustCompile(`router="([^"]+)"`).FindAllStringSubmatch(missing, -1)
@@ -121,9 +128,12 @@ func TestRouterMetricsAlertsEvaluate(t *testing.T) {
 	group := groups["router-metrics"]
 	busy, other := "by-us-fmt-5-8", "by-us-fmt-5-2"
 
-	// idle seconds of one core, a minute at a time
+	// one core's idle and softirq seconds, a minute at a time
 	idle := func(router string, cpu string) string {
 		return routerSeries("urnetwork_router_cpu_seconds_total", router, fmt.Sprintf(`cpu="%s",mode="idle"`, cpu))
+	}
+	softirq := func(router string, cpu string) string {
+		return routerSeries("urnetwork_router_cpu_seconds_total", router, fmt.Sprintf(`cpu="%s",mode="softirq"`, cpu))
 	}
 	packets := func(router string, iface string) string {
 		return routerSeries("urnetwork_router_network_receive_packets_total", router, fmt.Sprintf(`iface="%s"`, iface))
@@ -172,12 +182,25 @@ func TestRouterMetricsAlertsEvaluate(t *testing.T) {
 			labels: map[string]string{"router": busy, "cpu": "15"},
 			cases: []promtoolAlertCase{
 				// cpu15 at 58%, cpu13 at 25% (5-8 after the 12-16 fix)
-				{name: "busy but under", series: map[string]string{idle(busy, "15"): "0+25.2x40", idle(busy, "13"): "0+45x40"}, evalTime: "40m"},
-				{name: "90% for 15 minutes", series: map[string]string{idle(busy, "15"): "0+60x25 1506+6x14", idle(busy, "13"): "0+45x40"}, evalTime: "40m", fires: true},
-				{name: "90% for 8 minutes", series: map[string]string{idle(busy, "15"): "0+60x32 1926+6x7"}, evalTime: "40m"},
-				{name: "84% for 40 minutes", series: map[string]string{idle(busy, "15"): "0+9.6x40"}, evalTime: "40m"},
-				// a reboot resets the counter: one flat minute, not 10
-				{name: "a reboot", series: map[string]string{idle(busy, "15"): "0+60x20 0+60x19"}, evalTime: "40m"},
+				{name: "busy but under", series: map[string]string{
+					idle(busy, "15"): "0+25.2x40", softirq(busy, "15"): "0+34.8x40",
+					idle(busy, "13"): "0+45x40", softirq(busy, "13"): "0+15x40",
+				}, evalTime: "40m"},
+				{name: "90% for 15 minutes", series: map[string]string{
+					idle(busy, "15"): "0+60x25 1506+6x14", softirq(busy, "15"): "0x25 54+54x14",
+					idle(busy, "13"): "0+45x40", softirq(busy, "13"): "0+15x40",
+				}, evalTime: "40m", fires: true},
+				{name: "90% for 8 minutes", series: map[string]string{idle(busy, "15"): "0+60x32 1926+6x7", softirq(busy, "15"): "0x32 54+54x7"}, evalTime: "40m"},
+				{name: "84% for 40 minutes", series: map[string]string{idle(busy, "15"): "0+9.6x40", softirq(busy, "15"): "0+50.4x40"}, evalTime: "40m"},
+				// a reboot resets the counters: no 10 minutes of it
+				{name: "a reboot", series: map[string]string{idle(busy, "15"): "0+51x20 0+51x19", softirq(busy, "15"): "0+9x20 0+9x19"}, evalTime: "40m"},
+				// a 15% core whose series starts at 20m, then loses every other
+				// push: the windows its pushes cover in part read 0.15 busy as
+				// a share of every mode's time
+				{name: "a new series, then every other push lost", series: map[string]string{
+					idle(busy, "15"):    "_x20 0+51x2 _ 204 _ 306 _ 408 _ 510 _ 612 _ 714 _ 816 _ 918 _ 1020",
+					softirq(busy, "15"): "_x20 0+9x2 _ 36 _ 54 _ 72 _ 90 _ 108 _ 126 _ 144 _ 162 _ 180",
+				}, evalTime: "40m"},
 			},
 		},
 		"router-rx-drops": {
