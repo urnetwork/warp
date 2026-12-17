@@ -40,6 +40,9 @@ func TestBackupArchiveHealthRulesArePushOnlyAndGeneric(t *testing.T) {
 		"backup-archive-job-failed":        {"BackupArchiveJobFailed", "warn", "gt", 0},
 		"backup-archive-newest-unverified": {"BackupArchiveNewestUnverified", "page", "gt", 0},
 		"backup-archive-verify-stale":      {"BackupArchiveVerifyStale", "warn", "gt", 194400},
+		"backup-archive-stage-not-moved":   {"BackupArchiveStageNotMoved", "page", "gt", 0},
+		"backup-archive-stage-low":         {"BackupArchiveStageLow", "warn", "lt", 0},
+		"backup-archive-stage-unavailable": {"BackupArchiveStageUnavailable", "warn", "lt", 1},
 	}
 	if len(group.Rules) != len(want) {
 		t.Fatalf("backup-archive-health has %d rules, want %d", len(group.Rules), len(want))
@@ -435,6 +438,17 @@ func archiveLockHistory(stopHour float64, locked bool, silentHour float64) map[s
 	add("zfs_dataset_used_bytes", `dataset="tank/archive"`, constant(30e12))
 	for _, job := range []string{"data", "github"} {
 		add("job_last_run_failed", `backup_job="`+job+`"`, constant(0))
+		add("job_active", `backup_job="`+job+`"`, constant(0))
+	}
+	// the SSD stage, mounted and empty: every pull moved its files
+	add("stage_ready", "", constant(1))
+	add("stage_size_bytes", "", constant(1e12))
+	add("stage_free_bytes", "", constant(0.9e12))
+	add("stage_floor_bytes", "", constant(0.15e12))
+	for _, archive := range []string{"pg", "redis"} {
+		add("stage_waiting_bytes", `archive="`+archive+`"`, constant(0))
+		add("stage_waiting_files", `archive="`+archive+`"`, constant(0))
+		add("stage_partial_bytes", `archive="`+archive+`"`, constant(0))
 	}
 	if locked {
 		for job, firstSkip := range map[string]float64{"sn25-validator-export": 83.5, "verify": 94, "data": 108} {
@@ -516,8 +530,8 @@ func TestBackupArchiveLockedIsTheOneSignalEvaluate(t *testing.T) {
 		},
 	}
 	rules := append(append([]provisionedAlertRule{}, health.Rules...), archives.Rules...)
-	if len(rules) != 21 {
-		t.Fatalf("archive rules = %d, want 21", len(rules))
+	if len(rules) != 24 {
+		t.Fatalf("archive rules = %d, want 24", len(rules))
 	}
 	for _, rule := range rules {
 		firingLabels := map[string]string{}
@@ -535,4 +549,104 @@ func TestBackupArchiveLockedIsTheOneSignalEvaluate(t *testing.T) {
 		}
 		evaluateAlertRuleWithPromtool(t, rule, "5m", firingLabels, cases)
 	}
+}
+
+// The archive host stages its pg and Redis pulls on an SSD scratch pool and
+// moves each complete file to the archive at the end of the run (owner,
+// 2026-12-17: page when the stage stays non-empty while the archive is
+// unlocked for over 2 h). Complete files on the stage for 2 hours page while
+// the archive is unlocked and mounted and the data job is idle; a running
+// data job holds it (a multi-generation pull keeps each finished generation
+// on the stage until its end), and so does the lock (BackupArchiveLocked).
+// A missing job_active series counts as idle; partial transfers do not count.
+func TestBackupArchiveStageNotMovedEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
+	rule := provisionedAlertRuleByUID(t, group, "backup-archive-stage-not-moved")
+	const hours = 6
+	key := archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_key_loaded", `dataset="tank/archive"`)
+	mounted := archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_mounted", `dataset="tank/archive"`)
+	waiting := func(archive string) string {
+		return archiveHealthSeries("urnetwork_backup_archive_stage_waiting_bytes", `archive="`+archive+`"`)
+	}
+	partial := func(archive string) string {
+		return archiveHealthSeries("urnetwork_backup_archive_stage_partial_bytes", `archive="`+archive+`"`)
+	}
+	active := func(job string) string {
+		return archiveHealthSeries("urnetwork_backup_archive_job_active", `backup_job="`+job+`"`)
+	}
+	// unlock: 1 for unlocked and mounted, 0 for locked; data: the data job's
+	// job_active values, "" for no series
+	stage := func(unlock float64, pgWaiting float64, data string) map[string]string {
+		series := map[string]string{
+			key:              archiveHealthConstant(unlock, hours),
+			mounted:          archiveHealthConstant(unlock, hours),
+			waiting("pg"):    archiveHealthConstant(pgWaiting, hours),
+			waiting("redis"): archiveHealthConstant(0, hours),
+			partial("pg"):    archiveHealthConstant(0, hours),
+			partial("redis"): archiveHealthConstant(0, hours),
+			active("github"): archiveHealthConstant(1, hours),
+		}
+		if data != "" {
+			series[active("data")] = data
+		}
+		return series
+	}
+	onlyPartial := stage(1, 0, archiveHealthConstant(0, hours))
+	onlyPartial[partial("redis")] = archiveHealthConstant(4e9, hours)
+	cases := []promtoolAlertCase{
+		{name: "complete files waiting, the archive unlocked, the data job idle", series: stage(1, 5e9, archiveHealthConstant(0, hours)), evalTime: "2h10m", fires: true},
+		{name: "complete files waiting for 1h50m", series: stage(1, 5e9, archiveHealthConstant(0, hours)), evalTime: "1h50m"},
+		{name: "complete files waiting, no job_active series", series: stage(1, 5e9, ""), evalTime: "2h10m", fires: true},
+		{name: "complete files waiting while the data job runs", series: stage(1, 5e9, archiveHealthConstant(1, hours)), evalTime: "5h"},
+		// the data job runs until 3h, then sits idle with files on the stage
+		{name: "the data run ended 55 minutes ago", series: stage(1, 5e9, "1x36 0x36"), evalTime: "4h"},
+		{name: "the data run ended 2h05m ago", series: stage(1, 5e9, "1x36 0x36"), evalTime: "5h10m", fires: true},
+		{name: "complete files waiting, the archive locked", series: stage(0, 5e9, archiveHealthConstant(0, hours)), evalTime: "5h"},
+		{name: "the stage is empty", series: stage(1, 0, archiveHealthConstant(0, hours)), evalTime: "5h"},
+		{name: "only a partial transfer on the stage", series: onlyPartial, evalTime: "5h"},
+		{name: "nothing pushed (the heartbeat pages)", series: map[string]string{}, evalTime: "5h"},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
+}
+
+// The pull stops and waits while the stage's free space is below its floor,
+// 15% of the stage pool.
+func TestBackupArchiveStageLowEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
+	rule := provisionedAlertRuleByUID(t, group, "backup-archive-stage-low")
+	space := func(free float64) map[string]string {
+		return map[string]string{
+			archiveHealthSeries("urnetwork_backup_archive_stage_ready", ""):       archiveHealthConstant(1, 2),
+			archiveHealthSeries("urnetwork_backup_archive_stage_size_bytes", ""):  archiveHealthConstant(1e12, 2),
+			archiveHealthSeries("urnetwork_backup_archive_stage_free_bytes", ""):  archiveHealthConstant(free, 2),
+			archiveHealthSeries("urnetwork_backup_archive_stage_floor_bytes", ""): archiveHealthConstant(0.15e12, 2),
+		}
+	}
+	cases := []promtoolAlertCase{
+		{name: "50% free", series: space(0.5e12), evalTime: "1h"},
+		{name: "16% free", series: space(0.16e12), evalTime: "1h"},
+		{name: "10% free", series: space(0.1e12), evalTime: "1h", fires: true},
+		{name: "10% free for 20 minutes", series: space(0.1e12), evalTime: "20m"},
+		{
+			name:     "the stage not mounted (no size series)",
+			series:   map[string]string{archiveHealthSeries("urnetwork_backup_archive_stage_ready", ""): archiveHealthConstant(0, 2)},
+			evalTime: "1h",
+		},
+		{name: "nothing pushed", series: map[string]string{}, evalTime: "1h"},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
+}
+
+// Without the SSD stage the pulls write straight to the archive's HDDs.
+func TestBackupArchiveStageUnavailableEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
+	rule := provisionedAlertRuleByUID(t, group, "backup-archive-stage-unavailable")
+	ready := archiveHealthSeries("urnetwork_backup_archive_stage_ready", "")
+	cases := []promtoolAlertCase{
+		{name: "the stage is mounted", series: map[string]string{ready: archiveHealthConstant(1, 2)}, evalTime: "1h"},
+		{name: "the stage pool is missing", series: map[string]string{ready: archiveHealthConstant(0, 2)}, evalTime: "1h", fires: true},
+		{name: "the stage pool is missing for 20 minutes", series: map[string]string{ready: archiveHealthConstant(0, 2)}, evalTime: "20m"},
+		{name: "nothing pushed (the heartbeat pages)", series: map[string]string{}, evalTime: "1h"},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
 }

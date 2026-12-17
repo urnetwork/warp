@@ -19,6 +19,16 @@
 # BackupArchiveLockedFiveDays pages at 5 days. They judge again as soon as it
 # is usable. The heartbeat page is never held, and none is held when the lock
 # series is missing: a host that stops pushing pages as before.
+#
+# The archive host stages its pg and Redis pulls on an SSD scratch pool, then
+# moves each complete file to the archive's HDDs in one sequential write. Its
+# stage series (urnetwork_backup_archive_stage_*) say whether the stage is on
+# its own mounted filesystem, its size, free space and 15% free floor (only
+# while it is), and by archive the complete files waiting to move and the
+# partial transfers; urnetwork_backup_archive_job_active says which job units
+# are running. BackupArchiveStageNotMoved pages when complete files stay on
+# the stage while the archive is usable and the data job is idle; the stage
+# below its floor, or not mounted, warns.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -490,4 +500,134 @@ groups:
         labels: {service: backup-archive, severity: warn}
         annotations:
           summary: "The archive self-verify has not finished a run in 2.25 days: the newest copies are not being re-checksummed."
+        isPaused: false
+
+      # Complete backups on the SSD stage for over 2 hours while the archive
+      # is unlocked and mounted (owner, 2026-12-17): the move to the archive
+      # failed or never started. It holds while the data job runs, since a
+      # multi-generation pull keeps each finished generation on the stage
+      # until the run's end, when it moves them all; a missing job_active
+      # series counts as idle. Partial transfers are not counted. While the
+      # archive is locked nothing can move: BackupArchiveLocked is the signal.
+      - uid: backup-archive-stage-not-moved
+        title: BackupArchiveStageNotMoved
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum(urnetwork_backup_archive_stage_waiting_bytes{env="main"})
+                * on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main"}) == 1)
+                unless on() (max(urnetwork_backup_archive_job_active{env="main",backup_job="data"}) > 0)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 2h
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "Complete backups are sitting on the SSD stage for over 2 h while the archive is unlocked and the data job is not running: the move to the archive failed or never started. The sources keep these generations until the archive copy verifies, so nothing is lost yet; check the data job's journal (BackupArchiveJobFailed likely fires too)."
+        isPaused: false
+
+      # The pull stops and waits while the stage's free space is below its
+      # floor, 15% of the stage pool, until staged files move to the archive
+      # or the scratch pool is cleared.
+      - uid: backup-archive-stage-low
+        title: BackupArchiveStageLow
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min(urnetwork_backup_archive_stage_free_bytes{env="main"} - urnetwork_backup_archive_stage_floor_bytes{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive host's backup stage is below its 15% free floor, so the pull stops there and waits until staged files move to the archive or the scratch pool is cleared."
+        isPaused: false
+
+      # The stage directory is not on its own mounted filesystem: the SSD
+      # scratch pool is missing, so the pulls fall back to writing the
+      # archive's HDDs directly. The copies still land; it warns.
+      - uid: backup-archive-stage-unavailable
+        title: BackupArchiveStageUnavailable
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min(urnetwork_backup_archive_stage_ready{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The SSD stage is not mounted, so pulls write straight to the archive's HDDs again (loud all-day trickle writes) until the scratch pool is back."
         isPaused: false
