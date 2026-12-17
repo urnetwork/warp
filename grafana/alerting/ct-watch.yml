@@ -1,0 +1,159 @@
+# Certificate Transparency watch rules (server taskworker/work/ct_watch.go;
+# CLOUDFLARE.md G14 in the xops repo), file provisioned into grafana unified
+# alerting (written to <runDir>/provisioning/alerting by main.go at container
+# start).
+#
+# Every 10 minutes one taskworker asks Cert Spotter's public API at most one
+# question: the next page of one domain's unexpired certificates, read with
+# the API's cursor (about 10 unauthenticated questions an hour are allowed).
+# Each certificate is judged by the expected issuers and names in code (server
+# ctwatch.DefaultDomains) for ur.io, ur.xyz, ww.dev, vpn.dev, lag.dev,
+# bringyour.com and ur.network. The process that ran a run exports for 30
+# minutes:
+#   - urnetwork_taskworker_ct_watch_unexpected_certificates{domain, reason}:
+#     unexpired certificates from a CA the domain does not use (reason
+#     issuer) or for a name of the domain we do not serve (reason name), kept
+#     until they expire or the code accepts them;
+#   - urnetwork_taskworker_ct_watch_read_timestamp_seconds{domain}: when a
+#     question about the domain was last answered;
+#   - urnetwork_taskworker_ct_watch_run_timestamp_seconds: the last run.
+# The taskworker's [ctwatch] log lines name each certificate: its tbs_sha256,
+# issuer, names and validity.
+#
+# CtUnexpectedCertificate warns on any unexpected certificate. Whoever holds
+# one can serve our name over TLS to anyone whose traffic reaches them
+# (CLOUDFLARE.md scenario D, R4 step 8: list, keep the evidence, revoke).
+#
+# CtWatchStale warns when a domain has not been read for 6 hours: Cert
+# Spotter refuses or fails its questions. A caught-up domain is asked about
+# about once an hour.
+#
+# CtWatchStopped warns when no taskworker has exported a run for an hour: the
+# chain stopped, or every run fails.
+#
+# The certificate and stale rules are quiet on missing data, so they stay
+# quiet in an env without the watch; CtWatchStopped names env main.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: ct-watch
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: ct-unexpected-certificate
+        title: CtUnexpectedCertificate
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env, domain, reason) (urnetwork_taskworker_ct_watch_unexpected_certificates)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: ct-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: CT holds {{ $values.A }} unexpected unexpired certificate(s) for {{ $labels.domain }} (reason {{ $labels.reason }}: issuer is a CA the domain does not use, name is a name of the domain we do not serve). The taskworker log ([ctwatch]) names each one. Unless it is ours, follow CLOUDFLARE.md R4 step 8 (xops); if it is, add its tbs_sha256 to Accepted, or its name or CA to the rules, in server ctwatch.DefaultDomains."
+        isPaused: false
+
+      - uid: ct-watch-stale
+        title: CtWatchStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(time() - max by (env, domain) (urnetwork_taskworker_ct_watch_read_timestamp_seconds)) / 3600'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [6], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: ct-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: Cert Spotter has not answered a question about {{ $labels.domain }} for {{ $values.A }} hours, so new certificates for it go unseen. The taskworker log's [ctwatch] lines say whether it is rate limited or failing; CLOUDFLARE.md R4 step 8 (xops) reads CT by hand meanwhile."
+        isPaused: false
+
+      - uid: ct-watch-stopped
+        title: CtWatchStopped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'absent(urnetwork_taskworker_ct_watch_run_timestamp_seconds{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: ct-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: no taskworker has finished a CT watch run for an hour, so new certificates for our names go unseen. Look for the ct_watch task (pending_task, run_once_key ct_watch) and the taskworker log's [ctwatch] lines; a taskworker restart schedules the chain again."
+        isPaused: false

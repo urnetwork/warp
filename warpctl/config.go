@@ -139,6 +139,12 @@ func getBlockInfos(env string) map[string]map[string]*BlockInfo {
 				// getBlocksSummary reads them to tell whether an lb can reach
 				// the block's status.
 				for _, host := range services.HostsForService(servicesConfig, service) {
+					// a service placed beside the host's fronts
+					// (host_overrides) is not behind them, so no lb there
+					// can reach its status
+					if serviceConfig.HostInterface(host) != "" {
+						continue
+					}
 					for _, interfaceInfo := range interfaceInfos {
 						if interfaceInfo.host == host {
 							lbBlocks = append(lbBlocks, interfaceInfo.lbBlock)
@@ -778,6 +784,11 @@ func (self *NginxConfig) services() []string {
 			}
 		}
 	}
+	// a service placed beside the host's fronts (host_overrides) binds its
+	// interface itself: no front of the host, nginx or lb_alt, proxies it
+	services = slices.DeleteFunc(services, func(service string) bool {
+		return servicesConfig.Services[service].HostInterface(self.lbBlockInfo.host) != ""
+	})
 	sort.Strings(services)
 	return services
 }
@@ -904,15 +915,6 @@ func (self *NginxConfig) addNginxConfig() {
 		accessLogCondition = " if=$warp_loggable"
 	}
 
-	// with no log_uri host the access log keeps $request, and the generated
-	// config is what it was before log_uri existed
-	accessLogRequest := "$request"
-	accessLogUserAgent := "$http_user_agent"
-	if 0 < len(self.logUriHosts()) {
-		accessLogRequest = "$warp_log_request"
-		accessLogUserAgent = "$warp_log_user_agent"
-	}
-
 	if hasHttp {
 		self.block("http", func() {
 			self.raw(`
@@ -935,13 +937,17 @@ func (self *NginxConfig) addNginxConfig() {
             ##
             # see https://syslink.pl/cipherlist/
 
-            ssl_protocols TLSv1.2 TLSv1.3;
+            # TLS 1.3 only, as on the Go front. The TLS 1.2 lines below apply only
+            # where a server block sets its own ssl_protocols TLSv1.2 TLSv1.3:
+            # the api's names, for clients without TLS 1.3
+            ssl_protocols TLSv1.3;
             ssl_prefer_server_ciphers on;
             ssl_dhparam /etc/nginx/dhparam.pem; # openssl dhparam -out /etc/nginx/dhparam.pem 4096
             ssl_ciphers EECDH+AESGCM:EDH+AESGCM;
-            # X25519MLKEM768 first, which a sidecar's own client requires and which
-            # needs OpenSSL 3.5 (lb/Dockerfile); the older groups stay for older
-            # apps and browsers (sidecar DESIGN §19, owner decision 821's answer 4)
+            # hybrid post-quantum first, as on the Go front: X25519MLKEM768, which a
+            # sidecar's own client requires and which needs OpenSSL >= 3.5
+            # (lb/Dockerfile); the older groups stay for older apps and browsers
+            # (sidecar DESIGN §19, owner decision 821's answer 4)
             ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1; # Requires nginx >= 1.11.0 for a list
             ssl_session_timeout  10m;
             ssl_session_cache shared:SSL:10m;
@@ -959,11 +965,19 @@ func (self *NginxConfig) addNginxConfig() {
             # $connection_requests keep requests that shared a connection
             # correlatable without identifying who made them.
             # note $http_x_forwarded_for and $http_referer are also omitted --
-            # both can carry a client address forwarded from elsewhere.
+            # both can carry a client address forwarded from elsewhere -- and so
+            # is $http_user_agent: the lb writes no client details (owner
+            # 2026-12-01: no logs, full stop).
+            # the request line is written without its query ($request carries
+            # it): a query can hold anything a client sent, an OAuth code or an
+            # email among them. $warp_request_path is the path alone (its map
+            # follows map_hash_bucket_size below), and the lb process, which reads
+            # this stream, hashes the path's identifiers and scrubs its addresses
+            # (warp nginx_log_scrub.go; owner 2026-12-08: "logs should not
+            # include unhashed ids").
             log_format noclientaddr '$time_iso8601 $connection $connection_requests '
-                                    '$host "{{.accessLogRequest}}" $status $body_bytes_sent $request_time '
-                                    '$upstream_addr $upstream_status $upstream_response_time '
-                                    '"{{.accessLogUserAgent}}"';
+                                    '$server_name "$request_method $warp_request_path $server_protocol" $status $body_bytes_sent $request_time '
+                                    '$upstream_addr $upstream_status $upstream_response_time';
             access_log /dev/stdout noclientaddr{{.accessLogCondition}};
             # nginx appends ", client: <addr>" to request-scoped error entries
             # itself and there is no log_format for the error log, so the
@@ -1025,10 +1039,15 @@ func (self *NginxConfig) addNginxConfig() {
             # enough for those generated keys.
             map_hash_bucket_size 128;
 
+            # the access log's request path, without the query (log_format
+            # noclientaddr). A map must follow map_hash_bucket_size, which
+            # nginx refuses after the first map.
+            map $request_uri $warp_request_path {
+                "~^(?<warp_request_path_match>[^?]*)" $warp_request_path_match;
+            }
+
             `, map[string]any{
 				"accessLogCondition": accessLogCondition,
-				"accessLogRequest":   accessLogRequest,
-				"accessLogUserAgent": accessLogUserAgent,
 				// every location inherits these but a route_request_bodies
 				// route's, which sets its own (addRouteRequestBody)
 				"clientBodyBufferSize": nginxSize(self.requestBodySettings.ClientBodyBufferSize),
@@ -1037,7 +1056,6 @@ func (self *NginxConfig) addNginxConfig() {
 
 			self.addTlsSplitRealIp()
 			self.addAccessLogCondition()
-			self.addLogUriHosts()
 
 			// nginx renders an ipv6 $remote_addr WITHOUT brackets, so
 			// "$remote_addr:$remote_port" is ambiguous for a compressed ipv6 --
@@ -1118,9 +1136,9 @@ func (self *NginxConfig) lbHosts() []string {
 // Returns every hostname a service's own server blocks serve, in server_name
 // order: the service's env host in every domain, each followed by its env
 // aliases' hosts, then the service's expose aliases and expose domains as
-// listed. Keeping this in one helper keeps the server_name lists, the log_uri
-// map and the no_success_access_log map from drifting apart, which would log
-// the query strings, or the successes, of a name only one of them knew.
+// listed. Keeping this in one helper keeps the server_name lists and the
+// no_success_access_log map from drifting apart, which would log the
+// successes of a name only one of them knew.
 func (self *NginxConfig) serviceHosts(service string) []string {
 	serviceConfig := self.servicesConfig.Versions[0].Services[service]
 	serviceHosts := []string{}
@@ -1286,77 +1304,6 @@ func (self *NginxConfig) addNoAccessLogHosts(variable string) {
             `, map[string]any{
 				"host": host,
 			})
-		}
-	})
-}
-
-// Every name a log_uri service is served by, the way nginx spells a request's
-// $host, sorted and without repeats: its own hosts and aliases, and the lb
-// hosts when it is lb exposed, since their /by/service and /by/b routes proxy
-// to it, so a query string sent that way would log otherwise. This reads the
-// whole services document, not the services of this lb block, so that a name
-// logs the same on every interface.
-func (self *NginxConfig) logUriHosts() []string {
-	logUriHosts := []string{}
-	for service, serviceConfig := range self.servicesConfig.Versions[0].Services {
-		if !serviceConfig.LogUri {
-			continue
-		}
-		if serviceConfig.IsExposed() {
-			logUriHosts = append(logUriHosts, self.serviceHosts(service)...)
-		}
-		if serviceConfig.IsLbExposed() {
-			logUriHosts = append(logUriHosts, self.lbHosts()...)
-		}
-	}
-	// a map matches a string ignoring case, and refuses a repeated one
-	for i, host := range logUriHosts {
-		logUriHosts[i] = strings.ToLower(host)
-	}
-	slices.Sort(logUriHosts)
-	return slices.Compact(logUriHosts)
-}
-
-// Defines $warp_log_request, the request field of the access log: the method,
-// path and protocol on a host in logUriHosts, and the whole request line on
-// any other. Three fields inside the same quotes keep every line's fields
-// where they are. nginx decodes $uri, and the log's default escaping writes
-// what that decodes to (a quote, a line break) as \xXX, so a path cannot forge
-// a field or a line. Keying on $host covers every server a request to the host
-// can reach, like $warp_loggable, and hostnames lets a wildcard alias match.
-func (self *NginxConfig) addLogUriHosts() {
-	logUriHosts := self.logUriHosts()
-	if len(logUriHosts) == 0 {
-		return
-	}
-
-	self.raw(`
-    # services.yml log_uri: no query string in the access log for these hosts
-    `)
-	self.block("map $host $warp_log_request", func() {
-		self.raw(`
-        hostnames;
-        default $request;
-        `)
-		for _, host := range logUriHosts {
-			self.raw(`
-            {{.host}} "$request_method $uri $server_protocol";
-            `, map[string]any{
-				"host": host,
-			})
-		}
-	})
-	// Keep the existing log format for other hosts. All paths through a sidecar
-	// alias share the same metadata policy, including redirects and errors.
-	self.block("map $host $warp_log_user_agent", func() {
-		self.raw(`
-        hostnames;
-        default $http_user_agent;
-        `)
-		for _, host := range logUriHosts {
-			self.raw(`
-            {{.host}} "";
-            `, map[string]any{"host": host})
 		}
 	})
 }
@@ -1962,6 +1909,43 @@ func (self *NginxConfig) addLbBlock() {
 	}
 }
 
+// Whether the lb keeps TLS 1.2 on every host of the api service: true for
+// now (owner, 2026-12-07: "1.3 where nothing breaks; keep 1.2 on api for
+// now"), while the api's TLS 1.2 clients are found and told. The Go front
+// follows the same switch (server nginx TlsSettings.ApiTakesTls12, set by
+// connect's DefaultFrontServerSettings); turn both off together.
+const lbApiTakesTls12 = true
+
+// Whether the lb still takes TLS 1.2 on a service host, besides TLS 1.3 (see
+// lbServiceHostTakesTls12).
+func (self *NginxConfig) serviceHostTakesTls12(service string, serviceHost string) bool {
+	return lbServiceHostTakesTls12(self.env, self.servicesConfig.DomainNames(), service, serviceHost, lbApiTakesTls12)
+}
+
+// Whether the lb takes TLS 1.2 on serviceHost of service in env, besides TLS
+// 1.3. While apiTakesTls12, on every host of the api service, its redirect
+// aliases included. Otherwise only on the api service's env host in each
+// domain, <env>-api.<domain>: the carve-out, the name a sender without TLS
+// 1.3 is given, such as the App Store's notifications. The Go front keeps
+// TLS 1.2 on the same names (server nginx/tls.go, tls12NamesOf), and under
+// the carve-out answers only the partner notification paths over it; nginx,
+// the way back, keeps it for the whole name. Every other host takes TLS 1.3
+// only.
+func lbServiceHostTakesTls12(env string, domains []string, service string, serviceHost string, apiTakesTls12 bool) bool {
+	if service != lbAltApiService {
+		return false
+	}
+	if apiTakesTls12 {
+		return true
+	}
+	for _, domain := range domains {
+		if serviceHost == fmt.Sprintf("%s-%s.%s", env, service, domain) {
+			return true
+		}
+	}
+	return false
+}
+
 func (self *NginxConfig) addServiceBlocks() {
 	noFrameOptionsHosts := self.servicesConfig.NoFrameOptionsHosts()
 	// One exact route of a service: its route_rate_limits entry, its
@@ -2064,6 +2048,13 @@ func (self *NginxConfig) addServiceBlocks() {
 						"relativeTlsKeyPath": serviceTlsKey.relativeTlsKeyPath,
 					})
 
+					if self.serviceHostTakesTls12(service, serviceHost) {
+						self.raw(`
+                        # TLS 1.2 as well: the api's names alone (lbApiTakesTls12)
+                        ssl_protocols TLSv1.2 TLSv1.3;
+                        `)
+					}
+
 					if redirectHost, ok := serviceConfig.RedirectAliases[serviceHost]; ok {
 						self.raw(`
 						return 301 $scheme://{{.redirectHost}}$request_uri;
@@ -2152,13 +2143,23 @@ func (self *NginxConfig) addServiceBlocks() {
 							// (v2) or X-PAYMENT (v1), and reads the terms in
 							// PAYMENT-REQUIRED and the receipt in PAYMENT-RESPONSE
 							// (v2) or X-PAYMENT-RESPONSE (v1). None is safelisted.
+							// And the idempotency key of a POST (server
+							// router/idempotency.go): a browser client sends it in
+							// X-UR-Idempotency-Key, or a third party in the IETF
+							// draft's Idempotency-Key, and reads Idempotent-Replayed
+							// on a replayed answer and Retry-After on an answer
+							// that asks it to retry with the same key (409 in
+							// progress, 503 unavailable). The allow list must ship
+							// before any browser client sends a key: a preflight
+							// that does not allow it stops the request in the
+							// browser.
 							if 0 < len(corsOrigins) {
 								self.raw(`
 	                            # see https://enable-cors.org/server_nginx.html
 	                            add_header 'Access-Control-Allow-Origin' $cors_origin always;
 	                            add_header 'Access-Control-Allow-Methods' 'GET, POST, PUT, DELETE, OPTIONS' always;
-	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,DPoP,If-Match,If-None-Match,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT' always;
-	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,ETag,Retry-After,Date,Sidecar-Tls-Group,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE' always;
+	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,DPoP,If-Match,If-None-Match,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT,Idempotency-Key,X-UR-Idempotency-Key' always;
+	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,ETag,Retry-After,Date,Sidecar-Tls-Group,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE,Idempotent-Replayed' always;
 	                            `)
 								// The page Worker at the key origin (sidecar §18.8) refreshes and exchanges
 								// its token with a DPoP proof, writes evs objects with PUT and DELETE under
@@ -2860,7 +2861,8 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 	}
 	normalLbTables := []normalLbTable{}
 
-	addServices := func(blockInfo *BlockInfo, routingTable int) {
+	// include picks the host's services that get these units; nil is every one
+	addServices := func(blockInfo *BlockInfo, routingTable int, include func(serviceConfig *services.ServiceConfig) bool) {
 		for _, service := range self.services(host) {
 			serviceBlockInfos, ok := self.blockInfos[service]
 			if !ok {
@@ -2874,6 +2876,9 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 
 			servicesConfig := self.servicesConfig.Versions[0]
 			serviceConfig := servicesConfig.Services[service]
+			if include != nil && !include(serviceConfig) {
+				continue
+			}
 
 			serviceUnits := map[string]*Units{}
 			for block, _ := range serviceBlockInfos {
@@ -3046,13 +3051,15 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 					parts = append(parts, fmt.Sprintf("--envvar=%s:%s", key, value))
 				}
 
-				if memoryLimit := serviceConfig.MemoryLimitBytes(); 0 < memoryLimit {
+				// the host's override, else the service's memory limit
+				if memoryLimit := serviceConfig.HostMemoryLimitBytes(host); 0 < memoryLimit {
 					parts = append(parts, fmt.Sprintf("--memory-limit=%s", ByteCountHumanReadable(memoryLimit)))
 				}
 
-				// the block's override, else the service's cores. The run worker
-				// gives each container it deploys GOMAXPROCS = this limit.
-				if cores := serviceConfig.GetBlockCores(block); 0 < cores {
+				// the block's override, else the host's, else the service's
+				// cores. The run worker gives each container it deploys
+				// GOMAXPROCS = this limit.
+				if cores := serviceConfig.GetHostBlockCores(host, block); 0 < cores {
 					parts = append(parts, fmt.Sprintf("--core-limit=%d", cores))
 				}
 
@@ -3088,6 +3095,13 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 	// routine create-units and run-edges replace the unit on those hosts.
 	lbUnits := map[string]*Units{}
 	normalLbCount := 0
+	// the host's front interfaces, with their routing tables, for the services
+	// placed beside a front (host_overrides)
+	type frontInterface struct {
+		blockInfo    *BlockInfo
+		routingTable int
+	}
+	frontInterfaces := []frontInterface{}
 	for block, blockInfo := range self.interfaceInfos {
 		if blockInfo.host != host {
 			continue
@@ -3192,10 +3206,11 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 		}
 
 		if blockInfo.lbBlock.Transparent {
-			addServices(blockInfo, routingTable)
+			addServices(blockInfo, routingTable, nil)
 		} else {
 			normalLbCount += 1
 			normalLbTables = append(normalLbTables, normalLbTable{interfaceName: blockInfo.interfaceName, routingTable: routingTable})
+			frontInterfaces = append(frontInterfaces, frontInterface{blockInfo: blockInfo, routingTable: routingTable})
 		}
 	}
 	servicesUnits["lb"] = lbUnits
@@ -3250,8 +3265,22 @@ func (self *SystemdUnits) generateForHost(host string) map[string]map[string]*Un
 	servicesUnits["config-updater"] = configUpdaterUnits
 
 	if 0 < normalLbCount {
-		// services
-		addServices(nil, 0)
+		// services, except those placed beside one of the host's fronts
+		addServices(nil, 0, func(serviceConfig *services.ServiceConfig) bool {
+			return serviceConfig.HostInterface(host) == ""
+		})
+	}
+	// A service placed beside a front (host_overrides.<host>.interface) gets
+	// the units of that interface, as it would on a transparent interface:
+	// the interface's routing table, docker network and fwmark, so it binds
+	// the interface's bridge and answers through the interface. The front's
+	// lb unit keeps that routing in place, an lb_alt one as a transparent one
+	// does.
+	for _, front := range frontInterfaces {
+		interfaceName := front.blockInfo.interfaceName
+		addServices(front.blockInfo, front.routingTable, func(serviceConfig *services.ServiceConfig) bool {
+			return serviceConfig.HostInterface(host) == interfaceName
+		})
 	}
 
 	return servicesUnits

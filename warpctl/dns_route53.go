@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -26,6 +28,7 @@ type route53Api interface {
 	CreateHealthCheck(ctx context.Context, params *route53.CreateHealthCheckInput, optFns ...func(*route53.Options)) (*route53.CreateHealthCheckOutput, error)
 	DeleteHealthCheck(ctx context.Context, params *route53.DeleteHealthCheckInput, optFns ...func(*route53.Options)) (*route53.DeleteHealthCheckOutput, error)
 	ChangeTagsForResource(ctx context.Context, params *route53.ChangeTagsForResourceInput, optFns ...func(*route53.Options)) (*route53.ChangeTagsForResourceOutput, error)
+	GetChange(ctx context.Context, params *route53.GetChangeInput, optFns ...func(*route53.Options)) (*route53.GetChangeOutput, error)
 }
 
 // route53Provider reconciles a route53 hosted zone.
@@ -56,21 +59,36 @@ const (
 	route53OwnerTag = "warp"
 	// route53 accepts up to 1000 changes per batch; stay well below
 	route53ChangeBatchSize = 200
+	// between change passes, how often and how long to wait for a pass's
+	// changes to be INSYNC before the next pass references them
+	route53InsyncMinDelay = 5 * time.Second
+	route53InsyncMaxDelay = 30 * time.Second
+	route53InsyncTimeout  = 5 * time.Minute
 )
 
 // route53Rrset is a desired or observed record set in normalized form.
 type route53Rrset struct {
 	Name string
 	Type string
-	// the set identifier of a weighted member, empty for a simple set
+	// the set identifier of a weighted, multivalue or geolocation member,
+	// empty for a simple set
 	SetId  string
 	Weight int64
-	Ttl    int64
-	Values []string
+	// a multivalue answer member: no weight
+	MultiValue bool
+	// a geolocation member: the location (route53GeoLocationName), no weight
+	GeoLocation string
+	Ttl         int64
+	Values      []string
 	// an alias record: the target name, no ttl or values
 	AliasTarget string
-	// the health check the weighted member references: its config for a
-	// desired set (resolved to an id at apply), its id for an observed one
+	// an observed alias record: its target's zone and whether it evaluates
+	// the target's health, so a delete names it exactly as route53 holds it.
+	// A desired alias targets its own zone and evaluates nothing.
+	AliasZoneId          string
+	EvaluateTargetHealth bool
+	// the health check the member references: its config for a desired set
+	// (resolved to an id at apply), its id for an observed one
 	HealthCheck   *route53HealthCheckConfig
 	HealthCheckId string
 	// a drained member's (W1): only its health check is desired, which keeps
@@ -90,12 +108,55 @@ func (r *route53Rrset) String() string {
 		parts = append(parts, strings.Join(r.Values, ","), "ttl="+strconv.FormatInt(r.Ttl, 10))
 	}
 	if r.SetId != "" {
-		parts = append(parts, fmt.Sprintf("set=%s weight=%d", r.SetId, r.Weight))
+		switch {
+		case r.MultiValue:
+			parts = append(parts, fmt.Sprintf("set=%s multivalue", r.SetId))
+		case r.GeoLocation != "":
+			parts = append(parts, fmt.Sprintf("set=%s geo=%s", r.SetId, r.GeoLocation))
+		default:
+			parts = append(parts, fmt.Sprintf("set=%s weight=%d", r.SetId, r.Weight))
+		}
 	}
-	if r.HealthCheck != nil {
+	if r.EvaluateTargetHealth {
+		parts = append(parts, "evaluate-target-health")
+	}
+	switch {
+	case r.HealthCheck != nil:
 		parts = append(parts, "health-check")
+	case r.HealthCheckId != "":
+		parts = append(parts, "health-check="+r.HealthCheckId)
 	}
 	return strings.Join(parts, " ")
+}
+
+// The location of a geolocation set: the default location `*`, a country
+// (`RU`), a country's subdivision (`US-CA`) or a continent (`continent:EU`).
+const route53GeoDefault = "*"
+
+// the set identifier of the geolocation default of a split name
+const route53GeoDefaultSetId = "default"
+
+func route53GeoLocationName(geoLocation *types.GeoLocation) string {
+	switch {
+	case geoLocation == nil:
+		return ""
+	case geoLocation.ContinentCode != nil:
+		return "continent:" + aws.ToString(geoLocation.ContinentCode)
+	case geoLocation.SubdivisionCode != nil:
+		return aws.ToString(geoLocation.CountryCode) + "-" + aws.ToString(geoLocation.SubdivisionCode)
+	}
+	return aws.ToString(geoLocation.CountryCode)
+}
+
+// The geolocation of a location name (route53GeoLocationName).
+func route53GeoLocation(name string) *types.GeoLocation {
+	if continentCode, ok := strings.CutPrefix(name, "continent:"); ok {
+		return &types.GeoLocation{ContinentCode: aws.String(continentCode)}
+	}
+	if countryCode, subdivisionCode, ok := strings.Cut(name, "-"); ok {
+		return &types.GeoLocation{CountryCode: aws.String(countryCode), SubdivisionCode: aws.String(subdivisionCode)}
+	}
+	return &types.GeoLocation{CountryCode: aws.String(name)}
 }
 
 // route53HealthCheckConfig identifies a health check by what it probes.
@@ -174,8 +235,24 @@ func route53Desired(domain *dnsDomain, input dnsPlanInput) ([]*route53Rrset, err
 					})
 				}
 			}
+		case dnsMultiAnswer:
+			// each member with the health check its lb set member has, so
+			// route53 answers with the healthy ones
+			for _, member := range name.Members {
+				rrsets = append(rrsets, &route53Rrset{
+					Name: name.Name, Type: "A", SetId: member.Id, MultiValue: true, Ttl: ttl, Values: []string{member.Ipv4},
+					HealthCheck: &route53HealthCheckConfig{Type: route53HealthCheckType, Address: member.Ipv4, Port: route53HealthCheckPort, Path: statusPath, Host: healthCheckHost, EnableSni: true, Name: "A-" + member.Id},
+				})
+			}
 		case dnsAliasTo:
-			if name.HasIpv4 {
+			switch {
+			case name.HasIpv4 && 0 < len(name.MultiAnswerCountries):
+				// a geolocation split: every other location keeps the target
+				rrsets = append(rrsets, &route53Rrset{Name: name.Name, Type: "A", SetId: route53GeoDefaultSetId, GeoLocation: route53GeoDefault, AliasTarget: name.Target})
+				for _, countryCode := range name.MultiAnswerCountries {
+					rrsets = append(rrsets, &route53Rrset{Name: name.Name, Type: "A", SetId: strings.ToLower(countryCode), GeoLocation: countryCode, AliasTarget: name.MultiAnswerTarget})
+				}
+			case name.HasIpv4:
 				rrsets = append(rrsets, &route53Rrset{Name: name.Name, Type: "A", AliasTarget: name.Target})
 			}
 			if name.HasIpv6 {
@@ -204,6 +281,9 @@ func route53Desired(domain *dnsDomain, input dnsPlanInput) ([]*route53Rrset, err
 				}
 				rrsets = append(rrsets, &route53Rrset{Name: name.Name, Type: "TXT", Ttl: ttl, Values: sortedCopy(values)})
 			}
+		}
+		if name.Ech != "" {
+			rrsets = append(rrsets, &route53Rrset{Name: name.Name, Type: route53TypeHttps, Ttl: ttl, Values: []string{route53HttpsEchValue(name.Ech)}})
 		}
 	}
 	return rrsets, nil
@@ -260,6 +340,84 @@ func route53Txt(value string) string {
 	return strings.Join(parts, " ")
 }
 
+// The record type of the ECH configs' record (dns ech_names).
+const route53TypeHttps = string(types.RRTypeHttps)
+
+// The value of an HTTPS record that publishes configList, the standard
+// base64 of an ECHConfigList, for the record's own name: service mode, at
+// priority 1, with the owner name as target (RFC 9460 §2.5.2) and the ech
+// parameter alone, as the record a browser reads ECH from.
+func route53HttpsEchValue(configList string) string {
+	return route53NormalizeHttpsValue(fmt.Sprintf(`1 . ech="%s"`, configList))
+}
+
+// The SvcParamKeys of RFC 9460 §14.3.2 in key order, which presentation
+// may list in any order.
+var route53HttpsParamKeys = []string{"mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint", "dohpath", "ohttp"}
+
+// An HTTPS record value in one spelling: the priority as a number, the
+// target lowercase with its trailing dot, and the parameters in key order
+// with every value quoted. Route 53 may return a value it was given in
+// another spelling, quoted or not, so an observed value is compared in this
+// form, and a record already right is never rewritten. A value it can't
+// read is returned as it was, so it differs from every desired one.
+func route53NormalizeHttpsValue(value string) string {
+	fields := []string{}
+	field := strings.Builder{}
+	quoted := false
+	for _, c := range strings.TrimSpace(value) {
+		switch {
+		case c == '"':
+			quoted = !quoted
+		case !quoted && (c == ' ' || c == '\t'):
+			if 0 < field.Len() {
+				fields = append(fields, field.String())
+				field.Reset()
+			}
+		default:
+			field.WriteRune(c)
+		}
+	}
+	if quoted {
+		return value
+	}
+	if 0 < field.Len() {
+		fields = append(fields, field.String())
+	}
+	if len(fields) < 2 {
+		return value
+	}
+	priority, err := strconv.ParseUint(fields[0], 10, 16)
+	if err != nil {
+		return value
+	}
+	target := strings.ToLower(fields[1])
+	if !strings.HasSuffix(target, ".") {
+		target += "."
+	}
+	params := []string{}
+	for _, param := range fields[2:] {
+		key, paramValue, hasValue := strings.Cut(param, "=")
+		key = strings.ToLower(key)
+		if hasValue {
+			params = append(params, fmt.Sprintf(`%s="%s"`, key, paramValue))
+		} else {
+			params = append(params, key)
+		}
+	}
+	keyOrder := func(param string) int {
+		key, _, _ := strings.Cut(param, "=")
+		if i := slices.Index(route53HttpsParamKeys, key); 0 <= i {
+			return i
+		}
+		return len(route53HttpsParamKeys)
+	}
+	sort.SliceStable(params, func(i int, j int) bool {
+		return keyOrder(params[i]) < keyOrder(params[j])
+	})
+	return strings.Join(append([]string{strconv.FormatUint(priority, 10), target}, params...), " ")
+}
+
 func sortedCopy(values []string) []string {
 	out := append([]string{}, values...)
 	sort.Strings(out)
@@ -298,7 +456,8 @@ func (self *route53Provider) zoneId(domain string) (string, error) {
 
 // observed lists the record sets of the zone that include accepts by name and
 // type: at the managed names, the types the sync manages there, and at the
-// stale names, their address and alias records.
+// stale names, their address, alias and HTTPS records. An HTTPS value is kept
+// as route53 spells it, which a delete must repeat.
 func (self *route53Provider) observed(zoneId string, include func(name string, recordType string) bool) ([]*route53Rrset, error) {
 	rrsets := []*route53Rrset{}
 	params := &route53.ListResourceRecordSetsInput{HostedZoneId: aws.String(zoneId)}
@@ -313,12 +472,17 @@ func (self *route53Provider) observed(zoneId string, include func(name string, r
 			if !include(name, recordType) {
 				continue
 			}
-			rrset := &route53Rrset{Name: name, Type: recordType, SetId: aws.ToString(set.SetIdentifier), HealthCheckId: aws.ToString(set.HealthCheckId)}
+			rrset := &route53Rrset{
+				Name: name, Type: recordType, SetId: aws.ToString(set.SetIdentifier), HealthCheckId: aws.ToString(set.HealthCheckId),
+				MultiValue: aws.ToBool(set.MultiValueAnswer), GeoLocation: route53GeoLocationName(set.GeoLocation),
+			}
 			if set.Weight != nil {
 				rrset.Weight = *set.Weight
 			}
 			if set.AliasTarget != nil {
 				rrset.AliasTarget = route53Name(aws.ToString(set.AliasTarget.DNSName))
+				rrset.AliasZoneId = aws.ToString(set.AliasTarget.HostedZoneId)
+				rrset.EvaluateTargetHealth = set.AliasTarget.EvaluateTargetHealth
 			} else {
 				rrset.Ttl = aws.ToInt64(set.TTL)
 				for _, record := range set.ResourceRecords {
@@ -413,9 +577,19 @@ type route53Reconciliation struct {
 	reuseChecks map[string]string
 	upserts     []*route53Rrset
 	deletes     []*route53Rrset
+	// the name|type pairs that hold a set before the changes and still do
+	// after the deletes: an alias to one of them is valid in any batch
+	kept map[string]bool
 	// health checks of ours no desired set references once the changes apply
 	deleteChecks []*route53HealthCheck
 	changes      []dnsChange
+	// with --country, what undoes the changes at the names the country's
+	// answer splits: the sets the run writes there that did not exist, to
+	// delete, then the sets it deletes or overwrites there, to write back.
+	// The multi answer and its health checks are not undone: once no name
+	// aliases it, it answers nothing.
+	undoDeletes  []*route53Rrset
+	undoRestores []*route53Rrset
 }
 
 func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*route53Reconciliation, error) {
@@ -427,13 +601,13 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 	if err != nil {
 		return nil, err
 	}
-	// a derived name's addresses and cnames are the sync's; its MX and TXT
-	// only where a declared record sets them (W11), so the mail and
-	// verification records another name holds stay as they are
+	// a derived name's addresses, cnames and HTTPS records are the sync's;
+	// its MX and TXT only where a declared record sets them (W11), so the
+	// mail and verification records another name holds stay as they are
 	managed := map[string]map[string]bool{}
 	for _, rrset := range desired {
 		if managed[rrset.Name] == nil {
-			managed[rrset.Name] = map[string]bool{"A": true, "AAAA": true, "CNAME": true}
+			managed[rrset.Name] = map[string]bool{"A": true, "AAAA": true, "CNAME": true, route53TypeHttps: true}
 		}
 		managed[rrset.Name][rrset.Type] = true
 	}
@@ -445,8 +619,9 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 	}
 	observedAndStale, err := self.observed(zoneId, func(name string, recordType string) bool {
 		if stale(name) {
-			// the address and alias records the derivation once wrote there
-			return recordType == "A" || recordType == "AAAA" || recordType == "CNAME"
+			// the address, alias and HTTPS records the derivation once wrote
+			// there
+			return recordType == "A" || recordType == "AAAA" || recordType == "CNAME" || recordType == route53TypeHttps
 		}
 		return managed[name][recordType]
 	})
@@ -460,6 +635,22 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 			continue
 		}
 		observed = append(observed, rrset)
+	}
+	// Only a --country run publishes the multi answer (the owner's step,
+	// 2026-12-07: after connect's address shuffle ships). Until the zone holds
+	// a set of the multi answer's name, any other run (a full sync for the
+	// ECH records, a --host run for a new edge) renders the domain without
+	// it: no multi answer and no split, every name's A answer as before the
+	// multi answer existed. Once the zone holds it, every run keeps it and
+	// completes the split.
+	if input.OnlyCountry == "" {
+		if multiName := route53UnpublishedMultiAnswer(domain, observed); multiName != "" {
+			desired, err = route53Desired(dnsDomainWithoutMultiAnswer(domain), input)
+			if err != nil {
+				return nil, err
+			}
+			domain.Notes = append(domain.Notes, fmt.Sprintf("%s is not in the zone: the multi answer waits for its --country run, so this run splits no name's A answer", multiName))
+		}
 	}
 	statusPath, err := dnsStatusPath(input.ServicesConfig)
 	if err != nil {
@@ -476,8 +667,83 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		}
 	}
 
+	// with --country, the country's answer: the A sets at the names it
+	// splits (their geolocation sets, which replace the A sets a name holds)
+	// and the multi answer they alias. The run changes no other location's
+	// answer, so it splits only a name whose A answer in the zone today is
+	// the lb set's: every A set an alias of the lb set, of the multi answer
+	// (a split already made), or of a name whose A sets all alias the lb set
+	// (the api's own name). Any other name is held whole, with a note: one
+	// with no A set (the run would publish it), one that holds a CNAME (its
+	// answer follows the CNAME's target, and replacing the CNAME would leave
+	// its AAAA unanswered), and one that answers otherwise.
+	countryNames := map[string]bool{}
+	splitNames := map[string]bool{}
+	if input.OnlyCountry != "" {
+		lbName := fmt.Sprintf("%s-lb.%s", input.Env, domain.Domain)
+		multiName := ""
+		for _, name := range domain.Names {
+			switch {
+			case name.Kind == dnsMultiAnswer:
+				countryNames[name.Name] = true
+				multiName = name.Name
+			case slices.Contains(name.MultiAnswerCountries, input.OnlyCountry):
+				countryNames[name.Name] = true
+				splitNames[name.Name] = true
+			}
+		}
+		nameObserved := map[string][]*route53Rrset{}
+		for _, rrset := range observed {
+			if rrset.Type == "A" || rrset.Type == "CNAME" {
+				nameObserved[rrset.Name] = append(nameObserved[rrset.Name], rrset)
+			}
+		}
+		// whether an alias of target answers what the lb set answers
+		answersLb := func(target string) bool {
+			if target == lbName || (target != "" && target == multiName) {
+				return true
+			}
+			targetSets := nameObserved[target]
+			for _, targetSet := range targetSets {
+				if targetSet.Type != "A" || targetSet.AliasTarget != lbName {
+					return false
+				}
+			}
+			return 0 < len(targetSets)
+		}
+		for _, name := range domain.Names {
+			if !splitNames[name.Name] {
+				continue
+			}
+			reason := ""
+			if len(nameObserved[name.Name]) == 0 {
+				reason = "holds no A set, so the run would publish it"
+			}
+			for _, rrset := range nameObserved[name.Name] {
+				switch {
+				case rrset.Type == "CNAME":
+					reason = fmt.Sprintf("holds %s, so its answer follows that name's", rrset)
+				case reason == "" && !answersLb(rrset.AliasTarget):
+					reason = fmt.Sprintf("answers otherwise today (%s)", rrset)
+				}
+			}
+			if reason != "" {
+				delete(countryNames, name.Name)
+				delete(splitNames, name.Name)
+				domain.Notes = append(domain.Notes, fmt.Sprintf("--country=%s: %s %s; held for a full sync", input.OnlyCountry, name.Name, reason))
+			}
+		}
+	}
+	// whether the run may change a set
+	selects := func(rrset *route53Rrset) bool {
+		if input.OnlyCountry != "" {
+			return rrset.Type == "A" && countryNames[rrset.Name]
+		}
+		return input.selectsRoute53(rrset)
+	}
+
 	reconciliation := &route53Reconciliation{zoneId: zoneId, reuseChecks: map[string]string{}}
-	// with --host, the changes the run neither shows nor applies
+	// with --host or --country, the changes the run neither shows nor applies
 	held := 0
 	neededChecks := map[string]bool{}
 	seenCreate := map[string]bool{}
@@ -492,7 +758,7 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 			reconciliation.reuseChecks[key] = existing.Id
 			continue
 		}
-		if !input.selectsRoute53(rrset) {
+		if !selects(rrset) {
 			if !seenHeld[key] {
 				seenHeld[key] = true
 				held++
@@ -527,7 +793,7 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		if ok && route53Same(existing, rrset, reconciliation.reuseChecks) {
 			continue
 		}
-		if !input.selectsRoute53(rrset) {
+		if !selects(rrset) {
 			held++
 			continue
 		}
@@ -537,21 +803,54 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		} else {
 			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: rrset.String()})
 		}
+		if splitNames[rrset.Name] {
+			if ok {
+				reconciliation.undoRestores = append(reconciliation.undoRestores, existing)
+			} else {
+				reconciliation.undoDeletes = append(reconciliation.undoDeletes, rrset)
+			}
+		}
+	}
+	// with --host, the names and members whose A set the derivation still
+	// produces: their AAAA sets, gone from the derivation, are the deletes
+	// the run may make (an interface whose ipv6 was dropped)
+	desiredA := map[string]bool{}
+	for _, rrset := range desired {
+		if rrset.Type == "A" {
+			desiredA[rrset.Name+"|"+rrset.SetId] = true
+		}
 	}
 	for _, rrset := range observed {
 		if _, ok := desiredByKey[rrset.key()]; ok {
 			continue
 		}
-		if input.OnlyHost != "" {
+		if input.OnlyHost != "" && !(input.selectsRoute53(rrset) && rrset.Type == "AAAA" && desiredA[rrset.Name+"|"+rrset.SetId]) {
+			held++
+			continue
+		}
+		if input.OnlyCountry != "" && !selects(rrset) {
 			held++
 			continue
 		}
 		reconciliation.deletes = append(reconciliation.deletes, rrset)
 		reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "-", What: rrset.String()})
+		if splitNames[rrset.Name] {
+			reconciliation.undoRestores = append(reconciliation.undoRestores, rrset)
+		}
+	}
+	deleted := map[string]bool{}
+	for _, rrset := range reconciliation.deletes {
+		deleted[rrset.key()] = true
+	}
+	reconciliation.kept = map[string]bool{}
+	for _, rrset := range observed {
+		if !deleted[rrset.key()] {
+			reconciliation.kept[rrset.Name+"|"+rrset.Type] = true
+		}
 	}
 	for _, check := range checks {
 		if check.Ours && !(check.Reusable && neededChecks[check.Config.key()]) {
-			if input.OnlyHost != "" {
+			if input.scope() != "" {
 				held++
 				continue
 			}
@@ -559,10 +858,167 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "-", What: fmt.Sprintf("health check %s %s://[%s]:%d%s", check.Id, check.Config.scheme(), check.Config.Address, check.Config.Port, check.Config.Path)})
 		}
 	}
-	if input.OnlyHost != "" {
-		domain.Notes = append(domain.Notes, fmt.Sprintf("--host=%s: %d other changes held back, neither shown nor applied", input.OnlyHost, held))
+	if scope := input.scope(); scope != "" {
+		domain.Notes = append(domain.Notes, fmt.Sprintf("%s: %d other changes held back, neither shown nor applied", scope, held))
 	}
 	return reconciliation, nil
+}
+
+// The name of the domain's multi answer when the zone holds none of its sets
+// (observed reads every name the derivation produces), else "": a multi answer
+// the zone holds is published, and one the domain does not derive is no
+// multi answer to publish.
+func route53UnpublishedMultiAnswer(domain *dnsDomain, observed []*route53Rrset) string {
+	for _, name := range domain.Names {
+		if name.Kind != dnsMultiAnswer {
+			continue
+		}
+		for _, rrset := range observed {
+			if rrset.Name == name.Name {
+				return ""
+			}
+		}
+		return name.Name
+	}
+	return ""
+}
+
+// The domain as a run renders it before its multi answer is published: the
+// names without the multi answer, and each split name with the one A answer
+// of its target. The domain itself is left as derived.
+func dnsDomainWithoutMultiAnswer(domain *dnsDomain) *dnsDomain {
+	names := []*dnsName{}
+	for _, name := range domain.Names {
+		if name.Kind == dnsMultiAnswer {
+			continue
+		}
+		if 0 < len(name.MultiAnswerCountries) {
+			unsplit := *name
+			unsplit.MultiAnswerCountries = nil
+			unsplit.MultiAnswerTarget = ""
+			name = &unsplit
+		}
+		names = append(names, name)
+	}
+	return &dnsDomain{Domain: domain.Domain, Registrar: domain.Registrar, Primary: domain.Primary, Names: names}
+}
+
+// The change batch that undoes a --country run's changes at the names it
+// splits: the sets it writes there that did not exist are deleted first,
+// exactly as the run writes them, then the sets it deletes or overwrites
+// there are written back as route53 held them. One batch, so the names never
+// go unanswered.
+func (self *route53Reconciliation) undoChanges() []types.Change {
+	changes := []types.Change{}
+	for _, rrset := range self.undoDeletes {
+		changes = append(changes, types.Change{Action: types.ChangeActionDelete, ResourceRecordSet: route53RecordSet(rrset, self.zoneId, self.reuseChecks)})
+	}
+	for _, rrset := range self.undoRestores {
+		changes = append(changes, types.Change{Action: types.ChangeActionUpsert, ResourceRecordSet: route53RecordSet(rrset, self.zoneId, nil)})
+	}
+	return changes
+}
+
+// Writes the undo of a --country run (undoChanges) to --undo-out, as the aws
+// cli takes a change batch, and notes the command that applies it. A run that
+// changes nothing at the split names leaves the file as it is, so a rerun of
+// an applied sync never replaces the undo of the first run.
+func (self *route53Reconciliation) writeUndo(domain *dnsDomain, input dnsPlanInput) error {
+	if input.UndoOut == "" {
+		return nil
+	}
+	changes := self.undoChanges()
+	if len(changes) == 0 {
+		domain.Notes = append(domain.Notes, fmt.Sprintf("--undo-out: no changes at the names --country=%s splits, %s left as it is", input.OnlyCountry, input.UndoOut))
+		return nil
+	}
+	batchJson, err := route53ChangeBatchJson(fmt.Sprintf("undo of warpctl dns sync %s --country=%s", input.Env, input.OnlyCountry), changes)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(input.UndoOut, batchJson, 0644); err != nil {
+		return fmt.Errorf("--undo-out: %w", err)
+	}
+	domain.Notes = append(domain.Notes, fmt.Sprintf("undo (%d changes): aws route53 change-resource-record-sets --hosted-zone-id %s --change-batch file://%s", len(changes), self.zoneId, input.UndoOut))
+	return nil
+}
+
+// A change batch as json, in the form the aws cli takes (`aws route53
+// change-resource-record-sets --change-batch file://...`): each set with the
+// fields the api calls send, and nothing unset.
+func route53ChangeBatchJson(comment string, changes []types.Change) ([]byte, error) {
+	type geoLocation struct {
+		ContinentCode   string `json:",omitempty"`
+		CountryCode     string `json:",omitempty"`
+		SubdivisionCode string `json:",omitempty"`
+	}
+	type aliasTarget struct {
+		HostedZoneId         string
+		DNSName              string
+		EvaluateTargetHealth bool
+	}
+	type resourceRecord struct {
+		Value string
+	}
+	type resourceRecordSet struct {
+		Name             string
+		Type             string
+		SetIdentifier    string           `json:",omitempty"`
+		Weight           *int64           `json:",omitempty"`
+		MultiValueAnswer *bool            `json:",omitempty"`
+		GeoLocation      *geoLocation     `json:",omitempty"`
+		TTL              *int64           `json:",omitempty"`
+		ResourceRecords  []resourceRecord `json:",omitempty"`
+		AliasTarget      *aliasTarget     `json:",omitempty"`
+		HealthCheckId    string           `json:",omitempty"`
+	}
+	type change struct {
+		Action            string
+		ResourceRecordSet resourceRecordSet
+	}
+	batch := struct {
+		Comment string
+		Changes []change
+	}{Comment: comment, Changes: []change{}}
+	for _, c := range changes {
+		set := c.ResourceRecordSet
+		// what route53RecordSet renders, and no more
+		if set.AZAffinity != nil || set.CidrRoutingConfig != nil || set.Failover != "" || set.GeoProximityLocation != nil || set.Region != "" || set.TrafficPolicyInstanceId != nil {
+			return nil, fmt.Errorf("%s %s: a routing policy the change batch json does not carry", aws.ToString(set.Name), set.Type)
+		}
+		jsonSet := resourceRecordSet{
+			Name:             aws.ToString(set.Name),
+			Type:             string(set.Type),
+			SetIdentifier:    aws.ToString(set.SetIdentifier),
+			Weight:           set.Weight,
+			MultiValueAnswer: set.MultiValueAnswer,
+			TTL:              set.TTL,
+			HealthCheckId:    aws.ToString(set.HealthCheckId),
+		}
+		if set.GeoLocation != nil {
+			jsonSet.GeoLocation = &geoLocation{
+				ContinentCode:   aws.ToString(set.GeoLocation.ContinentCode),
+				CountryCode:     aws.ToString(set.GeoLocation.CountryCode),
+				SubdivisionCode: aws.ToString(set.GeoLocation.SubdivisionCode),
+			}
+		}
+		for _, record := range set.ResourceRecords {
+			jsonSet.ResourceRecords = append(jsonSet.ResourceRecords, resourceRecord{Value: aws.ToString(record.Value)})
+		}
+		if set.AliasTarget != nil {
+			jsonSet.AliasTarget = &aliasTarget{
+				HostedZoneId:         aws.ToString(set.AliasTarget.HostedZoneId),
+				DNSName:              aws.ToString(set.AliasTarget.DNSName),
+				EvaluateTargetHealth: set.AliasTarget.EvaluateTargetHealth,
+			}
+		}
+		batch.Changes = append(batch.Changes, change{Action: string(c.Action), ResourceRecordSet: jsonSet})
+	}
+	batchJson, err := json.MarshalIndent(batch, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(batchJson, '\n'), nil
 }
 
 // route53Same reports whether an observed set already matches a desired one,
@@ -571,7 +1027,19 @@ func route53Same(observed *route53Rrset, desired *route53Rrset, reuseChecks map[
 	if observed.AliasTarget != desired.AliasTarget || observed.Weight != desired.Weight {
 		return false
 	}
-	if desired.AliasTarget == "" && (observed.Ttl != desired.Ttl || !stringsEqual(observed.Values, desired.Values)) {
+	if observed.MultiValue != desired.MultiValue || observed.GeoLocation != desired.GeoLocation {
+		return false
+	}
+	observedValues := observed.Values
+	if observed.Type == route53TypeHttps {
+		// in one spelling, as the desired values are
+		observedValues = []string{}
+		for _, value := range observed.Values {
+			observedValues = append(observedValues, route53NormalizeHttpsValue(value))
+		}
+		sort.Strings(observedValues)
+	}
+	if desired.AliasTarget == "" && (observed.Ttl != desired.Ttl || !stringsEqual(observedValues, desired.Values)) {
 		return false
 	}
 	wantCheck := ""
@@ -591,12 +1059,19 @@ func (self *route53Provider) Plan(domain *dnsDomain, input dnsPlanInput) ([]dnsC
 	if err != nil {
 		return nil, err
 	}
+	if err := reconciliation.writeUndo(domain, input); err != nil {
+		return nil, err
+	}
 	return reconciliation.changes, nil
 }
 
 func (self *route53Provider) Apply(domain *dnsDomain, input dnsPlanInput) ([]dnsChange, error) {
 	reconciliation, err := self.reconcile(domain, input)
 	if err != nil {
+		return nil, err
+	}
+	// the undo before any change, so a run that fails partway leaves it too
+	if err := reconciliation.writeUndo(domain, input); err != nil {
 		return nil, err
 	}
 	// health checks first, so the sets can reference them
@@ -630,23 +1105,36 @@ func (self *route53Provider) Apply(domain *dnsDomain, input dnsPlanInput) ([]dns
 			return nil, fmt.Errorf("route53 tag health check %s: %w", id, err)
 		}
 	}
-	changes := []types.Change{}
-	for _, rrset := range reconciliation.deletes {
-		changes = append(changes, types.Change{Action: types.ChangeActionDelete, ResourceRecordSet: route53RecordSet(rrset, reconciliation.zoneId, reconciliation.reuseChecks)})
+	// route53 refuses an alias to a record the same batch creates ("Tried
+	// to create an alias that targets ... but that target was not found":
+	// the first `--host` publish of an edge's proxy names, whose wildcard
+	// aliases the new name, 2026-11-30). The changes go in passes: the
+	// deletes, aliases first, and every set but an alias to a target this
+	// run creates; then, once the pass is INSYNC, the aliases to the
+	// targets it created, and so on. With no such alias, one pass, as
+	// before.
+	passes := route53UpsertPasses(reconciliation.upserts, reconciliation.kept)
+	if len(passes) == 0 {
+		passes = [][]*route53Rrset{nil}
 	}
-	for _, rrset := range reconciliation.upserts {
-		changes = append(changes, types.Change{Action: types.ChangeActionUpsert, ResourceRecordSet: route53RecordSet(rrset, reconciliation.zoneId, reconciliation.reuseChecks)})
-	}
-	for start := 0; start < len(changes); start += route53ChangeBatchSize {
-		end := start + route53ChangeBatchSize
-		if len(changes) < end {
-			end = len(changes)
+	for i, pass := range passes {
+		changes := []types.Change{}
+		if i == 0 {
+			for _, rrset := range route53DeleteOrder(reconciliation.deletes) {
+				changes = append(changes, types.Change{Action: types.ChangeActionDelete, ResourceRecordSet: route53RecordSet(rrset, reconciliation.zoneId, reconciliation.reuseChecks)})
+			}
 		}
-		if _, err := self.api.ChangeResourceRecordSets(self.ctx, &route53.ChangeResourceRecordSetsInput{
-			HostedZoneId: aws.String(reconciliation.zoneId),
-			ChangeBatch:  &types.ChangeBatch{Comment: aws.String("warpctl dns sync " + input.Env), Changes: changes[start:end]},
-		}); err != nil {
-			return nil, fmt.Errorf("route53 change record sets: %w", err)
+		for _, rrset := range pass {
+			changes = append(changes, types.Change{Action: types.ChangeActionUpsert, ResourceRecordSet: route53RecordSet(rrset, reconciliation.zoneId, reconciliation.reuseChecks)})
+		}
+		changeIds, err := self.changeRecordSets(reconciliation.zoneId, input.Env, changes)
+		if err != nil {
+			return nil, err
+		}
+		if i < len(passes)-1 {
+			if err := self.waitInsync(changeIds); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, check := range reconciliation.deleteChecks {
@@ -664,15 +1152,124 @@ func (self *route53Provider) Apply(domain *dnsDomain, input dnsPlanInput) ([]dns
 	return reconciliation.changes, nil
 }
 
-// route53RecordSet renders a normalized set for a change batch.
+// changeRecordSets sends the changes in batches of route53ChangeBatchSize, in
+// order, and returns the change ids route53 gave the batches.
+func (self *route53Provider) changeRecordSets(zoneId string, env string, changes []types.Change) ([]string, error) {
+	changeIds := []string{}
+	for start := 0; start < len(changes); start += route53ChangeBatchSize {
+		end := start + route53ChangeBatchSize
+		if len(changes) < end {
+			end = len(changes)
+		}
+		out, err := self.api.ChangeResourceRecordSets(self.ctx, &route53.ChangeResourceRecordSetsInput{
+			HostedZoneId: aws.String(zoneId),
+			ChangeBatch:  &types.ChangeBatch{Comment: aws.String("warpctl dns sync " + env), Changes: changes[start:end]},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("route53 change record sets: %w", err)
+		}
+		if out != nil && out.ChangeInfo != nil && out.ChangeInfo.Id != nil {
+			changeIds = append(changeIds, aws.ToString(out.ChangeInfo.Id))
+		}
+	}
+	return changeIds, nil
+}
+
+// waitInsync waits until route53 reports every change INSYNC, for at most
+// route53InsyncTimeout in all.
+func (self *route53Provider) waitInsync(changeIds []string) error {
+	waiter := route53.NewResourceRecordSetsChangedWaiter(self.api, func(o *route53.ResourceRecordSetsChangedWaiterOptions) {
+		o.MinDelay = route53InsyncMinDelay
+		o.MaxDelay = route53InsyncMaxDelay
+	})
+	deadline := time.Now().Add(route53InsyncTimeout)
+	for _, changeId := range changeIds {
+		if err := waiter.Wait(self.ctx, &route53.GetChangeInput{Id: aws.String(changeId)}, time.Until(deadline)); err != nil {
+			return fmt.Errorf("route53 change %s not INSYNC: %w", changeId, err)
+		}
+	}
+	return nil
+}
+
+// route53UpsertPasses orders the upserts into passes route53 accepts: an
+// alias to a target (name and type) that is not kept (see
+// route53Reconciliation) and that this run writes goes in the pass after the
+// last one that writes the target. Every other set goes in the first pass,
+// and a chain of new aliases takes one pass per link. Aliases that only
+// target each other (a cycle, which the derivation never produces) go
+// together in a last pass, for route53 to judge.
+func route53UpsertPasses(upserts []*route53Rrset, kept map[string]bool) [][]*route53Rrset {
+	unwritten := map[string]int{}
+	for _, rrset := range upserts {
+		unwritten[rrset.Name+"|"+rrset.Type]++
+	}
+	passes := [][]*route53Rrset{}
+	pending := upserts
+	for len(pending) > 0 {
+		pass := []*route53Rrset{}
+		rest := []*route53Rrset{}
+		for _, rrset := range pending {
+			target := rrset.AliasTarget + "|" + rrset.Type
+			if rrset.AliasTarget != "" && !kept[target] && 0 < unwritten[target] {
+				rest = append(rest, rrset)
+			} else {
+				pass = append(pass, rrset)
+			}
+		}
+		if len(pass) == 0 {
+			pass, rest = rest, nil
+		}
+		for _, rrset := range pass {
+			unwritten[rrset.Name+"|"+rrset.Type]--
+		}
+		passes = append(passes, pass)
+		pending = rest
+	}
+	return passes
+}
+
+// route53DeleteOrder puts alias deletes before the others, keeping their
+// order, so a delete split across batches never removes an alias's target
+// before the alias.
+func route53DeleteOrder(deletes []*route53Rrset) []*route53Rrset {
+	ordered := []*route53Rrset{}
+	for _, rrset := range deletes {
+		if rrset.AliasTarget != "" {
+			ordered = append(ordered, rrset)
+		}
+	}
+	for _, rrset := range deletes {
+		if rrset.AliasTarget == "" {
+			ordered = append(ordered, rrset)
+		}
+	}
+	return ordered
+}
+
+// route53RecordSet renders a normalized set for a change batch: an observed
+// set exactly as route53 holds it (a delete must name it so), a desired one as
+// the sync writes it.
 func route53RecordSet(rrset *route53Rrset, zoneId string, checks map[string]string) *types.ResourceRecordSet {
 	set := &types.ResourceRecordSet{Name: aws.String(rrset.Name + "."), Type: types.RRType(rrset.Type)}
 	if rrset.SetId != "" {
 		set.SetIdentifier = aws.String(rrset.SetId)
-		set.Weight = aws.Int64(rrset.Weight)
+		// one routing policy per set: a multivalue or geolocation set takes
+		// no weight
+		switch {
+		case rrset.MultiValue:
+			set.MultiValueAnswer = aws.Bool(true)
+		case rrset.GeoLocation != "":
+			set.GeoLocation = route53GeoLocation(rrset.GeoLocation)
+		default:
+			set.Weight = aws.Int64(rrset.Weight)
+		}
 	}
 	if rrset.AliasTarget != "" {
-		set.AliasTarget = &types.AliasTarget{HostedZoneId: aws.String(zoneId), DNSName: aws.String(rrset.AliasTarget + "."), EvaluateTargetHealth: false}
+		aliasZoneId := zoneId
+		if rrset.AliasZoneId != "" {
+			aliasZoneId = rrset.AliasZoneId
+		}
+		set.AliasTarget = &types.AliasTarget{HostedZoneId: aws.String(aliasZoneId), DNSName: aws.String(rrset.AliasTarget + "."), EvaluateTargetHealth: rrset.EvaluateTargetHealth}
 	} else {
 		set.TTL = aws.Int64(rrset.Ttl)
 		for _, value := range rrset.Values {

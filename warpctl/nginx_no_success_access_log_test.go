@@ -333,35 +333,35 @@ func TestNginxWritesNoAccessLogLineForSuccessesOnNoSuccessAccessLogPaths(t *test
 	}{
 		{
 			request: lbRequest{method: "POST", url: "https://test-svc-b.example.com/connect/control?status=500&m=logged-marker-1", status: http.StatusInternalServerError},
-			line:    `test-svc-b.example.com "POST /connect/control?status=500&m=logged-marker-1 HTTP/1.1" 500 `,
+			line:    `test-svc-b.example.com "POST /connect/control HTTP/1.1" 500 `,
 		},
 		{
 			request: lbRequest{method: "GET", url: "https://test-svc-b.example.com/hello?status=429&m=logged-marker-2", status: http.StatusTooManyRequests},
-			line:    `test-svc-b.example.com "GET /hello?status=429&m=logged-marker-2 HTTP/1.1" 429 `,
+			line:    `test-svc-b.example.com "GET /hello HTTP/1.1" 429 `,
 		},
 		{
 			request: lbRequest{method: "GET", url: "https://test-svc-b.example.com/hello/?m=logged-marker-3", status: http.StatusOK},
-			line:    `test-svc-b.example.com "GET /hello/?m=logged-marker-3 HTTP/1.1" 200 `,
+			line:    `test-svc-b.example.com "GET /hello/ HTTP/1.1" 200 `,
 		},
 		{
 			request: lbRequest{method: "GET", url: "https://test-svc-b.example.com/hellos?m=logged-marker-4", status: http.StatusOK},
-			line:    `test-svc-b.example.com "GET /hellos?m=logged-marker-4 HTTP/1.1" 200 `,
+			line:    `test-svc-b.example.com "GET /hellos HTTP/1.1" 200 `,
 		},
 		{
 			request: lbRequest{method: "POST", url: "https://test-svc-b.example.com/connect/control/x?m=logged-marker-5", status: http.StatusOK},
-			line:    `test-svc-b.example.com "POST /connect/control/x?m=logged-marker-5 HTTP/1.1" 200 `,
+			line:    `test-svc-b.example.com "POST /connect/control/x HTTP/1.1" 200 `,
 		},
 		{
 			request: lbRequest{method: "GET", url: "https://test-svc-b.example.com/other?m=logged-marker-6", status: http.StatusOK},
-			line:    `test-svc-b.example.com "GET /other?m=logged-marker-6 HTTP/1.1" 200 `,
+			line:    `test-svc-b.example.com "GET /other HTTP/1.1" 200 `,
 		},
 		{
 			request: lbRequest{method: "GET", url: "https://test-svc-a.example.com/hello?m=logged-marker-7", status: http.StatusOK},
-			line:    `test-svc-a.example.com "GET /hello?m=logged-marker-7 HTTP/1.1" 200 `,
+			line:    `test-svc-a.example.com "GET /hello HTTP/1.1" 200 `,
 		},
 		{
 			request: lbRequest{method: "GET", url: "http://test-svc-b.example.com/hello?m=logged-marker-8", status: http.StatusMovedPermanently},
-			line:    `test-svc-b.example.com "GET /hello?m=logged-marker-8 HTTP/1.1" 301 `,
+			line:    `test-svc-b.example.com "GET /hello HTTP/1.1" 301 `,
 		},
 	}
 	for _, loggedRequest := range loggedRequests {
@@ -393,9 +393,22 @@ func TestNginxWritesNoAccessLogLineForSuccessesOnNoSuccessAccessLogPaths(t *test
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	// the access log writes a request's path and never its query, so a quieted
+	// answer is told by its host, path and status
+	quietedLines := []string{
+		`test-svc-b.example.com "POST /connect/control HTTP/1.1" 200 `,
+		`test-svc-b.example.com "GET /hello HTTP/1.1" 200 `,
+		`test-svc-b.example.com "GET /hello HTTP/1.1" 204 `,
+		`test-svc-b.example.com "GET /connect//control HTTP/1.1" 200 `,
+	}
 	for _, line := range strings.Split(strings.TrimSpace(accessLog), "\n") {
-		if strings.Contains(line, "unlogged-marker") {
-			t.Errorf("the access log has a line for a quieted answer: %q", line)
+		if strings.Contains(line, "marker") || strings.Contains(strings.ToLower(line), "drift.example") {
+			t.Errorf("the access log has a line for a quieted answer, or a query: %q", line)
+		}
+		for _, quietedLine := range quietedLines {
+			if strings.Contains(line, quietedLine) {
+				t.Errorf("the access log has a line for a quieted answer: %q", line)
+			}
 		}
 	}
 }

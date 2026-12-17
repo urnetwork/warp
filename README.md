@@ -167,13 +167,13 @@ versions:
             # service_rate_limit:
             #     requests_per_minute: 3000
             #     burst: 1000
-            # (default false) if true, the lb's access log writes a request to
+            # (default false) says the lb's access log must write a request to
             # this service as its method, path and protocol, never its query
-            # string, on every name the service is served by: its own hosts
-            # and aliases, and the lb hosts when it is lb_exposed, which then
-            # log every request that way. For a service whose urls may carry
-            # what no log may hold. nginx's error entries drop every query
-            # string, whatever the host.
+            # string. The lb's access log now writes every request on every
+            # host that way, with no User-Agent, and nginx's error entries drop
+            # every query string, whatever the host, so this changes nothing
+            # in the generated config; a service whose urls may carry what no
+            # log may hold still sets it.
             # log_uri: true
             # path prefixes of this service the lb serves only to the sources
             # listed, answering every other source 403 before the service sees
@@ -239,6 +239,24 @@ versions:
             # block_overrides:
             #     g4:
             #         cores: 10
+            # settings that replace the service's own on one host, keyed by the
+            # host as `hosts` lists it, so a host-pinned service needs a hosts
+            # list. `interface` places the service beside one front of the
+            # host rather than behind it: the service gets that interface's
+            # units (`<service>-<interface>`, with the interface's routing
+            # table, docker network and fwmark, as on a transparent interface)
+            # and no plain units there, no front of the host (nginx or lb_alt)
+            # proxies it, the router in front opens its public_ports on the
+            # interface, and the host's expose aliases resolve to the
+            # interface's addresses. A host-pinned service with public_ports
+            # on a host whose lb interfaces all run a front must name one.
+            # `memory_limit` and `cores` replace the service's on that host; a
+            # block override's cores still win for its block.
+            # host_overrides:
+            #     ex-us-tst-1-edge-0.primary.example:
+            #         interface: en0
+            #         memory_limit: 28GiB
+            #         cores: 8
 
 ```
 
@@ -255,6 +273,8 @@ A new config version restarts every running service that mounts config, so it ta
 ## What is vault?
 
 This is where you put sensistive files that should never be in a docker repo. These are usually stored in some encrypoted way and set up on the target host in some secure way.
+
+A service with the vault mounted (`mount: vault: yes`, the default) sees the whole vault home. Files that only some services may read go in the host's scoped vault home instead, `$WARP_HOME/vault-scoped` (`WARP_SCOPED_VAULT_HOME`, or `scopedVaultHome` in `warp.json`), which no unit mounts whole. A service gets one of them by listing it in its `secret_files`; each listed file is mounted read-only at `/srv/warp/secrets/<file>`, taken from `<scoped>/<env>/<file>`, `<scoped>/<file>`, `<vault>/<env>/<file>` or `<vault>/<file>`, the first that exists. A symlink at any of them is refused.
 
 
 ## TLS certificates
@@ -521,8 +541,10 @@ nat is IPv4-only, so these are. A rewrite of a port that is served on the
 interface, or two rewrites of one public port, is refused.
 
 A lan router (`class: lan`) bridges every port but the WAN into the
-regional lan `192.168.nm.0/24`, advertises `<prefix>:nm00::/64` on the
-bridge with itself as the resolver on both families, and pins the hosts by
+regional lan `192.168.nm.0/24`, or carries the lan on one port behind a
+hardware switch when `lan_port` names it (no bridge, the same addresses and
+adverts), advertises `<prefix>:nm00::/64` on it with itself as the resolver
+on both families, and pins the hosts by
 dhcp to the `lan_hosts` block of `config/<env>/settings.yml` (host name to
 `ip` and `mac`; every `routes` address of the per host settings that lies
 in the lan must agree with it). `run-routers.sh --update-settings` seeds
@@ -676,11 +698,18 @@ services the `dns` block lists in `other_domain_services` (the web service).
 On cloudflare an alias is a CNAME, a single family alias carries the
 addresses since a CNAME cannot, and the sync never flips whether a name is
 proxied: an existing proxied name stays proxied (with the automatic ttl), a
-new name starts unproxied. A name the `dns` block lists in `unproxied` must
-never be proxied, since a proxy terminates its TLS: while cloudflare proxies
-one, `plan` and `sync` refuse that domain before any change, whether or not
-the version derives the name, so a person turns the proxy off (QD-012's key
-origin). The `dns` block also sets the record `ttl` (60)
+new name starts unproxied. The exception is the names that are never proxied
+(`cloudflareNeverProxiedNames` in `warpctl/dns_cloudflare.go`:
+`sidecar.ur.io`), which are served only from the LB fronts: their records
+are always unproxied, an alias of one carries its target's addresses rather
+than a CNAME, whose answer would be the target's, proxied or not, and a
+proxied record found at one is set unproxied, with a note, even when the
+derivation does not produce the name or lists it as `unmanaged`. A name the
+`dns` block lists in `unproxied` must never be proxied either, since a proxy
+terminates its TLS: while cloudflare proxies one, `plan` and `sync` refuse
+that domain before any change, whether or not the version derives the name,
+so a person turns the proxy off (QD-012's key origin). The `dns` block also
+sets the record `ttl` (60)
 and lists `unmanaged` names the sync never touches even though they are
 derived, such as an apex that fronts a CDN. Its `records` declare names the
 version cannot derive (§19.5's W11): each a `name` under a registrar domain,

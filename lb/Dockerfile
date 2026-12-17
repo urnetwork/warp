@@ -1,8 +1,14 @@
-# The lb offers X25519MLKEM768 first (warpctl/config.go's ssl_ecdh_curve),
-# which needs OpenSSL 3.5; Ubuntu 24.04 has 3.0, so both stages are on 26.04
+# Ubuntu 26.04 LTS ships OpenSSL 3.5, the first OpenSSL with the hybrid
+# post-quantum key exchange X25519MLKEM768 that the generated config offers
+# first (warpctl/config.go), and which a sidecar's own client requires
 # (sidecar DESIGN §19, owner decision 821's answer 4; question
-# sig-plan-lb-openssl). Each stage refuses an older OpenSSL.
-FROM ubuntu:26.04 AS nginx-build
+# sig-plan-lb-openssl). Ubuntu 24.04's OpenSSL 3.0 does not know it, and
+# nginx refuses to start with that config; each stage refuses an older
+# OpenSSL. Both stages use the official multi-arch index, pinned by digest
+# like the nginx source below; change the tag and the digest together.
+ARG UBUNTU_IMAGE=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+
+FROM ${UBUNTU_IMAGE} AS nginx-build
 
 # This is the first upstream nginx commit that can emit PROXY protocol v2 to
 # UDP backends. Pin both the immutable commit and the downloaded source bytes;
@@ -15,19 +21,24 @@ RUN apt-get update \
         build-essential \
         ca-certificates \
         curl \
+        libarchive-tools \
         libpcre2-dev \
         libssl-dev \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/* \
     && dpkg --compare-versions "$(dpkg-query --showformat='${Version}' --show libssl-dev)" ge 3.5
 
+# The amd64 stages run under emulation on an arm64 build machine, where Ubuntu
+# 26.04's GNU tar cannot extract ("Cannot mkdir: Function not implemented").
+# libarchive's bsdtar can, so the verified source is extracted with it on both
+# platforms (dockerfile_source_extract_test.go).
 WORKDIR /src
 RUN curl --fail --location --retry 3 \
         --output nginx.tar.gz \
         "https://codeload.github.com/nginx/nginx/tar.gz/${NGINX_COMMIT}" \
     && echo "${NGINX_SOURCE_SHA256}  nginx.tar.gz" | sha256sum --check --strict \
     && mkdir nginx \
-    && tar --extract --gzip --file nginx.tar.gz --directory nginx --strip-components=1 \
+    && bsdtar -xf nginx.tar.gz -C nginx --strip-components 1 \
     && rm nginx.tar.gz
 
 WORKDIR /src/nginx
@@ -70,7 +81,7 @@ RUN ./auto/configure \
     && strip objs/nginx \
     && objs/nginx -V
 
-FROM ubuntu:26.04
+FROM ${UBUNTU_IMAGE}
 
 ARG TARGETPLATFORM
 ARG warp_env
@@ -110,6 +121,15 @@ RUN ldd /usr/sbin/nginx \
     && nginx -V \
     && openssl version \
     && openssl version | awk '{ split($2, v, "."); exit !(3 < v[1] || (v[1] == 3 && 5 <= v[2])) }'
+
+# The generated config offers X25519MLKEM768 first. Fail the image build, not
+# the lb at start, if this nginx and its OpenSSL cannot load that group.
+RUN printf '%s\n' \
+        'events {}' \
+        'http { server { listen 127.0.0.1:9443 ssl; ssl_reject_handshake on; ssl_ecdh_curve X25519MLKEM768; } }' \
+        >/tmp/hybrid-group-check.conf \
+    && nginx -t -c /tmp/hybrid-group-check.conf \
+    && rm /tmp/hybrid-group-check.conf
 
 RUN openssl dhparam -dsaparam -out /etc/nginx/dhparam.pem 4096
 

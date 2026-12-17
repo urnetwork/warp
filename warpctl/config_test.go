@@ -47,6 +47,7 @@ func setTestWarpHome(t *testing.T, home string) {
 	t.Setenv("WARP_HOME", home)
 	t.Setenv("WARP_VERSION_HOME", home)
 	t.Setenv("WARP_VAULT_HOME", "")
+	t.Setenv("WARP_SCOPED_VAULT_HOME", "")
 	t.Setenv("WARP_CONFIG_HOME", "")
 	t.Setenv("WARP_SITE_HOME", "")
 	t.Setenv("WARP_RUN_HOME", "")
@@ -57,6 +58,7 @@ func setTestWarpHome(t *testing.T, home string) {
 func TestSetTestWarpHomeIsolatesInheritedPaths(t *testing.T) {
 	inheritedHome := t.TempDir()
 	t.Setenv("WARP_VAULT_HOME", filepath.Join(inheritedHome, "vault"))
+	t.Setenv("WARP_SCOPED_VAULT_HOME", filepath.Join(inheritedHome, "vault-scoped"))
 	t.Setenv("WARP_CONFIG_HOME", filepath.Join(inheritedHome, "config"))
 	t.Setenv("WARP_SITE_HOME", filepath.Join(inheritedHome, "site"))
 	t.Setenv("WARP_RUN_HOME", filepath.Join(inheritedHome, "run"))
@@ -68,6 +70,7 @@ func TestSetTestWarpHomeIsolatesInheritedPaths(t *testing.T) {
 	settings := getWarpState().warpSettings
 	for name, got := range map[string]string{
 		"vault":        settings.RequireVaultHome(),
+		"vault-scoped": settings.RequireScopedVaultHome(),
 		"config":       settings.RequireConfigHome(),
 		"site":         settings.RequireSiteHome(),
 		"run":          settings.RequireRunHome(),
@@ -405,6 +408,57 @@ func TestNginxConfigCorsCarriesX402Headers(t *testing.T) {
 	}{
 		{"add_header 'Access-Control-Allow-Headers' '", []string{"X-UR-X402", "PAYMENT-SIGNATURE", "X-PAYMENT", "Content-Type", "Authorization"}},
 		{"add_header 'Access-Control-Expose-Headers' '", []string{"PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-PAYMENT-RESPONSE"}},
+	} {
+		count := 0
+		for blockName, config := range nginxConfig.Generate() {
+			for _, line := range strings.Split(config, "\n") {
+				i := strings.Index(line, directive.prefix)
+				if i < 0 {
+					continue
+				}
+				count += 1
+				headers := line[i+len(directive.prefix):]
+				headers = headers[:strings.Index(headers, "'")]
+				for _, required := range directive.required {
+					if !slices.Contains(strings.Split(headers, ","), required) {
+						t.Errorf("block %s: %s%s' does not name %s", blockName, directive.prefix, headers, required)
+					}
+				}
+			}
+		}
+		if count == 0 {
+			t.Fatalf("generated config has no %s directive", directive.prefix)
+		}
+	}
+}
+
+// A browser client of an API POST that deduplicates (server
+// router/idempotency.go) sends the operation's key in X-UR-Idempotency-Key,
+// or in the IETF draft's Idempotency-Key, reads Idempotent-Replayed on a
+// replayed answer, and reads Retry-After on the 409 or 503 that asks it to
+// retry with the same key. None of these is CORS-safelisted, so every
+// generated CORS block must allow both request headers and expose both
+// response headers: without the allow list the browser refuses the keyed POST
+// at its preflight, and the request never leaves. Before this change the
+// lists named none of them.
+func TestNginxConfigCorsCarriesIdempotencyHeaders(t *testing.T) {
+	servicesYaml, err := testServicesFS.ReadFile("testdata/services.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env, _ := setupTestVaultWithTLS(t, servicesYaml)
+	nginxConfig, err := NewNginxConfig(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, directive := range []struct {
+		prefix   string
+		required []string
+	}{
+		{"add_header 'Access-Control-Allow-Headers' '", []string{"Idempotency-Key", "X-UR-Idempotency-Key"}},
+		{"add_header 'Access-Control-Expose-Headers' '", []string{"Idempotent-Replayed", "Retry-After"}},
 	} {
 		count := 0
 		for blockName, config := range nginxConfig.Generate() {

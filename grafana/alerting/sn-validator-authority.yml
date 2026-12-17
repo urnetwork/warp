@@ -1,0 +1,161 @@
+# The SN25 validator's standing authority, as each api process's reserved
+# upload lane holds it (server api/reserved_upload_authority_metrics.go; sn
+# EPOCH-CLOSE-AUTONOMY.md B1 and B6). Beside sn-validator.yml, which reads the
+# gauges snow publishes, and sn-validator-api.yml, which reads whether the lane
+# started.
+#
+# B1, the treasury production approval. The validator steers only inside the
+# owner-signed approval's native window, and the api's lane admits the
+# validator's uploads only inside the window of the approval it loaded from its
+# pinned validator config. Renewals have come every ~68 days, with no warning
+# but the calendar. When the window ends the validator stops steering and the
+# lane refuses its uploads; the stopgap keeps UID 1's weights in reserve mode
+# (the pool at about 10%), which is the safe default, and the close goes on.
+# A renewal takes days: the owner signs, the approval is installed on the
+# validator, and every api process restarts onto the new pin. So the warning
+# comes 60 days ahead and the page 14 days ahead. Each api process serves the
+# end of the approval it loaded,
+#   urnetwork_api_reserved_upload_approval_valid_through_timestamp_seconds
+# (the newest native head's chain time plus 12 s a block to the approval's last
+# block), and the rules read the earliest end any process serves, so a process
+# left on the old pin after a renewal keeps them firing until it restarts.
+#
+# B6, the native runtime. Subtensor replaces its runtime every few days; one
+# that is neither the approved runtime nor a successor the signed config admits
+# stops the validator's steering until a release that admits it is installed,
+# and the api's lane refuses the validator's uploads, which a validator that
+# admits it needs. SnRuntimeUpgradePending (sn-runtime-upgrade.yml) pages
+# before enactment; this pages after it, when no api process admits the live
+# runtime:
+#   urnetwork_api_reserved_upload_native_runtime_admitted{spec_version,
+#   transaction_version}
+# is 1 or 0 for the runtime at the newest head each process judged. The rule
+# reads each runtime's best answer over 10 minutes, so a process restart (a new
+# instance, no sample for a minute or two) neither resets nor hides it, and one
+# process on a build that admits the runtime clears it.
+#
+# All three are quiet on missing data: a process whose lane has not started
+# serves none of these, which SnValidatorApiLaneOff covers.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: sn-validator-authority
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # The earliest approval end any api process serves is under 60 days away.
+      - uid: sn-treasury-approval-near
+        title: SnTreasuryApprovalNear
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min by (env) (urnetwork_api_reserved_upload_approval_valid_through_timestamp_seconds{env="main",service="api"}) - time()'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [5184000], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: sn-validator, severity: warn}
+        annotations:
+          summary: 'The SN25 validator''s treasury production approval, as the api''s reserved upload lane loaded it, lapses in under 60 days ({{ $values.A }} s; api dashboard, SN25 validator authority row). When it lapses the validator stops steering and the api refuses its uploads; the stopgap keeps UID 1''s weights in reserve mode (the pool at about 10%), the safe default, and the close goes on. Start the renewal now (12-month window, sn EPOCH-CLOSE-AUTONOMY.md B1): the owner signs, the approval is installed on the validator, then every api process restarts onto the new pin. If the validator is already renewed, an api process still on the old pin keeps this firing until it restarts.'
+        isPaused: false
+
+      # The same at 14 days, or already lapsed.
+      - uid: sn-treasury-approval-critical
+        title: SnTreasuryApprovalCritical
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min by (env) (urnetwork_api_reserved_upload_approval_valid_through_timestamp_seconds{env="main",service="api"}) - time()'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1209600], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-validator, severity: page}
+        annotations:
+          summary: 'URGENT: the SN25 validator''s treasury production approval, as the api''s reserved upload lane loaded it, lapses in under 14 days or has lapsed ({{ $values.A }} s; negative is past). Then the validator stops steering and the api refuses its uploads; the stopgap keeps UID 1''s weights in reserve mode (the pool at about 10%), the safe default, and the close goes on, but the pool''s share falls until the renewal is in. Renew now (sn EPOCH-CLOSE-AUTONOMY.md B1): the owner signs, the approval is installed on the validator, then every api process restarts onto the new pin. If the validator is already renewed, an api process still on the old pin keeps this firing until it restarts (api dashboard, SN25 validator authority row).'
+        isPaused: false
+
+      # No api process admits the native runtime it last judged, for 5 minutes.
+      - uid: sn-validator-api-runtime-not-admitted
+        title: SnValidatorApiRuntimeNotAdmitted
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env, spec_version, transaction_version) (max_over_time(urnetwork_api_reserved_upload_native_runtime_admitted{env="main",service="api"}[10m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: sn-validator, severity: page}
+        annotations:
+          summary: 'No api process admits the native runtime {{ $labels.spec_version }}/{{ $labels.transaction_version }}, so the api''s reserved upload lane refuses every SN25 validator upload, and a validator build without it holds steering. The stopgap keeps UID 1''s weights in reserve mode, the safe default, until a release that admits the runtime is installed: review the runtime and add its tuple (sn mainnet/VALIDATOR-PRODUCTION-RUNTIME.md), then ship the validator and the api together. Check state_getRuntimeVersion and the api log line "validator staging refresh failed".'
+        isPaused: false

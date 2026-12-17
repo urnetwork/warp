@@ -15,7 +15,7 @@ import (
 func TestSessionAuthRulesShape(t *testing.T) {
 	groups := loadProvisionedAlertGroups(t, "alerting/session-auth.yml")
 	group, ok := groups["session-auth"]
-	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" || len(group.Rules) != 3 {
+	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" || len(group.Rules) != 4 {
 		t.Fatalf("session-auth group = %+v", group)
 	}
 	for _, want := range []struct {

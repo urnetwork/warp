@@ -1,0 +1,171 @@
+# Product event intake: POST /client/events on the api (server
+# controller/onboarding_client_event_intake.go). Every event a batch carries is
+# counted in urnetwork_onboarding_client_events_total{platform, name, outcome,
+# reason} by the api process that took it: outcome accepted (stored),
+# deduplicated (accepted, already stored once for the network), rejected
+# (refused for good: the answer is still 200 with the event in the rejected
+# list, and the client never resends it) or failed (not stored; the client
+# resends). A platform or name outside the schema is unknown.
+#
+# Nothing counted the refusals before, so a platform could go dark for weeks
+# unseen: every event the Windows app sent was rejected until server
+# a026477fc (its locale was a semicolon list of languages). The rules are on
+# product measurement, not on service health, so they warn and never page.
+#
+# ClientEventsRefusedShareHigh: a platform's rejected events are more than 25%
+# of all its events over the last 6 hours, with at least 40 events in the
+# window. A build whose events the schema refuses refuses nearly all of them,
+# so 25% leaves room for old builds' occasional refusals; 6 hours holds 40
+# events for the low-volume desktop apps (macOS sends about 150 a day) while a
+# broken release is seen within hours, not weeks.
+#
+# ClientEventsIntakeStopped: a platform that had at least 200 accepted events
+# in the day before the last 6 hours has none in those 6 hours. At 200 a day,
+# 6 hours without one is not a quiet night but a stop: a build that cannot
+# send, a sender the api refuses as a whole, or an app whose events stopped
+# being made. It is quiet while the counter has no series at all (the metrics
+# pipeline or every api process is down: other alerts own those), and a
+# platform under the floor (the App Store build in users' hands sends almost
+# none) is not watched.
+#
+# ClientEventsNameRefused: one event name of a platform is at least 90%
+# rejected over the last day, with at least 20 of it in the day, while the
+# platform as a whole is not over ClientEventsRefusedShareHigh's threshold.
+# That is a schema mismatch confined to one event, which the platform's share
+# hides: the desktop apps' offer.declined continue_free was refused until
+# a026477fc while every other event was taken. A name the schema does not know
+# is "unknown", always rejected, so an app release that sends a new event
+# before the api accepts it shows here.
+#
+# A series of the counter starts at a process's first count of its labels,
+# which an increase cannot see: each window reads a series that began inside
+# it whole ((increase and the series offset by the window) or the series),
+# the form the server dashboards' first-count panels use. The instance!=""
+# matcher reads per-process series only, as the dashboards do. The onboarding
+# dashboard's "client event intake" row draws the counts by platform and
+# outcome, the rejections by name and reason, and the rejected share.
+#
+# Only rules are provisioned here. Contact points and the notification-policy
+# tree are reconciled in code by `bringyourctl grafana reconcile-alerting`
+# (server grafana/alert_routing.go): the Slack contact point is the root
+# receiver, so these warnings reach the monitor's Slack channel. Rules fire with
+# a severity label (page | warn). File provisioned rules are read only in the
+# ui; edit this file and redeploy.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: client-events-intake
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      - uid: client-events-refused-share
+        title: ClientEventsRefusedShareHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 21600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(sum by (env, platform) ((increase(urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"}[6h]) and urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"} offset 6h) or urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"}) / sum by (env, platform) ((increase(urnetwork_onboarding_client_events_total{instance!=""}[6h]) and urnetwork_onboarding_client_events_total{instance!=""} offset 6h) or urnetwork_onboarding_client_events_total{instance!=""})) and on (env, platform) (sum by (env, platform) ((increase(urnetwork_onboarding_client_events_total{instance!=""}[6h]) and urnetwork_onboarding_client_events_total{instance!=""} offset 6h) or urnetwork_onboarding_client_events_total{instance!=""}) >= 40)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.25], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: client-events, severity: warn}
+        annotations:
+          summary: 'The api rejected a share of {{ $values.A }} (of 1) of the product events the {{ $labels.platform }} app sent in {{ $labels.env }} over the last 6 hours. A rejection is final (the client never resends it), so those events are lost until the app or the server schema changes. The onboarding dashboard''s client event intake row names the rejected events and their reason class.'
+        isPaused: false
+      - uid: client-events-intake-stopped
+        title: ClientEventsIntakeStopped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 108000, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '((sum by (env, platform) (increase(urnetwork_onboarding_client_events_total{instance!="",outcome=~"accepted|deduplicated"}[1d] offset 6h)) >= 200) unless on (env, platform) (sum by (env, platform) ((increase(urnetwork_onboarding_client_events_total{instance!="",outcome=~"accepted|deduplicated"}[6h]) and urnetwork_onboarding_client_events_total{instance!="",outcome=~"accepted|deduplicated"} offset 6h) or urnetwork_onboarding_client_events_total{instance!="",outcome=~"accepted|deduplicated"}) > 0)) and on (env) (count by (env) (urnetwork_onboarding_client_events_total{instance!=""}) > 0)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: client-events, severity: warn}
+        annotations:
+          summary: 'The api accepted no product events from the {{ $labels.platform }} app in {{ $labels.env }} for the last 6 hours, after {{ $values.A }} in the day before. Check whether its events are now rejected (ClientEventsRefusedShareHigh, the onboarding dashboard''s client event intake row) or no longer sent (the latest app release, the api logs for /client/events).'
+        isPaused: false
+      - uid: client-events-name-refused
+        title: ClientEventsNameRefused
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 86400, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '((sum by (env, platform, name) ((increase(urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"}[1d]) and urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"} offset 1d) or urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"}) / sum by (env, platform, name) ((increase(urnetwork_onboarding_client_events_total{instance!=""}[1d]) and urnetwork_onboarding_client_events_total{instance!=""} offset 1d) or urnetwork_onboarding_client_events_total{instance!=""})) and on (env, platform, name) (sum by (env, platform, name) ((increase(urnetwork_onboarding_client_events_total{instance!=""}[1d]) and urnetwork_onboarding_client_events_total{instance!=""} offset 1d) or urnetwork_onboarding_client_events_total{instance!=""}) >= 20)) unless on (env, platform) ((sum by (env, platform) ((increase(urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"}[6h]) and urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"} offset 6h) or urnetwork_onboarding_client_events_total{instance!="",outcome="rejected"}) / sum by (env, platform) ((increase(urnetwork_onboarding_client_events_total{instance!=""}[6h]) and urnetwork_onboarding_client_events_total{instance!=""} offset 6h) or urnetwork_onboarding_client_events_total{instance!=""})) > 0.25)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.9], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: client-events, severity: warn}
+        annotations:
+          summary: 'The api rejected a share of {{ $values.A }} (of 1) of the {{ $labels.name }} events the {{ $labels.platform }} app sent in {{ $labels.env }} over the last day ("unknown" is a name the schema does not have). A rejection is final, so that event is lost until the app or the server schema changes; the onboarding dashboard''s client event intake row names the reason class.'
+        isPaused: false

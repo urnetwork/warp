@@ -51,6 +51,11 @@ var snValidatorGauges = map[string]bool{
 	"native_gap_edges_recorded_recent":        true,
 	"weights_age_blocks":                      true,
 	"weights_age_observed_timestamp_seconds":  true,
+	"phase":                                   true,
+	"startup_stage":                           true,
+	"startup_stages":                          true,
+	"own_weights_age_blocks":                  true,
+	"own_weights_observed_timestamp_seconds":  true,
 	"intents_file_bytes":                      true,
 	"intents_file_limit_bytes":                true,
 	"replay_dir_bytes":                        true,
@@ -157,23 +162,24 @@ func TestSnValidatorAlertsCoverEachFailureMode(t *testing.T) {
 		severity, noData string
 	}
 	required := map[string]want{
-		"sn-validator-health-stale":          {"sample_timestamp_seconds", "gt", 180, "warn", "Alerting"},
-		"sn-validator-progress-down":         {"progress_ok", "lt", 1, "page", "Alerting"},
-		"sn-validator-unit-inactive":         {"unit_active", "lt", 1, "page", "Alerting"},
-		"sn-validator-restarted":             {"unit_restarts", "gt", 0, "warn", "OK"},
-		"sn-validator-intent-late":           {"intent_missing_blocks", "gt", 100, "warn", "OK"},
-		"sn-validator-intent-missing":        {"intent_missing_blocks", "gt", 150, "page", "OK"},
-		"sn-validator-epoch-missed":          {"intent_epoch_lag", "gt", 1, "page", "OK"},
-		"sn-validator-steering-slow":         {"steering_cycle_max_seconds", "gt", 45, "warn", "OK"},
-		"sn-validator-steering-failing":      {"steering_hard_errors_recent", "gt", 3, "warn", "OK"},
-		"sn-validator-steering-stuck":        {"steering_last_success_timestamp_seconds", "gt", 1800, "page", "OK"},
-		"sn-validator-native-gap-edge":       {"native_gap_edges_recorded_recent", "gt", 0, "warn", "OK"},
-		"sn-validator-weights-stale":         {"weights_age_blocks", "gt", 860, "page", "Alerting"},
-		"sn-validator-disk-low":              {"state_filesystem_available_bytes", "lt", 0.2, "warn", "OK"},
-		"sn-validator-disk-critical":         {"state_filesystem_available_bytes", "lt", 0.1, "page", "OK"},
-		"sn-validator-intents-file-large":    {"intents_file_bytes", "gt", 0.5, "warn", "OK"},
-		"sn-validator-intents-file-critical": {"intents_file_bytes", "gt", 0.8, "page", "OK"},
-		"sn-validator-trails-not-completing": {"trails_completed_recent", "lt", 1, "warn", "OK"},
+		"sn-validator-health-stale":           {"sample_timestamp_seconds", "gt", 180, "warn", "Alerting"},
+		"sn-validator-progress-down":          {"progress_ok", "lt", 1, "page", "Alerting"},
+		"sn-validator-unit-inactive":          {"unit_active", "lt", 1, "page", "Alerting"},
+		"sn-validator-restarted":              {"unit_restarts", "gt", 0, "warn", "OK"},
+		"sn-validator-intent-late":            {"intent_missing_blocks", "gt", 100, "warn", "OK"},
+		"sn-validator-intent-missing":         {"intent_missing_blocks", "gt", 150, "page", "OK"},
+		"sn-validator-epoch-missed":           {"intent_epoch_lag", "gt", 1, "page", "OK"},
+		"sn-validator-steering-slow":          {"steering_cycle_max_seconds", "gt", 45, "warn", "OK"},
+		"sn-validator-steering-failing":       {"steering_hard_errors_recent", "gt", 3, "warn", "OK"},
+		"sn-validator-steering-stuck":         {"steering_last_success_timestamp_seconds", "gt", 1800, "page", "OK"},
+		"sn-validator-native-gap-edge":        {"native_gap_edges_recorded_recent", "gt", 0, "warn", "OK"},
+		"sn-validator-weights-stale":          {"weights_age_blocks", "gt", 860, "page", "Alerting"},
+		"sn-validator-starting-weights-aging": {"own_weights_age_blocks", "gt", 600, "warn", "OK"},
+		"sn-validator-disk-low":               {"state_filesystem_available_bytes", "lt", 0.2, "warn", "OK"},
+		"sn-validator-disk-critical":          {"state_filesystem_available_bytes", "lt", 0.1, "page", "OK"},
+		"sn-validator-intents-file-large":     {"intents_file_bytes", "gt", 0.51, "warn", "OK"},
+		"sn-validator-intents-file-critical":  {"intents_file_bytes", "gt", 0.8, "page", "OK"},
+		"sn-validator-trails-not-completing":  {"trails_completed_recent", "lt", 1, "warn", "OK"},
 	}
 	rules := loadSnValidatorRules(t)
 	if len(rules) != len(required) {
@@ -371,6 +377,42 @@ func TestSnValidatorWeightsStaleEvaluate(t *testing.T) {
 			fires:    true,
 		},
 		{
+			// The validator comes back after hours down, while the fallback
+			// committed for it, and its timer is stopped for the start: no
+			// commit of the validator's own in four hours, and the fallback's
+			// last reading, 49, gone 30 minutes on. Its own read from minute
+			// 30 sees the fallback's commit age, 499 blocks at minute 90. Only
+			// missing data paged here before the validator read it (12-12).
+			name: "the validator starts after hours down with the fallback timer stopped",
+			series: map[string]string{
+				"weights_age_blocks":     "49x29",
+				"own_weights_age_blocks": "_x29 199+5x60",
+			},
+			evalTime: "90m",
+		},
+		{
+			// The same start runs long: 864 blocks at minute 163.
+			name: "the validator starts after hours down with the fallback timer stopped, past 860",
+			series: map[string]string{
+				"weights_age_blocks":     "49x29",
+				"own_weights_age_blocks": "_x29 199+5x150",
+			},
+			evalTime: "175m",
+			fires:    true,
+		},
+		{
+			// The validator's own read wins over the fallback's held reading,
+			// 7 on 12-11, and over its own last commit's age.
+			name: "the validator's own read past 860 while older readings say less",
+			series: map[string]string{
+				"weights_age_blocks":     "7x40",
+				"intent_finalized_block": snValidatorCommits(1),
+				"own_weights_age_blocks": "800+10x40",
+			},
+			evalTime: "20m",
+			fires:    true,
+		},
+		{
 			name:     "no reading at all",
 			series:   map[string]string{},
 			evalTime: "30m",
@@ -433,6 +475,45 @@ func TestSnValidatorWeightsStaleEvaluate(t *testing.T) {
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("promtool: %v\n%s", err, output)
 	}
+}
+
+// The warning while the validator is still starting, on its own weight read
+// and its phase, through the official evaluator: from 600 blocks for five
+// minutes, only while it starts. The 12-11 deploy's start reached 196 at
+// 22:20Z, 30 minutes in, with the fallback's timer stopped.
+func TestSnValidatorStartingWeightsAgingEvaluate(t *testing.T) {
+	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/sn-validator.yml")["sn-validator"], "sn-validator-starting-weights-aging")
+	series := func(name string) string {
+		return "urnetwork_sn_validator_" + name + `{env="main",host="snow",job="node"}`
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{}, []promtoolAlertCase{
+		{
+			name:     "still starting, its own read past 600 for five minutes",
+			series:   map[string]string{series("phase"): "0x30", series("own_weights_age_blocks"): "580+5x30"},
+			evalTime: "20m",
+			fires:    true,
+		},
+		{
+			name:     "still starting at the 12-11 deploy's age",
+			series:   map[string]string{series("phase"): "0x30", series("own_weights_age_blocks"): "146+5x30"},
+			evalTime: "20m",
+		},
+		{
+			name:     "steering at the same age, which the epoch rules cover",
+			series:   map[string]string{series("phase"): "1x30", series("own_weights_age_blocks"): "580+5x30"},
+			evalTime: "20m",
+		},
+		{
+			name:     "past 600 for four minutes, then steering",
+			series:   map[string]string{series("phase"): "0x3 1x26", series("own_weights_age_blocks"): "601+1x30"},
+			evalTime: "10m",
+		},
+		{
+			name:     "still starting without its own read, a validator before 12-12",
+			series:   map[string]string{series("phase"): "0x30"},
+			evalTime: "20m",
+		},
+	})
 }
 
 // A stuck read logs one read wait every 5 minutes, under the failing rule's
@@ -692,6 +773,78 @@ func TestSnValidatorSteeringSlowEvaluate(t *testing.T) {
 	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{}, cases)
 }
 
+// Snow's live intent file, a sample a minute as health.py publishes it, as
+// runs of "share of its 64 MiB bound x samples after the first".
+func snValidatorIntentsFile(runs ...string) map[string]string {
+	const bound = 64 * 1024 * 1024
+	values := []string{}
+	for _, run := range runs {
+		share, count, _ := strings.Cut(run, "x")
+		value, err := strconv.ParseFloat(share, 64)
+		if err != nil {
+			panic(err)
+		}
+		values = append(values, fmt.Sprintf("%dx%s", int64(value*bound), count))
+	}
+	return map[string]string{
+		`urnetwork_sn_validator_intents_file_bytes{env="main",host="snow",job="node"}`:       strings.Join(values, " "),
+		`urnetwork_sn_validator_intents_file_limit_bytes{env="main",host="snow",job="node"}`: fmt.Sprintf("%dx600", bound),
+	}
+}
+
+// The validator seals its own intent history: as it begins an intent that
+// would take the live file past half the bound, it moves all but the last
+// eight history entries into a sealed segment (sn intent_history_v2.go). Only
+// a begin seals, so between begins the current intent's growth, about one
+// epoch's 80 KB (0.0012 of the bound), can carry the file just past half. The
+// warn rule said a checkpoint was needed at half the bound, where a working
+// validator seals by itself; it now fires only past 0.51, eight epochs beyond
+// the seal point, where the seal did not happen, and the page at 0.8, near
+// the cap. Snow's file reached 0.499 on 2026-11-20 and fell to 0.022 when it
+// sealed.
+func TestSnValidatorIntentsFileEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, "alerting/sn-validator.yml")["sn-validator"]
+	large := provisionedAlertRuleByUID(t, group, "sn-validator-intents-file-large")
+	evaluateAlertRuleWithPromtool(t, large, "1m", map[string]string{}, []promtoolAlertCase{
+		{
+			// the current intent's growth past half before the next begin seals
+			name:     "one epoch past the seal point, before the seal",
+			series:   snValidatorIntentsFile("0.499x60", "0.5012x72", "0.022x120"),
+			evalTime: "130m",
+		},
+		{
+			name:     "after the seal",
+			series:   snValidatorIntentsFile("0.499x60", "0.5012x72", "0.022x120"),
+			evalTime: "4h",
+		},
+		{
+			name:     "just under 0.51",
+			series:   snValidatorIntentsFile("0.499x60", "0.509x120"),
+			evalTime: "170m",
+		},
+		{
+			name:     "just past 0.51 for 15 minutes: the seal did not happen",
+			series:   snValidatorIntentsFile("0.499x60", "0.511x120"),
+			evalTime: "170m",
+			fires:    true,
+		},
+	})
+	critical := provisionedAlertRuleByUID(t, group, "sn-validator-intents-file-critical")
+	evaluateAlertRuleWithPromtool(t, critical, "1m", map[string]string{}, []promtoolAlertCase{
+		{
+			name:     "past the seal point, just under 0.8",
+			series:   snValidatorIntentsFile("0.6x60", "0.799x120"),
+			evalTime: "170m",
+		},
+		{
+			name:     "past 0.8 for 15 minutes, near the cap",
+			series:   snValidatorIntentsFile("0.6x60", "0.801x120"),
+			evalTime: "170m",
+			fires:    true,
+		},
+	})
+}
+
 // Snow's validator health gauges reached Mimir with job sn-validator, and the
 // commitment oracle's with job sn-commitment-oracle, each from a
 // node_exporter_metrics input of its own in snow's Fluent Bit. A second
@@ -701,7 +854,7 @@ func TestSnValidatorSteeringSlowEvaluate(t *testing.T) {
 // silent across that move, or stay silent if Grafana deployed after it, so
 // none does: each selects snow's env and host alone.
 func TestSnAlertsSelectNoJob(t *testing.T) {
-	for _, rules := range [][]snValidatorRule{loadSnValidatorRules(t), loadSnCommitmentOracleRules(t)} {
+	for _, rules := range [][]snValidatorRule{loadSnValidatorRules(t), loadSnCommitmentOracleRules(t), loadSnRuntimeUpgradeRules(t)} {
 		if len(rules) == 0 {
 			t.Fatal("no rules read")
 		}

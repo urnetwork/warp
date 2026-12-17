@@ -1,0 +1,430 @@
+# Archive host health, pushed by the archive host itself. Backups are
+# isolated: no other host, the monitor included, logs in to an archive host,
+# so these rules read only what the host pushes (its archive-health
+# textfiles, shipped by its own Fluent Bit). The monitor reads them here, in
+# Grafana and Mimir, never over SSH.
+#
+# The series carry generic labels only: pool, dataset, archive and
+# backup_job. Every rule fails closed on what it can: the heartbeat and the
+# self-verify's run time count from 1970 when missing, so an archive host
+# that stops pushing pages instead of going quiet, and every other rule is
+# then covered by that page. The freshness of each archive's newest copy is
+# backup-archives.yml's (BackupArchive*Stale).
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: backup-archive-health
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # The archive host writes its heartbeat every 5 minutes. 30 minutes
+      # without one, held for 30 more, pages: the host is down, its collector
+      # stopped, or its push has stopped reaching Mimir (a missing series
+      # counts from 1970, so a lost push pages after the hold alone).
+      - uid: backup-archive-heartbeat-missing
+        title: BackupArchiveHostHeartbeatMissing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - (max(urnetwork_backup_archive_host_heartbeat_timestamp_seconds{env="main"}) or vector(0))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1800], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The archive host has pushed no health heartbeat for over 30 minutes: it is down, its health timer stopped, or its push no longer reaches Mimir. Every other archive health rule is blind until it returns."
+        isPaused: false
+
+      # After a reboot the archive dataset's key is a typed passphrase: until
+      # the owner loads it (zfs load-key, then zfs mount) every archive job
+      # refuses to run.
+      - uid: backup-archive-locked
+        title: BackupArchiveLocked
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min by (dataset) (urnetwork_backup_archive_zfs_dataset_key_loaded{env="main"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The encrypted archive dataset's key is not loaded or the dataset is not mounted at the archive mount, so every archive job refuses to run. After a reboot the owner must unlock it: zfs load-key, then zfs mount."
+        isPaused: false
+
+      - uid: backup-archive-pool-degraded
+        title: BackupArchivePoolDegraded
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min by (pool) (urnetwork_backup_archive_zfs_pool_online{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The archive pool is not ONLINE (DEGRADED, FAULTED, or its health could not be read): a device has failed or left the pool, and the archive may have lost its redundancy."
+        isPaused: false
+
+      # Any device read, write or checksum error, or a known data error, in
+      # the archive pool; or a zpool status that could not be read. The
+      # archive jobs refuse to write until it is investigated and cleared
+      # (zpool clear).
+      - uid: backup-archive-pool-errors
+        title: BackupArchivePoolErrors
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (sum by (pool) (urnetwork_backup_archive_zfs_pool_errors{env="main"})
+                + sum by (pool) (urnetwork_backup_archive_zfs_pool_data_errors{env="main"}))
+                or sum by (pool) (1 - urnetwork_backup_archive_zfs_pool_status_readable{env="main"})
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The archive pool reports device read, write or checksum errors or known data errors, or its zpool status could not be read. The archive jobs refuse to write until it is investigated and cleared."
+        isPaused: false
+
+      - uid: backup-archive-scrub-errors
+        title: BackupArchiveScrubErrors
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (pool) (urnetwork_backup_archive_zfs_scrub_last_errors{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The archive pool's last completed scrub found errors: archive data did not read back as written."
+        isPaused: false
+
+      # A monthly scrub (the second Sunday) and its run time fit well inside
+      # 40 days; past that the schedule has stopped.
+      - uid: backup-archive-scrub-old
+        title: BackupArchiveScrubOld
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - max by (pool) (urnetwork_backup_archive_zfs_scrub_last_end_timestamp_seconds{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3456000], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "No scrub of the archive pool has finished in 40 days (or none ever has): the monthly scrub is not running."
+        isPaused: false
+
+      # The archive keeps at least 20% free (owner, 2026-12-16).
+      - uid: backup-archive-free-space-low
+        title: BackupArchiveFreeSpaceLow
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                min by (dataset) (urnetwork_backup_archive_zfs_dataset_available_bytes{env="main"}
+                / (urnetwork_backup_archive_zfs_dataset_available_bytes{env="main"} + urnetwork_backup_archive_zfs_dataset_used_bytes{env="main"}))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.2], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive dataset has less than 20% of its space free: lower retention or add capacity before the jobs fill it."
+        isPaused: false
+
+      # A job's most recent ended run failed (systemd's result, with its exit
+      # code in urnetwork_backup_archive_job_last_failure_exit_code). The
+      # data job retries after 30 minutes; a run that keeps failing also
+      # pages through its archive's BackupArchive*Stale.
+      - uid: backup-archive-job-failed
+        title: BackupArchiveJobFailed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (backup_job) (urnetwork_backup_archive_job_last_run_failed{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive job {{ $labels.backup_job }}'s last run failed; the job's exit code is urnetwork_backup_archive_job_last_failure_exit_code."
+        isPaused: false
+
+      # The newest copy of an archive did not verify: the daily self-verify's
+      # sha256 against its sidecar or its sample (a tar.xz that streams with
+      # its backup-created-at, an encrypted copy's OpenPGP header) failed, or
+      # it has no sidecar to check; or the job's own check when it published
+      # the copy found it invalid. The SN25 exports have their own rule.
+      - uid: backup-archive-newest-unverified
+        title: BackupArchiveNewestUnverified
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (archive) ((1 - urnetwork_backup_archive_verify_ok{env="main"})
+                or (urnetwork_backup_archive_integrity_checked_timestamp_seconds{env="main",archive!="sn25-validator-export",result="invalid"} * 0 + 1))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The newest copy of the {{ $labels.archive }} archive did not verify: its sha256 does not match its sidecar, it has no sidecar, or its sample did not read."
+        isPaused: false
+
+      # The self-verify runs daily; 2.25 days without a finished run warns
+      # (a missing series counts from 1970).
+      - uid: backup-archive-verify-stale
+        title: BackupArchiveVerifyStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - (max(urnetwork_backup_archive_verify_run_timestamp_seconds{env="main"}) or vector(0))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [194400], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive self-verify has not finished a run in 2.25 days: the newest copies are not being re-checksummed."
+        isPaused: false

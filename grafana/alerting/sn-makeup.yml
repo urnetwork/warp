@@ -1,0 +1,159 @@
+# SN25 automatic make-up (server controller/st_makeup.go; owner decision D5,
+# 2026-12-15): after a priced epoch whose deposit never landed, the server
+# measures the pool's lost share against the newest fully weighted epoch and
+# pays it, with the missed deposit, from the deposit key: the funder, a transfer
+# to vault2's coldkey and STSettlement2's topUp into the running epoch, at most
+# one epoch cap an epoch and never over 10,000 alpha. Everything else is the
+# owner's, with the make-up kit.
+#
+# Every top-up and every item handed to the owner is alerted, and repeated
+# failures warn:
+#   urnetwork_st_makeup_topups_total{outcome}: topped_up, needs_owner,
+#     missed_window (each from zero in every process);
+#   urnetwork_st_makeup_failures_total{step}: runs stopped on an error;
+#   urnetwork_st_makeup_owed_rao{verdict}: what each process's newest plan says
+#     is still owed (automatic, owner), dated by
+#     urnetwork_st_makeup_sample_timestamp_seconds, so a rule reads the newest.
+#
+# All warn (the default receiver): a top-up is news, not an outage, and an
+# owner item has days (the make-up policy's deadlines run back from the target
+# epoch's end). Every rule is quiet on no data, so none fires before the server
+# serves these series. The audit trail of each is st_demand_event (kinds
+# makeup_*), with every input and transaction hash.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: sn-makeup
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+
+      # Every top-up that landed, for an hour.
+      - uid: sn-makeup-topped-up
+        title: SnMakeupToppedUp
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  sum(increase(urnetwork_st_makeup_topups_total{env="main",service="taskworker",outcome="topped_up"}[1h])) > 0
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'The SN25 automatic make-up topped up the pool in the last hour (owner decision D5): alpha from the deposit key went to vault2''s coldkey and STSettlement2''s topUp assigned it to the running epoch, whose providers receive it through its root. Review it: the journal (st_demand_event makeup_started and makeup_topped_up) names the missed epoch, part 1 (the missed deposit), part 2 (the lost share against the reference epoch), the budget, the amount and both transactions; the taskworker dashboard shows what is still owed. Publish the make-up notice on ur.xyz /mainnet as for any make-up.'
+        isPaused: false
+
+      # An owed item the server hands to the owner.
+      - uid: sn-makeup-needs-owner
+        title: SnMakeupNeedsOwner
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  max(
+                    urnetwork_st_makeup_owed_rao{env="main",service="taskworker",verdict="owner"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_makeup_sample_timestamp_seconds{env="main",service="taskworker"})
+                  ) > 0
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'Alpha is owed to the SN25 pool for a past epoch and it is the owner''s to pay: over the budget of one cap and one C_ref, over 10,000 alpha, no fully weighted epoch to measure against, the capture rules changed in between, its facts unread, or a tail leaving the 8-epoch window. The journal (st_demand_event makeup_needs_owner) names the epoch, the reason and every amount. Pay it with the make-up kit (facts, plan, review, preflight, commands) within the make-up policy''s deadlines, which run back from the target epoch''s end.'
+        isPaused: false
+
+      # Most of the make-up's half-hourly runs failing.
+      - uid: sn-makeup-failing
+        title: SnMakeupFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  sum(increase(urnetwork_st_makeup_failures_total{env="main",service="taskworker"}[2h])) >= 3
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'The SN25 automatic make-up stopped on an error 3 or more times in 2 hours (steps on the taskworker dashboard). Runs resume from the durable transactions, so nothing is sent twice, but a top-up that cannot finish before its epoch''s last hour pays in the next epoch. The taskworker logs each at Error ([st]makeup run stopped): a chain or Solana read, the funder (the epoch''s USDC budget, the price guard, a short wallet), the transfer, the topUp, or the journal.'
+        isPaused: false

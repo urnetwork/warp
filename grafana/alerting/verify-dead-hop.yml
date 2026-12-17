@@ -1,0 +1,105 @@
+# the dead-hop bench of the SN25 verify draw (server model/verify_dead_hop.go): a
+# provider that confirms at most a tenth of at least 20 assignments in 24 h is
+# left out of the next-hop draw until it confirms a probe.
+#
+# each api process counts and refreshes in turn, pushed with env/service/block/
+# host/instance labels. the server's own panels are in its sn board chain
+# dashboard. the series start with the release that adds the bench, and a missing
+# series is not these rules' to report (noDataState OK).
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: verify-dead-hop
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # half of the epoch's cohort is on the bench, and the rule would bench more:
+      # 43% of the cohort that was refilled on 2026-11-27 was dead, the most seen.
+      # past half the bench leaves the rest in the draw, so either more of the
+      # cohort is dead than ever, or a fault that the outage guard does not see
+      # benches providers that work. a refresh every five minutes counts each
+      # provider it left in the draw.
+      - uid: verify-dead-hop-cap-reached
+        title: VerifyDeadHopCapReached
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_verify_dead_hop_cap_held_total{env="main",service="api",instance!=""}[30m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: sn-verify, severity: warn}
+        annotations:
+          summary: "The dead-hop bench has held half of the SN25 verify cohort for an hour, and its cap leaves dead providers in the draw ({{ $values.A }} held in half an hour)."
+          description: "The sn board chain dashboard's bench panels show the bench, its cap, the probes' outcomes and the outage guard. Many confirmed probes: a fault benched providers that work; find it before the bench empties (each one waits at most 8 hours for its probe). Few: more than half of the cohort confirms nothing, and trails complete less often until the epoch's cohort is refilled."
+        isPaused: false
+
+      # the outage guard has held for two hours: the providers that confirmed in
+      # the day before got fewer than 50 draws in half an hour, or confirmed under
+      # half of them. while it holds nobody goes on the bench and no probe is
+      # drawn, so a provider that came back waits. on a replay of 2026-12-02 it
+      # holds from 06:30Z to 14:15Z, while the validator's site was down. each
+      # process reads one state at its own draws, and the rule reads their
+      # average, so a process that stopped drawing does not keep it firing.
+      - uid: verify-dead-hop-outage-guard
+        title: VerifyDeadHopOutageGuard
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'avg(urnetwork_verify_dead_hop_outage_guard_active{env="main",service="api",instance!=""})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 2h
+        labels: {service: sn-verify, severity: warn}
+        annotations:
+          summary: "SN25 verify draws have failed or stopped for two hours: the dead-hop bench's outage guard holds, so nobody is benched and no benched provider is probed."
+          description: "Most draws of providers that confirmed in the last day go unconfirmed, or there are next to none. Look at the validator (SnValidator alerts, its trails completed), at the api's /verify answers and at the egress index; a provider-side cause would have to take half of the working providers at once. Nothing is lost: the periods leave every provider's count, and the guard clears itself within 45 minutes of the first trails that work."
+        isPaused: false

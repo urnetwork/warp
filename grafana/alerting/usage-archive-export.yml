@@ -1,0 +1,120 @@
+# edge-6's usage archive export (xops playbook-usage-archive-export.yml):
+# usage-archive-export.service on by-us-fmt-5-edge-6 copies whole weeks of the
+# Main primary's st_provider_usage_archive to the archive pool, daily from
+# 01:00 UTC (usage-archive-export.timer) or when started by hand, and the
+# server drops a week before its 52 weeks only against a verified copy. Each
+# run writes usage-archive-export.prom as it starts and as it ends however it
+# ended (usage-archive-metrics.sh), which fluent-bit remote-writes as
+# urnetwork_backup_onsite_*{archive="usage"}: in_progress, the last run's end
+# under its result, the last successful run's end, and a heartbeat. A run
+# succeeded only when systemd ended it with SERVICE_RESULT success and exit
+# status 0.
+#
+# The export last succeeded on 2026-11-29 at 17:31 UTC; its runs of 11-30,
+# 12-01 and 12-02 failed or were stopped, its timer was left stopped, and
+# nothing said so until a disk check on 12-12. Meanwhile every batch of the
+# export sorted the rest of its week (server usagearchive BatchNextSql, fixed
+# 2026-12-13), so no run could have finished a week anyway.
+#
+# The textfile exists from the first run of the unit that writes it. A
+# missing last success counts from 2026-12-14 01:00 UTC (1797210000), when
+# the export is meant to run again (the first of the nights that follow the
+# fix), so missing data cannot page before 2026-12-15 07:00 UTC, and pages
+# like a stale success after it. A hold of the export on purpose (the timer
+# off, a night skipped) pages 30 hours after the last success: give it a
+# silence with an end and a reason, and the page comes back if the hold
+# outlives it. No rule here selects a job.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: edge6-usage-archive-export
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # A daily run starts at 01:00 and ends by 04:50 UTC (systemd's stop), so
+      # 30 hours after the last success is 05:00 to 09:00 UTC the day after a
+      # run that failed or did not start, and a stopped or disabled timer pages
+      # 30 hours after its last success. A run in progress excuses nothing:
+      # one lasts at most 230 minutes.
+      - uid: usage-archive-export-stale
+        title: UsageArchiveExportStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - (max(urnetwork_backup_onsite_last_success_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="usage"}) or vector(1797210000))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [108000], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: usage-archive-export, severity: page, archive: usage}
+        annotations:
+          summary: 'by-us-fmt-5-edge-6 has finished no successful usage archive export for over 30 hours ({{ $values.A }} s since the last success, or since 2026-12-14 01:00 UTC while none is recorded): runs fail, usage-archive-export.timer is stopped or disabled, or the textfile or fluent-bit stopped. Until a run succeeds no week of st_provider_usage_archive leaves the Main primary early. Read `journalctl -u usage-archive-export.service` and `systemctl list-timers usage-archive-export.timer` on edge-6. A hold on purpose gets a silence with an end and a reason.'
+        isPaused: false
+
+      # The last run ended after the last success, so it failed (systemd's
+      # result or its exit status), and no run is in progress. The next
+      # timer run, or one started by hand, clears it once it starts; it warns
+      # again if that run fails too.
+      - uid: usage-archive-export-failed
+        title: UsageArchiveExportFailed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (time() - max(urnetwork_backup_onsite_last_run_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="usage"}))
+                and on() (max(urnetwork_backup_onsite_last_run_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="usage"}) > (max(urnetwork_backup_onsite_last_success_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="usage"}) or vector(0)))
+                and on() (max(urnetwork_backup_onsite_in_progress{env="main",host="by-us-fmt-5-edge-6",archive="usage"}) == 0)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: usage-archive-export, severity: warn, archive: usage}
+        annotations:
+          summary: 'The last usage archive export run on by-us-fmt-5-edge-6 failed or was stopped ({{ $values.A }} s ago) and none is in progress. A week it stopped inside left no file and waits for the next run. Read `journalctl -u usage-archive-export.service` on edge-6; UsageArchiveExportStale pages if no run succeeds within 30 hours of the last success.'
+        isPaused: false

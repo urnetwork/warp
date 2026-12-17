@@ -494,6 +494,84 @@ groups:
           summary: "The SN25 commitment oracle's last complete cycle is over 50 finalized blocks (10 minutes) behind."
         isPaused: false
 
+      # The first --substrate is snow's own node, the source of truth; a later one is read only while every one before it fails (owner, 2026-12-11).
+      - uid: sn-commitment-oracle-reading-fallback
+        title: SnCommitmentOracleReadingFallback
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max(urnetwork_sn_commitment_oracle_substrate_source_endpoint{env="main",host="snow"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: sn-commitment-oracle, severity: warn}
+        annotations:
+          summary: "For 15 minutes the SN25 commitment oracle has read a public fallback endpoint: snow's subtensor node, its first --substrate, fails or hangs."
+        isPaused: false
+
+      # Cross-checks that held the finalized head. One that lags, like the public archive 2,069 blocks behind on 2026-12-11, is skipped rather than holding every mirror; this fires only when none is left.
+      - uid: sn-commitment-oracle-no-cross-check
+        title: SnCommitmentOracleNoCrossCheck
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min(urnetwork_sn_commitment_oracle_substrate_endpoints{env="main",host="snow"} - 1 - urnetwork_sn_commitment_oracle_substrate_cross_checks_skipped{env="main",host="snow"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: sn-commitment-oracle, severity: warn}
+        annotations:
+          summary: "For an hour no other substrate endpoint has cross-checked the SN25 commitment oracle: each is behind the finalized head, lacks its state or does not answer, so mirrors rest on one endpoint alone."
+        isPaused: false
+
       # A deploy restarts it too, and a go-live can restart it twice, so more than two starts in the window is what reads as a loop.
       - uid: sn-commitment-oracle-restarting
         title: SnCommitmentOracleRestarting

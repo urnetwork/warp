@@ -345,6 +345,32 @@ func vyosSnapshotProtectedPaths(desired *vyos.Node) ([][]string, error) {
 	return append(protected, uplinks...), nil
 }
 
+// The live interfaces that can carry the management path: those the WAN local
+// firewall is attached to (vyosSnapshotUplinks) that hold an address, or a vif
+// or pppoe sub-interface. A spare port configured like the WAN but left
+// without an address carries nothing, so the generated configuration may clear
+// its attachments.
+func vyosSnapshotLiveUplinks(root *vyos.Node) [][]string {
+	uplinks := [][]string{}
+	for _, uplink := range vyosSnapshotUplinks(root) {
+		iface := root.Lookup(uplink...)
+		if iface == nil {
+			continue
+		}
+		if 0 < len(iface.LeafValues("address")) {
+			uplinks = append(uplinks, uplink)
+			continue
+		}
+		for _, key := range iface.ContainerKeys() {
+			if key.Name == "vif" || key.Name == "pppoe" {
+				uplinks = append(uplinks, uplink)
+				break
+			}
+		}
+	}
+	return uplinks
+}
+
 func vyosSnapshotUplinks(root *vyos.Node) [][]string {
 	var uplinks [][]string
 	interfaces := root.Lookup("interfaces")
@@ -385,7 +411,7 @@ func vyosMigrationForConfig(env string, router string, inDir string, desired *vy
 	}
 	// Protect both ends of an identifiable uplink move. A desired-only guard
 	// could otherwise permit deleting the currently used management interface.
-	liveUplinks := vyosSnapshotUplinks(live.Root)
+	liveUplinks := vyosSnapshotLiveUplinks(live.Root)
 	protected = append(protected, liveUplinks...)
 	migration, err := vyos.Migrate(live.Root, desired.Root, vyos.MigrateOptions{Protected: protected})
 	if err != nil {

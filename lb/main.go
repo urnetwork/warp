@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/urnetwork/warp"
+	"github.com/urnetwork/warp/nginxlog"
 )
 
 // Where a block's nginx configs are, one <block>.conf each.
@@ -120,7 +121,10 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	nginx := warp.NewNginxProcess(runConfigPath, warp.DefaultNginxSettings())
+	// nginx's logs are hashed with connect's hasher, as the services' are
+	// (nginxlog), under the vault's log id key
+	nginxSettings := warp.DefaultNginxSettings()
+	nginx := warp.NewNginxProcess(runConfigPath, warp.LoadNginxLogIdScrubber(nginxlog.New, nginxSettings), nginxSettings)
 
 	// lbmap's context ends at the stop signal, before nginx's drain starts
 	lbMap := newLbMap(stop.Ctx, block, runConfigPath, nginx, environment)

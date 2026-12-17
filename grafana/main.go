@@ -7,6 +7,8 @@ package main
 //   /loki/api/v1/push -> loki, basic auth for service users with the push role
 //   /loki/...       -> loki, basic auth for service users with the query role
 //   /metrics/job/... -> stats push receiver (see push.go), push role
+//   /metrics, /metrics/... -> 404 (grafana's own process metrics are not
+//                      published; see withoutGrafanaMetrics)
 //   /api/v1/push    -> mimir remote write, push role
 //   /prometheus/... -> mimir query api, query role
 //   /stats          -> public dashboards directory (html, no auth), less
@@ -161,7 +163,6 @@ const logsDrilldownPluginID = "grafana-lokiexplore-app"
 const logsDrilldownExplorePath = "/a/grafana-lokiexplore-app/explore"
 const maxLokiPushBodyBytes = 16 * 1024 * 1024
 const maxMimirPushBodyBytes = 32 * 1024 * 1024
-const maxStatsPushBodyBytes = 4 * 1024 * 1024
 const maxRingTcpSessions = 256
 const maxRingUdpSessions = 256
 const maxRingUdpDatagramsPerSecond = 1024
@@ -293,6 +294,8 @@ type GrafanaConfig struct {
 	Loki          *LokiConfig       `yaml:"loki,omitempty"`
 	Mimir         *MimirConfig      `yaml:"mimir,omitempty"`
 	Users         []*ServiceUser    `yaml:"users,omitempty"`
+	// Grafana's email transport, from the scoped secret file only (smtp.go)
+	Smtp *SmtpConfig `yaml:"smtp,omitempty"`
 }
 
 // Administrator credential for the dashboard child.
@@ -408,6 +411,32 @@ func loadYaml(path string, out any) {
 	}
 }
 
+// loadSecretYaml reads a secret document like loadYaml, but a decode error
+// names only its line numbers: YAML errors quote the document's values, such
+// as a password written where a number belongs.
+func loadSecretYaml(path string, out any) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	if err := unmarshalSecretYaml(data, out); err != nil {
+		panic(fmt.Errorf("%s: %w", path, err))
+	}
+}
+
+var yamlErrorLinePattern = regexp.MustCompile(`line \d+`)
+
+func unmarshalSecretYaml(data []byte, out any) error {
+	if err := yaml.Unmarshal(data, out); err != nil {
+		lines := yamlErrorLinePattern.FindAllString(err.Error(), 8)
+		if len(lines) == 0 {
+			return errors.New("invalid YAML")
+		}
+		return fmt.Errorf("invalid YAML (%s)", strings.Join(lines, ", "))
+	}
+	return nil
+}
+
 func writeFile(path string, data string, mode os.FileMode) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		panic(err)
@@ -419,7 +448,13 @@ func writeFile(path string, data string, mode os.FileMode) {
 
 // Overlays only credentials from the scoped secret file and joins service users
 // by name so the secret document cannot add or change an authorization role.
+// The email transport (smtp) is the one section taken whole from the secret
+// file: it carries a credential and grants no role.
 func mergeGrafanaConfig(config GrafanaConfig, secrets GrafanaConfig) (GrafanaConfig, error) {
+	if config.Smtp != nil {
+		return GrafanaConfig{}, errors.New("ordinary Grafana config contains smtp, which belongs in the scoped vault grafana.yml with its credential")
+	}
+	config.Smtp = secrets.Smtp
 	if config.Grafana != nil && config.Grafana.AdminPassword != "" {
 		return GrafanaConfig{}, errors.New("ordinary Grafana config contains the admin password")
 	}
@@ -541,7 +576,7 @@ func main() {
 	var ordinaryGrafanaConfig GrafanaConfig
 	loadYaml(filepath.Join(configHome, "grafana.yml"), &ordinaryGrafanaConfig)
 	var secretGrafanaConfig GrafanaConfig
-	loadYaml(grafanaSecretsPath, &secretGrafanaConfig)
+	loadSecretYaml(grafanaSecretsPath, &secretGrafanaConfig)
 	grafanaConfig, err := mergeGrafanaConfig(ordinaryGrafanaConfig, secretGrafanaConfig)
 	if err != nil {
 		panic(err)
@@ -634,7 +669,7 @@ func main() {
 	}()
 
 	err = serveBeforeStoppingChildren(frontEvent, childEvent, func() error {
-		return serve(frontEvent, env, lanIp, publishIps, ringHosts, hostSettings, &grafanaConfig, readyChecks, lokiHttpPort, grafanaHttpPort, mimirHttpPort, alertmanagerListenPort, localPort, lokiRing, mimirRing)
+		return serve(frontEvent, env, host, lanIp, publishIps, ringHosts, hostSettings, &grafanaConfig, readyChecks, lokiHttpPort, grafanaHttpPort, mimirHttpPort, alertmanagerListenPort, localPort, lokiRing, mimirRing)
 	})
 
 	// Wait for the children after every accepting front has drained. Loki and
@@ -1123,6 +1158,12 @@ func lokiChildConfig(host string, lanIp string, lokiHttpPort int, grpcListenPort
 			},
 			"autoforget_unhealthy": true,
 		},
+		// The orphan chunk sweeper on edge-5 (xops
+		// files/minio/loki-orphan-sweep.py) reads the bucket by this layout:
+		// a chunk is listed only in the index_<day number> tables of the 24h
+		// periods it spans, so a chunk older than the retention whose periods
+		// have no table is in no index, and it deletes it. Change the sweeper
+		// before this (TestLokiIndexLayoutIsTheOrphanSweepers).
 		"schema_config": map[string]any{
 			"configs": []any{
 				map[string]any{
@@ -1328,10 +1369,24 @@ func mimirTSDBConfig() map[string]any {
 // their shutdown flush. With Mimir's 15m default, the flushed blocks then
 // stayed unreadable for up to 16.5 minutes after the deploy (10% jitter). One
 // tenant with about 150 index entries keeps a 5-minute update cheap.
+//
+// It also bounds the compactor's transfers to object storage, which Mimir
+// cannot rate-limit. With Mimir's defaults a job downloads up to 8 source
+// blocks at once and uploads up to 8 segment files beside the index, each file
+// with 4 parts in flight. The nightly 24h job (two 12h blocks into one 14.6 GB
+// block) then wrote to edge-5's MinIO at about 9 Gb/s for 13 s with 36 part
+// uploads in flight. From crisp, each night from 2026-12-10 to 12-12, that
+// congested the LAN for about 15 s and failed 200-740 Redis dials a minute.
+// One source block and one segment file at a time (with
+// compactor_max_per_block_upload_concurrency in mimirLimitsConfig) leave one
+// GET stream and at most 8 part uploads. The fleet compacts for about 16
+// minutes a day in hourly runs, so slower transfers build no backlog.
 func mimirCompactorConfig(lanIp string, grpcPort int) map[string]any {
 	return map[string]any{
 		"data_dir":         "/var/lib/mimir/compactor",
 		"cleanup_interval": "5m",
+		// one source block at a time
+		"block_sync_concurrency": 1,
 		"sharding_ring": map[string]any{
 			"instance_addr": lanIp,
 			"instance_port": grpcPort,
@@ -1350,6 +1405,9 @@ func mimirLimitsConfig(settings *MimirConfig) map[string]any {
 	limits := map[string]any{
 		// retention is enforced by the compactor
 		"compactor_blocks_retention_period": retention,
+		// one segment file of a compacted block at a time; see
+		// mimirCompactorConfig
+		"compactor_max_per_block_upload_concurrency": 1,
 	}
 	if settings.MaxGlobalSeriesPerUser != nil {
 		if *settings.MaxGlobalSeriesPerUser < 0 {
@@ -1826,9 +1884,11 @@ func renderGrafanaConfig(env string, domain string, lanIp string, grafanaHttpPor
 		panic(err)
 	}
 
+	smtpSection := renderSmtpSection(grafanaConfig.Smtp)
+
 	grafanaHostname := fmt.Sprintf("%s-grafana.%s", env, domain)
 
-	grafanaIni := renderGrafanaIni(grafanaHttpPort, grafanaHostname, databaseSection, remoteCacheSection, unifiedAlertingSection, grafanaConfig.Grafana.AdminPassword, geomapSection)
+	grafanaIni := renderGrafanaIni(grafanaHttpPort, grafanaHostname, databaseSection, remoteCacheSection, unifiedAlertingSection, grafanaConfig.Grafana.AdminPassword, geomapSection, smtpSection)
 	grafanaIniPath := filepath.Join(runDir, "grafana.ini")
 	writeFile(grafanaIniPath, grafanaIni, 0640)
 
@@ -1886,7 +1946,9 @@ func renderGrafanaConfig(env string, domain string, lanIp string, grafanaHttpPor
 // link into Grafana from another site, such as an alert notification, first
 // lands on the login page. Grafana's login is its own form (no OAuth or SAML,
 // which would need lax).
-func renderGrafanaIni(grafanaHttpPort int, grafanaHostname string, databaseSection string, remoteCacheSection string, unifiedAlertingSection string, adminPassword string, geomapSection string) string {
+//
+// smtpSection is the email transport (renderSmtpSection), or "" for none.
+func renderGrafanaIni(grafanaHttpPort int, grafanaHostname string, databaseSection string, remoteCacheSection string, unifiedAlertingSection string, adminPassword string, geomapSection string, smtpSection string) string {
 	return fmt.Sprintf(`
 [server]
 protocol = http
@@ -1905,11 +1967,34 @@ root_url = https://%s/
 [auth]
 login_cookie_name = __Host-grafana_session
 
+[auth.anonymous]
+; anonymous access stays off (the default); this only keeps grafana's version
+; and commit out of the answers a caller who is not signed in gets
+; (/api/health, the login page's build info)
+hide_version = true
+
+[metrics]
+; grafana's own process metrics (/metrics, /metrics/plugins/<id>) are served
+; to anyone when enabled, and nothing reads them: the services push their
+; metrics and nothing scrapes grafana. The front also answers 404 there
+; (withoutGrafanaMetrics).
+enabled = false
+
+[snapshots]
+; a snapshot is stored only in this grafana's own database, never published
+; to an outside snapshot server (external_enabled defaults to true, which
+; offers "publish to snapshots.raintank.io"). Local snapshots keep grafana's
+; defaults.
+external_enabled = false
+
 [security]
 admin_user = admin
 admin_password = """%s"""
 cookie_secure = true
 cookie_samesite = strict
+; avatars are not loaded from gravatar.com, whose urls carry a hash of each
+; user's email
+disable_gravatar = true
 
 [users]
 allow_sign_up = false
@@ -1918,6 +2003,12 @@ allow_sign_up = false
 reporting_enabled = false
 check_for_updates = false
 check_for_plugin_updates = false
+
+[news]
+; the home page does not fetch grafana.com's news feed
+news_feed_enabled = false
+
+%s
 
 %s
 
@@ -1941,6 +2032,7 @@ provisioning = %s/provisioning
 		unifiedAlertingSection,
 		adminPassword,
 		geomapSection,
+		smtpSection,
 		runDir,
 	)
 }
@@ -1967,7 +2059,9 @@ type publishHandlers struct {
 func newPublishMux(handlers publishHandlers) *http.ServeMux {
 	publishMux := http.NewServeMux()
 	publishMux.Handle("/loki/api/v1/push", authenticatedPushHandler(handlers.users, maxLokiPushBodyBytes, handlers.lokiProxy))
-	publishMux.Handle("/metrics/job/", authenticatedPushHandler(handlers.users, maxStatsPushBodyBytes, handlers.statsPushHandler))
+	// the stats push handler bounds its own body, so it can answer a push over
+	// its limit with that limit (statsPushSettings.MaxBodyBytes)
+	publishMux.Handle("/metrics/job/", requireRole(handlers.users, "push", handlers.statsPushHandler))
 	publishMux.Handle("/api/v1/push", authenticatedPushHandler(handlers.users, maxMimirPushBodyBytes, handlers.mimirProxy))
 	return publishMux
 }
@@ -1989,6 +2083,58 @@ func newLoopbackPublishMux(handlers publishHandlers) *http.ServeMux {
 	loopbackMux.Handle("/loki/", handlers.lokiProxy)
 	loopbackMux.Handle("/prometheus/", handlers.mimirProxy)
 	return loopbackMux
+}
+
+// frontHandlers carries the backends only the public front on the service
+// port serves, beside the backends it shares with the publish listeners.
+type frontHandlers struct {
+	status       http.Handler
+	statsHtml    http.Handler
+	statsJson    http.Handler
+	grafanaProxy http.Handler
+}
+
+// newFrontMux serves the public front on the service port, which the lb
+// publishes on the grafana hostnames (see the route list at the top of this
+// file). Every path no route below names goes to grafana, which handles its
+// own auth.
+//
+// Grafana never receives a request for its own process metrics: see
+// withoutGrafanaMetrics. The authenticated stats push route /metrics/job/ is
+// the front's own and is matched before the grafana route.
+func newFrontMux(handlers publishHandlers, front frontHandlers) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/status", front.status)
+	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(handlers.users, maxLokiPushBodyBytes, handlers.lokiProxy))
+	mux.Handle("/loki/", requireRole(handlers.users, "query", handlers.lokiProxy))
+	mux.Handle("/metrics/job/", requireRole(handlers.users, "push", handlers.statsPushHandler))
+	mux.Handle("/api/v1/push", authenticatedPushHandler(handlers.users, maxMimirPushBodyBytes, handlers.mimirProxy))
+	mux.Handle("/prometheus/", requireRole(handlers.users, "query", handlers.mimirProxy))
+	mux.Handle("/stats", front.statsHtml)
+	mux.Handle("/stats.json", front.statsJson)
+	mux.Handle("/", withoutGrafanaMetrics(withLogsDrilldownDatasourceDefault(front.grafanaProxy)))
+	return mux
+}
+
+// withoutGrafanaMetrics answers 404 itself for a request Grafana would read as
+// its own process metrics: /metrics, or any path under /metrics/, which
+// covers /metrics/plugins/<id>. Grafana serves these to anyone unless
+// grafana.ini turns them off (renderGrafanaIni [metrics]), and nothing reads
+// them: the services push their metrics and nothing scrapes grafana. Closing
+// them here as well keeps them closed if that switch is ever turned back on.
+//
+// The check reads the decoded path, as Grafana does. A mux pattern is not
+// enough: the mux keeps an escaped slash inside one path segment, so
+// /metrics%2Fplugins%2F<id> matches no /metrics/ pattern and falls through to
+// the grafana route, and the proxy forwards it escaped, for Grafana to decode.
+func withoutGrafanaMetrics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/metrics/") {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Rejects an empty, hostname, or wildcard service address so a missing host-
@@ -2563,7 +2709,7 @@ func activatePublishListeners(publishListeners []publishListener, serveErrors ch
 	return nil
 }
 
-func serve(event *warp.Event, env string, lanIp string, publishIps []string, ringHosts []string, hostSettings *HostSettings, grafanaConfig *GrafanaConfig, readyChecks []childReadyCheck, lokiHttpPort int, grafanaHttpPort int, mimirHttpPort int, alertmanagerListenPort int, localPort int, lokiRing ringProxyPorts, mimirRing ringProxyPorts) error {
+func serve(event *warp.Event, env string, host string, lanIp string, publishIps []string, ringHosts []string, hostSettings *HostSettings, grafanaConfig *GrafanaConfig, readyChecks []childReadyCheck, lokiHttpPort int, grafanaHttpPort int, mimirHttpPort int, alertmanagerListenPort int, localPort int, lokiRing ringProxyPorts, mimirRing ringProxyPorts) error {
 	lokiUrl, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", lokiHttpPort))
 	if err != nil {
 		return err
@@ -2613,26 +2759,29 @@ func serve(event *warp.Event, env string, lanIp string, publishIps []string, rin
 	// child that is not, so the failing poll in the journal says which one.
 	readiness := newReadinessLatch()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if ready, readyErr := readiness.status(); !ready {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write(notReadyStatusJson(readyErr))
-			return
-		}
-		w.Write(status)
+	handlers := publishHandlers{
+		users:            grafanaConfig.Users,
+		lokiProxy:        lokiProxy,
+		mimirProxy:       mimirProxy,
+		statsPushHandler: statsPushHandler,
+	}
+
+	mux := newFrontMux(handlers, frontHandlers{
+		status: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if ready, readyErr := readiness.status(); !ready {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.Write(notReadyStatusJson(readyErr))
+				return
+			}
+			w.Write(status)
+		}),
+		statsHtml: http.HandlerFunc(publicStats.serveHtml),
+		statsJson: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveStatsJson(w, r, publicStats, publicStatsFeed)
+		}),
+		grafanaProxy: grafanaProxy,
 	})
-	mux.Handle("/loki/api/v1/push", authenticatedPushHandler(grafanaConfig.Users, maxLokiPushBodyBytes, lokiProxy))
-	mux.Handle("/loki/", requireRole(grafanaConfig.Users, "query", lokiProxy))
-	mux.Handle("/metrics/job/", authenticatedPushHandler(grafanaConfig.Users, maxStatsPushBodyBytes, statsPushHandler))
-	mux.Handle("/api/v1/push", authenticatedPushHandler(grafanaConfig.Users, maxMimirPushBodyBytes, mimirProxy))
-	mux.Handle("/prometheus/", requireRole(grafanaConfig.Users, "query", mimirProxy))
-	mux.HandleFunc("/stats", publicStats.serveHtml)
-	mux.HandleFunc("/stats.json", func(w http.ResponseWriter, r *http.Request) {
-		serveStatsJson(w, r, publicStats, publicStatsFeed)
-	})
-	mux.Handle("/", withLogsDrilldownDatasourceDefault(grafanaProxy))
 
 	server := &http.Server{
 		Handler: mux,
@@ -2643,12 +2792,6 @@ func serve(event *warp.Event, env string, lanIp string, publishIps []string, rin
 	}
 
 	// SO_REUSEPORT lets old and new containers overlap on the stable publisher.
-	handlers := publishHandlers{
-		users:            grafanaConfig.Users,
-		lokiProxy:        lokiProxy,
-		mimirProxy:       mimirProxy,
-		statsPushHandler: statsPushHandler,
-	}
 
 	localMux := newPublishMux(handlers)
 	localServer := &http.Server{
@@ -2722,6 +2865,9 @@ func serve(event *warp.Event, env string, lanIp string, publishIps []string, rin
 		drainFronts(shutdownCtx, server, localServer, loopbackServer)
 		return startupErr
 	}
+
+	// the co-located mimir is ready: the publishers activate after it
+	go statsPushHandler.runMetricsPublisher(event.Ctx, frontMetricsLabels(env, host))
 
 	return waitAndDrainFronts(event, serveErrors, server, localServer, loopbackServer)
 }

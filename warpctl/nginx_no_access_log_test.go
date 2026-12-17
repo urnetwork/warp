@@ -403,8 +403,9 @@ func TestNginxWritesNoAccessLogLineForNoAccessLogHosts(t *testing.T) {
 	// sent last, so once their lines are written every earlier request's line
 	// would have been too
 	loggedLines := []string{
-		`test-svc-a.example.com "GET /r/?utm_source=logged-marker HTTP/1.1" 200 `,
-		`test-svc-a.example.com "GET /r/?utm_source=logged-marker HTTP/1.1" 301 `,
+		// the access log writes the path, never the query
+		`test-svc-a.example.com "GET /r/ HTTP/1.1" 200 `,
+		`test-svc-a.example.com "GET /r/ HTTP/1.1" 301 `,
 	}
 	send(lbRequest{url: "https://test-svc-a.example.com/r/?utm_source=logged-marker", status: http.StatusOK})
 	send(lbRequest{url: "http://test-svc-a.example.com/r/?utm_source=logged-marker", status: http.StatusMovedPermanently})
@@ -430,7 +431,7 @@ func TestNginxWritesNoAccessLogLineForNoAccessLogHosts(t *testing.T) {
 	}
 
 	for _, line := range strings.Split(strings.TrimSpace(accessLog), "\n") {
-		if strings.Contains(strings.ToLower(line), "drift.example") || strings.Contains(line, "unlogged-marker") {
+		if strings.Contains(strings.ToLower(line), "drift.example") || strings.Contains(line, "marker") {
 			t.Errorf("the access log has a line for drift.example: %q", line)
 		}
 	}
@@ -467,170 +468,38 @@ func logUriNginxConfigs(t *testing.T, servicesYaml []byte, envAliases []string) 
 	return blockConfigs
 }
 
-// the hosts of the one $warp_log_request map in a generated config, each
-// checked to give the path alone
-func logUriMapHosts(t *testing.T, config string) []string {
-	t.Helper()
-	maps := nginxBlocks(config, "map $host $warp_log_request")
-	if len(maps) != 1 {
-		t.Fatalf("config has %d $warp_log_request maps, want 1", len(maps))
-	}
-	lines := strings.Split(maps[0], "\n")
-	entries := []string{}
-	for _, line := range lines[1 : len(lines)-1] {
-		entries = append(entries, strings.TrimSpace(line))
-	}
-	if len(entries) < 3 || entries[0] != "hostnames;" || entries[1] != "default $request;" {
-		t.Fatalf("$warp_log_request does not start with hostnames and a $request default:\n%s", maps[0])
-	}
-	hosts := []string{}
-	for _, entry := range entries[2:] {
-		host, value, ok := strings.Cut(entry, " ")
-		if !ok || value != `"$request_method $uri $server_protocol";` {
-			t.Fatalf("$warp_log_request has an unexpected entry %q", entry)
-		}
-		hosts = append(hosts, host)
-	}
-	return hosts
-}
-
-// A log_uri service's hosts are in the map on every name: env and alias names,
-// its aliases and domains, and the lb hosts, whose /by/ routes proxy to it. The
-// format reads the map, and another service's host is not in it.
-func TestNginxConfigMapsEveryNameOfALogUriService(t *testing.T) {
-	servicesYaml := testServicesYamlWith(t, testServicesYaml(t), "svc-a", logUriServiceYaml)
-	for block, config := range logUriNginxConfigs(t, servicesYaml, []string{"alias-env"}) {
-		want := []string{
-			"*.wild.example.com",
-			"alias-a.example.com",
-			"alias-env-lb.example.com",
-			"alias-env-svc-a.example.com",
-			"domain-a.example.com",
-			"test-lb.example.com",
-			"test-svc-a.example.com",
-		}
-		agentMaps := nginxBlocks(config, "map $host $warp_log_user_agent")
-		if len(agentMaps) != 1 || !strings.Contains(config, `'"$warp_log_user_agent"';`) {
-			t.Fatalf("block %s does not log the mapped User-Agent", block)
-		}
-		agentRules := strings.Fields(agentMaps[0])
-		wantAgentRules := []string{"map", "$host", "$warp_log_user_agent", "{", "hostnames;", "default", "$http_user_agent;"}
-		for _, host := range want {
-			wantAgentRules = append(wantAgentRules, host, `"";`)
-		}
-		wantAgentRules = append(wantAgentRules, "}")
-		if !slices.Equal(agentRules, wantAgentRules) {
-			t.Fatalf("block %s User-Agent rules %q, want %q", block, agentRules, wantAgentRules)
-		}
-		hosts := logUriMapHosts(t, config)
-		if !slices.Equal(hosts, want) {
-			t.Errorf("block %s $warp_log_request hosts = %q, want %q", block, hosts, want)
-		}
-		if !strings.Contains(config, `'$host "$warp_log_request" $status $body_bytes_sent $request_time '`) {
-			t.Errorf("block %s log format does not read $warp_log_request", block)
-		}
-		if strings.Contains(config, `"$request"`) {
-			t.Errorf("block %s log format still reads $request", block)
-		}
-
-		// whatever names a future server takes, one that proxies to the service
-		// or names one of its hosts must be in the map
-		proxyingServers := 0
-		for _, server := range nginxServerBlocks(config) {
-			names := []string{}
-			for _, directive := range nginxDirectives(server, "server_name") {
-				names = append(names, strings.Fields(strings.TrimSuffix(directive, ";"))[1:]...)
-			}
-			proxying := strings.Contains(server, "proxy_pass http://service-block-svc-a")
-			if proxying {
-				proxyingServers += 1
-			}
-			for _, name := range names {
-				if (proxying || strings.Contains(name, "-a.") || strings.Contains(name, "svc-a") || strings.Contains(name, "wild")) && !slices.Contains(hosts, name) {
-					t.Errorf("block %s serves svc-a on %s, which is not in $warp_log_request", block, name)
-				}
-			}
-		}
-		if proxyingServers == 0 {
-			t.Errorf("block %s has no server proxying to svc-a", block)
-		}
-	}
-}
-
-// The lb hosts are in the map only for a service they proxy to, and a service
-// with no server blocks of its own adds only them.
-func TestNginxConfigLogUriHostsFollowTheServiceExposure(t *testing.T) {
-	notOnLb := testServicesYamlWith(t, testServicesYaml(t), "svc-a", "            log_uri: true\n            lb_exposed: false\n")
-	for block, config := range logUriNginxConfigs(t, notOnLb, nil) {
-		if hosts := logUriMapHosts(t, config); !slices.Equal(hosts, []string{"test-svc-a.example.com"}) {
-			t.Errorf("block %s hosts of a service not on the lb hosts = %q", block, hosts)
-		}
-	}
-	onlyOnLb := testServicesYamlWith(t, testServicesYaml(t), "svc-a", "            log_uri: true\n            exposed: false\n")
-	for block, config := range logUriNginxConfigs(t, onlyOnLb, nil) {
-		if hosts := logUriMapHosts(t, config); !slices.Equal(hosts, []string{"test-lb.example.com"}) {
-			t.Errorf("block %s hosts of an unexposed service = %q", block, hosts)
-		}
-	}
-	// nothing serves this one, so nothing logs differently
-	neither := testServicesYamlWith(t, testServicesYaml(t), "svc-a", "            log_uri: true\n            exposed: false\n            lb_exposed: false\n")
-	for block, config := range logUriNginxConfigs(t, neither, nil) {
-		if strings.Contains(config, "$warp_log_request") {
-			t.Errorf("block %s maps a service nothing serves", block)
-		}
-	}
-}
-
-// A name in two services is one map entry, since nginx refuses a repeated key,
-// and so is a name in two cases, since a map matches a string ignoring case.
-func TestNginxConfigLogUriHostsAreDistinct(t *testing.T) {
-	servicesYaml := testServicesYamlWith(t, testServicesYaml(t), "svc-a", ""+
-		"            log_uri: true\n"+
-		"            expose_aliases:\n"+
-		"                - Alias-A.example.com\n"+
-		"                - alias-a.example.com\n")
-	servicesYaml = testServicesYamlWith(t, servicesYaml, "svc-b", "            log_uri: true\n")
-	for block, config := range logUriNginxConfigs(t, servicesYaml, nil) {
-		want := []string{"alias-a.example.com", "test-lb.example.com", "test-svc-a.example.com", "test-svc-b.example.com"}
-		if hosts := logUriMapHosts(t, config); !slices.Equal(hosts, want) {
-			t.Errorf("block %s hosts = %q, want %q", block, hosts, want)
-		}
-	}
-}
-
-// log_uri is opt in: the map and its one format change are all it adds. Take
-// them away and the render is byte for byte the one without the key, and
-// without the key nothing refers to $warp_log_request.
-func TestNginxConfigLogUriAddsOnlyItsOwnLines(t *testing.T) {
+// The lb writes every request by its path alone, with no query and no
+// User-Agent, on every host (the log format's $warp_request_path; owner
+// 2026-12-01: no logs, full stop), which is all log_uri asked for, so the key
+// now changes nothing: a render with it is byte for byte the render without
+// it, and neither has a map of its own or writes $request or $http_user_agent.
+func TestNginxConfigLogUriChangesNothing(t *testing.T) {
 	without := logUriNginxConfigs(t, testServicesYaml(t), nil)
-	with := logUriNginxConfigs(t, testServicesYamlWith(t, testServicesYaml(t), "svc-a", "            log_uri: true\n"), nil)
+	with := logUriNginxConfigs(t, testServicesYamlWith(t, testServicesYaml(t), "svc-a", logUriServiceYaml), nil)
+	withAliases := logUriNginxConfigs(t, testServicesYamlWith(t, testServicesYaml(t), "svc-a", logUriServiceYaml), []string{"alias-env"})
 	if len(with) != len(without) {
-		t.Fatalf("rendered %d blocks with the form and %d without", len(with), len(without))
+		t.Fatalf("rendered %d blocks with the key and %d without", len(with), len(without))
 	}
 	for block, config := range with {
-		httpConfig := nginxHttpConfig(config)
-		for _, variable := range []string{"$warp_log_request", "$warp_log_user_agent"} {
-			maps := nginxBlocks(httpConfig, "map $host "+variable)
-			if len(maps) != 1 {
-				t.Fatalf("block %s has %d maps for %s", block, len(maps), variable)
+		withoutKey := logUriNginxConfigs(t, testServicesYamlWith(t, testServicesYaml(t), "svc-a", strings.Replace(logUriServiceYaml, "            log_uri: true\n", "", 1)), nil)[block]
+		if config != withoutKey {
+			t.Errorf("block %s: log_uri changed the render", block)
+		}
+		for _, rendered := range []string{config, without[block], withAliases[block]} {
+			for _, variable := range []string{"$warp_log_request", "$warp_log_user_agent", `"$http_user_agent"`, `"$request"`} {
+				if strings.Contains(rendered, variable) {
+					t.Errorf("block %s refers to %s", block, variable)
+				}
 			}
-			httpConfig = strings.Replace(httpConfig, maps[0]+"\n", "", 1)
-		}
-		comment := "    # services.yml log_uri: no query string in the access log for these hosts\n"
-		httpConfig = strings.Replace(httpConfig, comment, "", 1)
-		httpConfig = strings.Replace(httpConfig, `"$warp_log_user_agent"`, `"$http_user_agent"`, 1)
-		httpConfig = strings.Replace(httpConfig, `"$warp_log_request"`, `"$request"`, 1)
-		if httpConfig != nginxHttpConfig(without[block]) {
-			t.Errorf("block %s changed beyond the form's own lines", block)
-		}
-		if strings.Contains(without[block], "warp_log_request") {
-			t.Errorf("block %s refers to $warp_log_request with no service flagged", block)
+			if !strings.Contains(rendered, `'$server_name "$request_method $warp_request_path $server_protocol" $status $body_bytes_sent $request_time '`) {
+				t.Errorf("block %s log format does not write the path alone", block)
+			}
 		}
 	}
 }
 
-// log_uri changes what a line says and no_access_log whether it is written, so
-// a host may have both and the access_log keeps its condition.
+// no_access_log says whether a line is written, beside a log_uri service's
+// host too, and the access_log keeps its condition.
 func TestNginxConfigKeepsNoAccessLogBesideLogUri(t *testing.T) {
 	servicesYaml := []byte(strings.Replace(
 		string(testServicesYamlWith(t, testServicesYaml(t), "svc-a", logUriServiceYaml)),
@@ -646,18 +515,15 @@ func TestNginxConfigKeepsNoAccessLogBesideLogUri(t *testing.T) {
 		if !maps.Equal(loggable, map[string]string{"default": "1", "alias-a.example.com": "0"}) {
 			t.Errorf("block %s $warp_loggable = %v", block, loggable)
 		}
-		if !slices.Contains(logUriMapHosts(t, config), "alias-a.example.com") {
-			t.Errorf("block %s lost the host from $warp_log_request", block)
-		}
 	}
 }
 
 // Runs the generated lb config in nginx and sends requests with a query string
 // to a log_uri service on every kind of name it has, and to another service.
-// The access log holds a line for each, with the path alone for the flagged
-// service, in the fields a $request line has, and the whole request line for
-// the other. A no_access_log host beside it still writes no line at all.
-func TestNginxLogsNoQueryStringOnALogUriHost(t *testing.T) {
+// The access log holds a line for each, with the path alone and no User-Agent
+// for both services, in the fields a $request line has. A no_access_log host
+// beside them still writes no line at all.
+func TestNginxLogsNoQueryStringOnAnyHost(t *testing.T) {
 	servicesYaml := []byte(strings.Replace(
 		string(testServicesYamlWith(t, testServicesYaml(t), "svc-a", logUriServiceYaml+
 			"            redirect_aliases:\n"+
@@ -680,6 +546,8 @@ func TestNginxLogsNoQueryStringOnALogUriHost(t *testing.T) {
 	})
 
 	const query = "?token=unlogged-marker&other=unlogged-marker"
+	// the line's request field; its server field is the server block's
+	// first name ($server_name), whichever name the request used
 	type lbRequest struct {
 		url string
 		// the Host header, when it is not the url's host
@@ -689,26 +557,26 @@ func TestNginxLogsNoQueryStringOnALogUriHost(t *testing.T) {
 		line string
 	}
 	for _, request := range []lbRequest{
-		{url: "https://test-svc-a.example.com/r/one" + query, status: http.StatusOK, line: `test-svc-a.example.com "GET /r/one HTTP/1.1" 200 `},
-		{url: "https://alias-a.example.com/r/two" + query, status: http.StatusOK, line: `alias-a.example.com "GET /r/two HTTP/1.1" 200 `},
-		{url: "https://any.wild.example.com/r/three" + query, status: http.StatusOK, line: `any.wild.example.com "GET /r/three HTTP/1.1" 200 `},
+		{url: "https://test-svc-a.example.com/r/one" + query, status: http.StatusOK, line: `"GET /r/one HTTP/1.1" 200 `},
+		{url: "https://alias-a.example.com/r/two" + query, status: http.StatusOK, line: `"GET /r/two HTTP/1.1" 200 `},
+		{url: "https://any.wild.example.com/r/three" + query, status: http.StatusOK, line: `"GET /r/three HTTP/1.1" 200 `},
 		// a redirect alias answers from the server block, with no location
-		{url: "https://domain-a.example.com/r/four" + query, status: http.StatusMovedPermanently, line: `domain-a.example.com "GET /r/four HTTP/1.1" 301 `},
+		{url: "https://domain-a.example.com/r/four" + query, status: http.StatusMovedPermanently, line: `"GET /r/four HTTP/1.1" 301 `},
 		// the port 80 redirect server, which shares one server for every host
-		{url: "http://test-svc-a.example.com/r/five" + query, status: http.StatusMovedPermanently, line: `test-svc-a.example.com "GET /r/five HTTP/1.1" 301 `},
+		{url: "http://test-svc-a.example.com/r/five" + query, status: http.StatusMovedPermanently, line: `"GET /r/five HTTP/1.1" 301 `},
 		// the lb hosts' routes to the service and to one of its blocks
-		{url: "https://test-lb.example.com/by/service/svc-a/r/six" + query, status: http.StatusOK, line: `test-lb.example.com "GET /by/service/svc-a/r/six HTTP/1.1" 200 `},
-		{url: "https://test-lb.example.com/by/b/svc-a/beta/r/seven" + query, status: http.StatusOK, line: `test-lb.example.com "GET /by/b/svc-a/beta/r/seven HTTP/1.1" 200 `},
+		{url: "https://test-lb.example.com/by/service/svc-a/r/six" + query, status: http.StatusOK, line: `"GET /by/service/svc-a/r/six HTTP/1.1" 200 `},
+		{url: "https://test-lb.example.com/by/b/svc-a/beta/r/seven" + query, status: http.StatusOK, line: `"GET /by/b/svc-a/beta/r/seven HTTP/1.1" 200 `},
 		// spellings nginx folds into $host
-		{url: "http://test-svc-a.example.com/r/eight" + query, host: "TEST-SVC-A.EXAMPLE.COM", status: http.StatusMovedPermanently, line: `test-svc-a.example.com "GET /r/eight HTTP/1.1" 301 `},
-		{url: "http://test-svc-a.example.com/r/nine" + query, host: "test-svc-a.example.com.", status: http.StatusMovedPermanently, line: `test-svc-a.example.com "GET /r/nine HTTP/1.1" 301 `},
-		{url: "http://test-svc-a.example.com/r/ten" + query, host: "test-svc-a.example.com:80", status: http.StatusMovedPermanently, line: `test-svc-a.example.com "GET /r/ten HTTP/1.1" 301 `},
-		// $uri is decoded, and nginx's log escaping writes what that makes of a
-		// line break and a quote, so a path cannot forge a line or a field
-		{url: "https://test-svc-a.example.com/r/a%0Ab%22c" + query, status: http.StatusOK, line: `test-svc-a.example.com "GET /r/a\x0Ab\x22c HTTP/1.1" 200 `},
-		// an unflagged service stays as it is, on either port
-		{url: "https://test-svc-b.example.com/r/?token=logged-marker", status: http.StatusOK, line: `test-svc-b.example.com "GET /r/?token=logged-marker HTTP/1.1" 200 `},
-		{url: "http://test-svc-b.example.com/r/?token=logged-marker", status: http.StatusMovedPermanently, line: `test-svc-b.example.com "GET /r/?token=logged-marker HTTP/1.1" 301 `},
+		{url: "http://test-svc-a.example.com/r/eight" + query, host: "TEST-SVC-A.EXAMPLE.COM", status: http.StatusMovedPermanently, line: `"GET /r/eight HTTP/1.1" 301 `},
+		{url: "http://test-svc-a.example.com/r/nine" + query, host: "test-svc-a.example.com.", status: http.StatusMovedPermanently, line: `"GET /r/nine HTTP/1.1" 301 `},
+		{url: "http://test-svc-a.example.com/r/ten" + query, host: "test-svc-a.example.com:80", status: http.StatusMovedPermanently, line: `"GET /r/ten HTTP/1.1" 301 `},
+		// the path is written as sent, still encoded, so a line break or a
+		// quote in it cannot forge a line or a field
+		{url: "https://test-svc-a.example.com/r/a%0Ab%22c" + query, status: http.StatusOK, line: `"GET /r/a%0Ab%22c HTTP/1.1" 200 `},
+		// an unflagged service is written the same way, on either port
+		{url: "https://test-svc-b.example.com/r/?token=unlogged-marker", status: http.StatusOK, line: `"GET /r/ HTTP/1.1" 200 `},
+		{url: "http://test-svc-b.example.com/r/?token=unlogged-marker", status: http.StatusMovedPermanently, line: `"GET /r/ HTTP/1.1" 301 `},
 	} {
 		status := lb.send("GET", request.url, nil, func(httpRequest *http.Request) {
 			if strings.Contains(request.url, "test-svc-b") {
@@ -733,19 +601,17 @@ func TestNginxLogsNoQueryStringOnALogUriHost(t *testing.T) {
 	if status := lb.send("GET", "https://test-svc-b.example.com/r/last", nil, nil); status != http.StatusOK {
 		t.Fatalf("last request: status %d", status)
 	}
-	lb.waitForAccessLogLine(`test-svc-b.example.com "GET /r/last HTTP/1.1" 200 `)
+	lb.waitForAccessLogLine(`"GET /r/last HTTP/1.1" 200 `)
 
 	accessLog := lb.accessLog()
-	if strings.Contains(accessLog, "private-agent-marker") || !strings.Contains(accessLog, "ordinary-agent-marker") {
-		t.Errorf("the live log did not apply the User-Agent policy to the selected hosts")
+	if strings.Contains(accessLog, "agent-marker") {
+		t.Errorf("a User-Agent reached the access log:\n%s", accessLog)
 	}
 	if strings.Contains(accessLog, "unlogged-marker") {
-		t.Errorf("a query string of a log_uri host reached the access log:\n%s", accessLog)
+		t.Errorf("a query string reached the access log:\n%s", accessLog)
 	}
-	if strings.Contains(accessLog, "quiet.example.com") {
-		t.Errorf("the no_access_log host has a line:\n%s", accessLog)
-	}
-	// the decoded line break did not start a line: one line per request
+	// the encoded line break did not start a line, and the no_access_log host
+	// wrote none: one line per other request
 	if lines := strings.Count(accessLog, "\n"); lines != 14 {
 		t.Errorf("the access log has %d lines, want 14:\n%s", lines, accessLog)
 	}
