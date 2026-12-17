@@ -51,7 +51,11 @@ import (
 //     that resolves to the lb set carries one, and only while every lb set
 //     member is lb_alt: connect's front serves ECH and nginx does not, and a
 //     browser that read a record and reached nginx would fail its
-//     handshake. While the file advertises no key, no name carries one.
+//     handshake. While the file advertises no key, no name carries one. The
+//     names may lie on any registrar domain, the primary one or another; on
+//     cloudflare an ech name carries addresses rather than a cname, which
+//     no other record may share a name with, and a proxied one carries no
+//     HTTPS record (cloudflare answers its own for a proxied name).
 //   - on route53, the multi answer for the multi-answer countries
 //     (dnsDefaultMultiAnswerCountries): the A answer of every name the
 //     platform's clients dial (dnsMultiAnswerServices) that aliases
@@ -76,6 +80,10 @@ import (
 // other_domain_services (the web service); for such a service the fronts of
 // only some members serve, its aliases alias `<env>-<service>.X`, the set of
 // those members.
+//
+// On every domain, each name under it in dns `lb_ipv4_names` is a dns-only
+// alias of `<env>-lb` of its domain with the A family alone: the lb set's
+// IPv4 addresses, never proxied (the H3DnsPump hosts, connect transport.go).
 //
 // A name in the dns `unmanaged` list is left alone. Names at other domains
 // are reported and skipped. Nothing outside the derived names is touched: on
@@ -176,6 +184,9 @@ type dnsName struct {
 	// the ECH config list, standard base64, an HTTPS record of the name
 	// publishes; empty for no record
 	Ech string
+	// a dns-only name: no certificate or server name, so a proxy could
+	// reach nothing through it, and cloudflare never keeps it proxied
+	NeverProxied bool
 	// where the name comes from, for the plan
 	Source string
 }
@@ -248,6 +259,14 @@ type dnsPlanInput struct {
 	// names. For a new edge whose front does not serve yet, so a full sync
 	// publishes nothing of it.
 	SkipHost string
+	// OnlyNames limits a run to the records at these derived names in the
+	// cloudflare zones (--names): their address and HTTPS records are
+	// written and deleted like a full run's, and every other name is left
+	// alone. It skips the route53 zones. For a name whose records were kept
+	// by hand, so the tool takes it over without the zone's other changes.
+	// The preflight (dns_preflight.go) covers the addresses it would add at
+	// those names that the zone does not hold there.
+	OnlyNames []string
 }
 
 // The flag that limits a run, for its notes; empty for a full run.
@@ -259,8 +278,51 @@ func (self dnsPlanInput) scope() string {
 		return "--country=" + self.OnlyCountry
 	case self.SkipHost != "":
 		return "--skip-host=" + self.SkipHost
+	case 0 < len(self.OnlyNames):
+		return "--names=" + strings.Join(self.OnlyNames, ",")
 	}
 	return ""
+}
+
+// The registrar a limited run changes: route53 for --host, --country and
+// --skip-host, cloudflare for --names; empty for a full run, which changes
+// both.
+func (self dnsPlanInput) scopeRegistrar() string {
+	switch {
+	case self.OnlyHost != "" || self.OnlyCountry != "" || self.SkipHost != "":
+		return "route53"
+	case 0 < len(self.OnlyNames):
+		return "cloudflare"
+	}
+	return ""
+}
+
+// selectsName reports whether a run may change the records at name: any
+// name, or with --names only those.
+func (self dnsPlanInput) selectsName(name string) bool {
+	return len(self.OnlyNames) == 0 || slices.Contains(self.OnlyNames, name)
+}
+
+// limitingNames returns the input with OnlyNames set (--names), which
+// limits a full run only: it combines with none of --host, --country and
+// --skip-host. Each name is lowercase without a trailing dot.
+func (self dnsPlanInput) limitingNames(names string) (dnsPlanInput, error) {
+	if strings.TrimSpace(names) == "" {
+		return self, nil
+	}
+	if self.OnlyHost != "" || self.OnlyCountry != "" || self.SkipHost != "" {
+		return dnsPlanInput{}, fmt.Errorf("--names limits a full run to some names of the cloudflare zones; give it without --host, --country and --skip-host")
+	}
+	onlyNames := []string{}
+	for _, name := range strings.Split(names, ",") {
+		name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+		if name != "" && !slices.Contains(onlyNames, name) {
+			onlyNames = append(onlyNames, name)
+		}
+	}
+	sort.Strings(onlyNames)
+	self.OnlyNames = onlyNames
+	return self, nil
 }
 
 // skippingHost returns the input with SkipHost set (--skip-host), which
@@ -526,17 +588,25 @@ func dnsDerive(input dnsPlanInput) ([]*dnsDomain, error) {
 	}
 
 	registrars := servicesConfig.DomainRegistrars()
-	// an ech name under no registrar domain would be skipped by every
-	// domain's derivation, silently
-	for _, echName := range servicesConfig.DnsEchNames() {
-		under := false
-		for _, domain := range servicesConfig.DomainNames() {
-			if registrars[domain] != "" && dnsUnderDomain(echName, domain) {
-				under = true
+	// an ech name or lb IPv4 name under no registrar domain would be skipped
+	// by every domain's derivation, silently
+	for _, list := range []struct {
+		key   string
+		names []string
+	}{
+		{key: "ech_names", names: servicesConfig.DnsEchNames()},
+		{key: "lb_ipv4_names", names: servicesConfig.DnsLbIpv4Names()},
+	} {
+		for _, name := range list.names {
+			under := false
+			for _, domain := range servicesConfig.DomainNames() {
+				if registrars[domain] != "" && dnsUnderDomain(name, domain) {
+					under = true
+				}
 			}
-		}
-		if !under {
-			return nil, fmt.Errorf("dns ech_names: %s is under no registrar domain", echName)
+			if !under {
+				return nil, fmt.Errorf("dns %s: %s is under no registrar domain", list.key, name)
+			}
 		}
 	}
 	domains := []*dnsDomain{}
@@ -609,6 +679,7 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 		if self.servedNames[name.Name] {
 			return fmt.Errorf("%s is a dns-only name (%s), but the lb also serves it, and a dns-only name has one owner: no certificate and no server name", name.Name, name.Source)
 		}
+		name.NeverProxied = true
 		if err := add(name); err != nil {
 			return err
 		}
@@ -626,6 +697,19 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 			return nil
 		}
 		return add(&dnsName{Name: alias, Kind: dnsAliasTo, Target: fmt.Sprintf("%s-lb.%s", self.input.Env, domain), HasIpv4: hasIpv4, HasIpv6: hasIpv6, Source: source})
+	}
+	// the dns lb_ipv4_names under this domain: dns-only aliases of the env's
+	// lb set here with the A family alone, so its IPv4 addresses
+	addLbIpv4Names := func() error {
+		for _, name := range servicesConfig.DnsLbIpv4Names() {
+			if !dnsUnderDomain(name, domain) {
+				continue
+			}
+			if err := addDnsOnly(&dnsName{Name: name, Kind: dnsAliasTo, Target: fmt.Sprintf("%s-lb.%s", self.input.Env, domain), HasIpv4: true, Source: "dns lb_ipv4_names"}); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	// `<env>-<service>` under this domain as a set of the lb set members
 	// whose fronts serve the service (serviceMembers), for a service the
@@ -698,6 +782,9 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 					return nil, err
 				}
 			}
+		}
+		if err := addLbIpv4Names(); err != nil {
+			return nil, err
 		}
 		if err := self.addEch(derived, byName); err != nil {
 			return nil, err
@@ -919,6 +1006,9 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 			return nil, err
 		}
 	}
+	if err := addLbIpv4Names(); err != nil {
+		return nil, err
+	}
 	if err := self.addEch(derived, byName); err != nil {
 		return nil, err
 	}
@@ -980,15 +1070,19 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 
 // Gives each dns ech_names name under the domain the advertised ECH config
 // list, for its HTTPS record. A name must be one the domain derives, on
-// route53, resolving to the lb set; anything else is refused. While an lb set
-// member is not lb_alt, or nothing is advertised, no name carries one, noted.
+// route53 or cloudflare, resolving to the lb set; anything else is refused.
+// While an lb set member is not lb_alt, or nothing is advertised, no name
+// carries one, noted. On cloudflare a name that is proxied carries none
+// either, which only the zone shows (cloudflareProvider.reconcile).
 func (self *dnsDerivation) addEch(derived *dnsDomain, byName map[string]*dnsName) error {
 	for _, echName := range self.input.ServicesConfig.DnsEchNames() {
 		if !dnsUnderDomain(echName, derived.Domain) {
 			continue
 		}
-		if derived.Registrar != "route53" {
-			return fmt.Errorf("dns ech_names: %s is under %s, a %s domain, and only route53 domains carry its HTTPS record", echName, derived.Domain, derived.Registrar)
+		switch derived.Registrar {
+		case "route53", "cloudflare":
+		default:
+			return fmt.Errorf("dns ech_names: %s is under %s, a %s domain, and only route53 and cloudflare domains carry its HTTPS record", echName, derived.Domain, derived.Registrar)
 		}
 		name, ok := byName[echName]
 		if !ok {
@@ -1096,7 +1190,7 @@ func dnsResolve(name *dnsName, byName map[string]*dnsName, depth int) (ipv4s []s
 }
 
 func dnsNamesEqual(a *dnsName, b *dnsName) bool {
-	if a.Kind != b.Kind || a.Target != b.Target || a.HasIpv4 != b.HasIpv4 || a.HasIpv6 != b.HasIpv6 || a.Ech != b.Ech {
+	if a.Kind != b.Kind || a.Target != b.Target || a.HasIpv4 != b.HasIpv4 || a.HasIpv6 != b.HasIpv6 || a.Ech != b.Ech || a.NeverProxied != b.NeverProxied {
 		return false
 	}
 	if a.MultiAnswerTarget != b.MultiAnswerTarget || !stringsEqual(a.MultiAnswerCountries, b.MultiAnswerCountries) {

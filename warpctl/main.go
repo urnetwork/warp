@@ -137,11 +137,11 @@ Usage:
     warpctl dns plan <env>
         [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
         [--skip-host=<skiphost>] [--country=<country>] [--undo-out=<path>]
-        [--cloudflare-token-file=<path>]
+        [--names=<names>] [--cloudflare-token-file=<path>]
     warpctl dns sync <env>
         [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
         [--skip-host=<skiphost>] [--country=<country>] [--undo-out=<path>]
-        [--cloudflare-token-file=<path>]
+        [--names=<names>] [--cloudflare-token-file=<path>]
     warpctl logs <env> <service> [<blocks>...]
         [--query=<query>] [--since=<since>] [--until=<until>] [--limit=<n>] [-f]
     	[--source=<source>] [--utc]
@@ -198,7 +198,7 @@ Options:
     --skip-host=<skiphost>     A full run that holds this host's route53 records (its names, lb set members, any set with its address or its health check) and skips the cloudflare zones, e.g. a new edge whose front does not serve yet. For dns plan and sync.
     --country=<country>        Only this multi-answer country's answer in the route53 zones (e.g. RU): the A sets of the names it splits and the multi answer with its health checks. For dns plan and sync.
     --undo-out=<path>          With --country, write the route53 change batch that undoes the run at the names it splits, for aws route53 change-resource-record-sets. For dns plan and sync.
-    --names=<names>            Comma-separated hostnames for certs issue, in place of every hostname of the env, e.g. new expose aliases, whose certificates must exist before they are added. Each must be under one of the env's domains.
+    --names=<names>            Comma-separated hostnames for certs issue, in place of every hostname of the env, e.g. new expose aliases, whose certificates must exist before they are added. Each must be under one of the env's domains. For dns plan and sync, only the records at these derived names in the cloudflare zones (e.g. a dns lb_ipv4_names or ech_names name kept by hand until now), skipping the route53 zones.
     --dns-resolvers=<resolvers>  Comma-separated host:port resolvers for certs issue, through which lego finds each domain's zone and checks its dns challenge, trying them in order; by default 9.9.9.9:53,8.8.8.8:53,1.1.1.1:53.
     --cloudflare-token-file=<path>  The file holding the cloudflare api token, else CLOUDFLARE_API_TOKEN or <WARP_HOME>/root/servers/cloudflare.
     --arg=<arg>                Arg to pass to the service binary.

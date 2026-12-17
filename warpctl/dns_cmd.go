@@ -14,8 +14,8 @@ import (
 	"github.com/urnetwork/warp/services"
 )
 
-// warpctl dns plan <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--skip-host=<host>] [--country=<country>] [--undo-out=<path>] [--cloudflare-token-file=<path>]
-// warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--skip-host=<host>] [--country=<country>] [--undo-out=<path>] [--cloudflare-token-file=<path>]
+// warpctl dns plan <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--skip-host=<host>] [--country=<country>] [--undo-out=<path>] [--names=<names>] [--cloudflare-token-file=<path>]
+// warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--skip-host=<host>] [--country=<country>] [--undo-out=<path>] [--names=<names>] [--cloudflare-token-file=<path>]
 //
 // plan prints the records each registrar would change; sync applies them.
 // Both read the vault's ech/ech.yml for the HTTPS records of the dns
@@ -42,6 +42,15 @@ import (
 // location's answer changes, deletes only the A sets it replaces, and skips
 // the cloudflare zones. --undo-out writes the change batch that undoes it at
 // those names, for `aws route53 change-resource-record-sets`.
+//
+// --names limits both to the records at the given derived names in the
+// cloudflare zones (dnsPlanInput.OnlyNames), comma separated, so a name whose
+// records were kept by hand (a dns lb_ipv4_names name such as whodis.ww.dev)
+// or an ech name is taken over without the zone's other changes. It skips the
+// route53 zones, and refuses a name no cloudflare zone derives. Its preflight
+// covers the addresses it would add at those names, so a name that gains an
+// lb address waits, like any sync, until every lb host's services.yml lists
+// it.
 func dnsPlan(opts docopt.Opts) {
 	if err := dnsRun(opts, false); err != nil {
 		panic(err)
@@ -79,6 +88,7 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 	skipHost, _ := opts.String("--skip-host")
 	onlyCountry, _ := opts.String("--country")
 	undoOut, _ := opts.String("--undo-out")
+	onlyNames, _ := opts.String("--names")
 	tokenFile, _ := opts.String("--cloudflare-token-file")
 	if tokenFile == "" {
 		tokenFile = defaultCloudflareTokenFile()
@@ -90,6 +100,9 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 		return err
 	}
 	if input, err = input.skippingHost(skipHost); err != nil {
+		return err
+	}
+	if input, err = input.limitingNames(onlyNames); err != nil {
 		return err
 	}
 	vaultHome := getWarpState().warpSettings.RequireVaultHome()
@@ -178,6 +191,10 @@ func (self *dnsRunner) run(apply bool) error {
 		}
 		domains = selected
 	}
+	// with --names, the cloudflare domains that derive them
+	if domains, err = dnsDomainsOfNames(domains, self.input.OnlyNames); err != nil {
+		return err
+	}
 
 	verb := "plan"
 	if apply {
@@ -192,7 +209,9 @@ func (self *dnsRunner) run(apply bool) error {
 	}
 	report := func(domain *dnsDomain, changes []dnsChange) {
 		for _, name := range domain.Names {
-			Out.Printf("   %s\n", dnsNameSummary(name))
+			if self.input.selectsName(name.Name) {
+				Out.Printf("   %s\n", dnsNameSummary(name))
+			}
 		}
 		if len(changes) == 0 {
 			Out.Printf("   no changes\n")
@@ -227,7 +246,8 @@ func (self *dnsRunner) run(apply bool) error {
 	for i, domain := range domains {
 		plan := &domainPlan{notes: append([]string{}, domain.Notes...)}
 		plans[i] = plan
-		if scope := self.input.scope(); scope != "" && domain.Registrar != "route53" {
+		// a limited run changes the zones of one registrar
+		if scopeRegistrar := self.input.scopeRegistrar(); scopeRegistrar != "" && domain.Registrar != scopeRegistrar {
 			plan.skipped = true
 			continue
 		}
@@ -243,7 +263,7 @@ func (self *dnsRunner) run(apply bool) error {
 	unreconciled := func(domain *dnsDomain, plan *domainPlan) bool {
 		switch {
 		case plan.skipped:
-			Out.Printf("   skipped: %s changes route53 zones only\n", self.input.scope())
+			Out.Printf("   skipped: %s changes %s zones only\n", self.input.scope(), self.input.scopeRegistrar())
 		case plan.err != nil:
 			Out.Printf("!! %s\n", plan.err)
 			failures = append(failures, domain.Domain)
@@ -345,6 +365,40 @@ func newDnsRunInput(env string, envAliases []string, servicesConfig *services.Se
 		return dnsPlanInput{}, fmt.Errorf("--undo-out undoes a --country run; give --country")
 	}
 	return input, nil
+}
+
+// The domains a --names run reconciles: the cloudflare domains that derive
+// one of the names, in order. Every name must be one a cloudflare domain
+// derives, so a misspelled or unmanaged name is refused rather than left
+// alone silently. Without names, every domain.
+func dnsDomainsOfNames(domains []*dnsDomain, names []string) ([]*dnsDomain, error) {
+	if len(names) == 0 {
+		return domains, nil
+	}
+	registrars := map[string]string{}
+	selected := []*dnsDomain{}
+	for _, domain := range domains {
+		derives := false
+		for _, name := range domain.Names {
+			if slices.Contains(names, name.Name) {
+				registrars[name.Name] = domain.Registrar
+				derives = true
+			}
+		}
+		if derives && domain.Registrar == "cloudflare" {
+			selected = append(selected, domain)
+		}
+	}
+	for _, name := range names {
+		switch registrars[name] {
+		case "cloudflare":
+		case "":
+			return nil, fmt.Errorf("--names: %s is not a name the derivation produces (unmanaged, misspelled, no service's, or outside --domain)", name)
+		default:
+			return nil, fmt.Errorf("--names: %s is under a %s domain, and --names changes cloudflare zones only", name, registrars[name])
+		}
+	}
+	return selected, nil
 }
 
 // dnsNameSummary is one line per derived name for the plan.
