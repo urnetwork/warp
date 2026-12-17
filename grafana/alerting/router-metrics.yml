@@ -36,7 +36,16 @@ groups:
       # on (xops router/README.md, rx_contexts=1), so a hot core is the port
       # that drops next: 5-8's cpu13 ran 78-86% before the 2026-12-16 fix and
       # its port dropped 0.1-0.16%. The receive steering and interrupt
-      # placement are xops router/rps/<router> (run-router-rps.sh).
+      # placement are xops router/rps/<router> (run-router-rps.sh). Busy is
+      # 1 - idle over every mode's time, not 1 - idle's rate: rate()
+      # extrapolates a window's first sample by at most half a push
+      # interval, so a window the push covers only in part (a router's first
+      # minutes, or the first minutes after a gap in its pushes) reads busy
+      # high. by-us-fmt-5-3's 2-17%-busy cores read 0.39-0.49 busy at 3m
+      # (0.63-0.69 at 5m) in its first minutes on 2026-12-17. The 10 minutes
+      # kept that from firing, but a busier core's pending state flapped on
+      # it; the share equals the old read on a full window and stays true on
+      # a partial one.
       - uid: router-core-hot
         title: RouterCoreHot
         condition: B
@@ -46,7 +55,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'max by (router, cpu) (1 - rate(urnetwork_router_cpu_seconds_total{env="main",job="router",mode="idle"}[3m]))'
+              expr: 'max by (router, cpu) (1 - sum by (router, cpu) (rate(urnetwork_router_cpu_seconds_total{env="main",job="router",mode="idle"}[3m])) / sum by (router, cpu) (rate(urnetwork_router_cpu_seconds_total{env="main",job="router"}[3m])))'
               instant: true
               range: false
               intervalMs: 1000
