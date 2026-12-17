@@ -35,6 +35,8 @@ func TestBackupArchiveDiskRulesArePushOnlyAndGeneric(t *testing.T) {
 		"backup-archive-disk-self-test-failed":  {"BackupArchiveDiskSelfTestFailed", "warn", "gt", 0, "40m"},
 		"backup-archive-disk-unreadable":        {"BackupArchiveDiskSmartUnreadable", "warn", "gt", 0, "40m"},
 		"backup-archive-disk-smart-stale":       {"BackupArchiveDiskSmartStale", "warn", "gt", 3600, "10m"},
+		"backup-archive-temp-ssd-worn-out":      {"BackupArchiveTempSsdWornOut", "page", "gt", 0, "40m"},
+		"backup-archive-ssd-endurance-low":      {"BackupArchiveSsdEnduranceLow", "warn", "gt", 0, "40m"},
 	}
 	if len(group.Rules) != len(want) {
 		t.Fatalf("backup-archive-disks has %d rules, want %d", len(group.Rules), len(want))
@@ -355,6 +357,87 @@ func TestBackupArchiveDiskSmartStaleEvaluate(t *testing.T) {
 		{name: "never pushed while the heartbeat runs", series: map[string]string{beat: archiveHealthHeartbeat(-1, false, hours)}, evalTime: "2h", fires: true},
 		{name: "the whole host stopped (the heartbeat pages)", series: map[string]string{beat: archiveHealthHeartbeat(5, true, hours), smart: every30(5, true)}, evalTime: "7h"},
 		{name: "nothing pushed", series: map[string]string{}, evalTime: "7h"},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
+}
+
+// The temp pool is a stripe without redundancy that stages the pulls: a
+// temp-pool SSD at 90% or more of its rated endurance pages, naming its serial
+// and pool; an archive HDD or a boot SSD never pages on endurance.
+func TestBackupArchiveTempSsdWornOutEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
+	rule := provisionedAlertRuleByUID(t, group, "backup-archive-temp-ssd-worn-out")
+	for _, text := range []string{"{{ $labels.serial }}", "pool {{ $labels.pool }}", "{{ $values.A }}%"} {
+		if !strings.Contains(rule.Annotations["summary"], text) {
+			t.Errorf("%s summary %q does not say %q", rule.UID, rule.Annotations["summary"], text)
+		}
+	}
+	used := func(serial, role, pool, kind string) string {
+		return archiveDiskSeries("disk_percentage_used", serial, role, pool, kind)
+	}
+	worn := func(serial, role, pool, kind string) map[string]string {
+		labels := archiveDiskLabels(serial, role, pool)
+		labels["kind"] = kind
+		return labels
+	}
+	cases := []promtoolAlertCase{
+		{name: "a temp SSD at 73%", series: map[string]string{used("s-1", "temp", "scratch", "ssd"): archiveHealthConstant(73, 3)}, evalTime: "2h"},
+		{name: "a temp SSD at 89%", series: map[string]string{used("s-1", "temp", "scratch", "ssd"): archiveHealthConstant(89, 3)}, evalTime: "2h"},
+		{
+			name:     "a temp SSD at 90%",
+			series:   map[string]string{used("s-1", "temp", "scratch", "ssd"): archiveHealthConstant(90, 3), used("s-2", "temp", "scratch", "ssd"): archiveHealthConstant(40, 3)},
+			evalTime: "2h",
+			alerts:   []map[string]string{worn("s-1", "temp", "scratch", "ssd")},
+		},
+		{
+			name:     "a temp NVMe disk past 100%",
+			series:   map[string]string{used("n-1", "temp", "scratch", "nvme"): archiveHealthConstant(104, 3)},
+			evalTime: "2h",
+			alerts:   []map[string]string{worn("n-1", "temp", "scratch", "nvme")},
+		},
+		{name: "a temp SSD reached 90% 30 minutes ago (one run)", series: map[string]string{used("s-1", "temp", "scratch", "ssd"): archiveDiskStep(89, 90, 1, 3)}, evalTime: "1h30m"},
+		{name: "a boot SSD at 95% (the warn's)", series: map[string]string{used("b-1", "boot", "", "ssd"): archiveHealthConstant(95, 3)}, evalTime: "2h"},
+		{name: "nothing pushed", series: map[string]string{}, evalTime: "2h"},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
+}
+
+// A temp-pool or boot SSD at 80% or more of its rated endurance warns, naming
+// its serial and its pool (or the boot mirror); archive HDDs are not covered.
+func TestBackupArchiveSsdEnduranceLowEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
+	rule := provisionedAlertRuleByUID(t, group, "backup-archive-ssd-endurance-low")
+	for _, text := range []string{"{{ $labels.serial }}", "pool {{ $labels.pool }}", "{{ $values.A }}%"} {
+		if !strings.Contains(rule.Annotations["summary"], text) {
+			t.Errorf("%s summary %q does not say %q", rule.UID, rule.Annotations["summary"], text)
+		}
+	}
+	used := func(serial, role, pool, kind string) string {
+		return archiveDiskSeries("disk_percentage_used", serial, role, pool, kind)
+	}
+	low := func(serial, role, pool, kind string) map[string]string {
+		labels := archiveDiskLabels(serial, role, pool)
+		labels["kind"] = kind
+		return labels
+	}
+	cases := []promtoolAlertCase{
+		{name: "a temp SSD at 73%", series: map[string]string{used("s-1", "temp", "scratch", "ssd"): archiveHealthConstant(73, 3)}, evalTime: "2h"},
+		{name: "a temp SSD at 79%", series: map[string]string{used("s-1", "temp", "scratch", "ssd"): archiveHealthConstant(79, 3)}, evalTime: "2h"},
+		{
+			name:     "a temp SSD at 80%",
+			series:   map[string]string{used("s-1", "temp", "scratch", "ssd"): archiveHealthConstant(80, 3)},
+			evalTime: "2h",
+			alerts:   []map[string]string{low("s-1", "temp", "scratch", "ssd")},
+		},
+		{
+			name:     "a boot SSD at 85%",
+			series:   map[string]string{used("b-1", "boot", "", "ssd"): archiveHealthConstant(85, 3)},
+			evalTime: "2h",
+			alerts:   []map[string]string{low("b-1", "boot", "", "ssd")},
+		},
+		{name: "an archive disk at 95%", series: map[string]string{used("d-1", "archive", "tank", "ssd"): archiveHealthConstant(95, 3)}, evalTime: "2h"},
+		{name: "a temp SSD reached 80% 30 minutes ago (one run)", series: map[string]string{used("s-1", "temp", "scratch", "ssd"): archiveDiskStep(79, 80, 1, 3)}, evalTime: "1h30m"},
+		{name: "nothing pushed", series: map[string]string{}, evalTime: "2h"},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
 }
