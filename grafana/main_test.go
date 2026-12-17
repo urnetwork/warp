@@ -199,9 +199,12 @@ func TestMimirFrontendDisablesPerQueryStatistics(t *testing.T) {
 // frontend query-statistics option. In the single-binary fleet, alert rules
 // therefore produced hundreds of routine info records per minute even after
 // query_stats_enabled=false was deployed. Keep warning/error evidence while
-// stopping those records at their source. A one-minute bucket-index refresh
-// also bounds the independently jittered store-gateway version gap that was
-// observed emitting the same warning for 882 seconds on every query.
+// stopping those records at their source. A two-minute bucket-index refresh
+// (instead of the 15-minute default) also bounds the independently jittered
+// store-gateway version gap that was observed emitting the same warning for
+// 882 seconds on every query. It is not shorter because the queriers' grace for
+// a new block is 3 × the interval
+// (TestMimirStoreGatewaysServeANewBlockBeforeQueriersRequireIt).
 func TestMimirRoutineLogsStayAtSource(t *testing.T) {
 	server := mimirServerConfig(3201, 16491)
 	if server["log_level"] != "warn" {
@@ -218,7 +221,7 @@ func TestMimirRoutineLogsStayAtSource(t *testing.T) {
 	if bucketStore["sync_dir"] != "/var/lib/mimir/tsdb-sync" {
 		t.Fatalf("Mimir bucket sync directory changed: %#v", bucketStore)
 	}
-	if bucketStore["sync_interval"] != "1m" {
+	if bucketStore["sync_interval"] != "2m" {
 		t.Fatalf("Mimir bucket-index skew remains near the 15-minute default: %#v", bucketStore)
 	}
 
@@ -233,7 +236,7 @@ func TestMimirRoutineLogsStayAtSource(t *testing.T) {
 	}
 	for _, required := range []string{
 		"log_level: warn",
-		"sync_interval: 1m",
+		"sync_interval: 2m",
 	} {
 		if !strings.Contains(string(rendered), required) {
 			t.Fatalf("rendered Mimir config omitted %q:\n%s", required, rendered)

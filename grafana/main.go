@@ -1336,14 +1336,31 @@ func mimirQuerierConfig() map[string]any {
 func mimirBucketStoreConfig() map[string]any {
 	return map[string]any{
 		"sync_dir": "/var/lib/mimir/tsdb-sync",
-		// Every replica runs both a querier and a store-gateway. With Mimir's
-		// 15-minute default plus independent jitter, a querier that had loaded a
-		// new bucket index sent that version to store-gateways still carrying the
-		// previous generation. Each affected query then emitted the same warning
-		// (an observed 882-second gap) and prolonged incomplete block discovery.
-		// There is one tenant and one small index, so refresh it every minute to
-		// bound convergence without hiding a warning that remains actionable.
-		"sync_interval": "1m",
+		// Every replica runs both a querier and a store-gateway, and both
+		// refresh the bucket index at this interval. With Mimir's 15-minute
+		// default plus independent jitter, a querier that had loaded a new
+		// bucket index sent that version to store-gateways still carrying the
+		// previous generation. Each affected query then emitted the same
+		// warning (an observed 882-second gap) and prolonged incomplete block
+		// discovery.
+		//
+		// It also sets how long a new block may go unserved. The querier
+		// fails a query that touches a block uploaded more than 3 ×
+		// sync_interval ago unless a store-gateway serves it (Mimir 3.1.1
+		// blocks_consistency_checker.go), and a store-gateway serves a block
+		// only after the compactor's next cleanup lists it in the bucket index
+		// (mimirCompactorConfig) and its own next sync reads that index. At 1m,
+		// that grace (3 minutes) was shorter than the 5-minute cleanup, so the
+		// queries of a querier that reloaded the index before the
+		// store-gateways synced it failed with
+		// err-mimir-store-consistency-check-failed. Ingesters ship a block
+		// every two hours, and on 2026-12-17 at 05:04:50Z, 29 alert rules went
+		// to Error on the blocks shipped at 05:00 (172 rule errors from 12-14
+		// to 12-17). At 2m with the 2-minute cleanup, a store-gateway serves a
+		// new block within 2.2 + 2.4 minutes of its upload, inside the
+		// 6-minute grace, and both copies of the index still converge within
+		// a few minutes (TestMimirStoreGatewaysServeANewBlockBeforeQueriersRequireIt).
+		"sync_interval": "2m",
 		// Load every block that a querier can ask for. Mimir's 10h default skips
 		// young, uncompacted blocks because its 12h query_store_after default
 		// never reads them. With the store queried for every range
@@ -1375,7 +1392,14 @@ func mimirTSDBConfig() map[string]any {
 // the new compactor's first update can run before the old ingesters finish
 // their shutdown flush. With Mimir's 15m default, the flushed blocks then
 // stayed unreadable for up to 16.5 minutes after the deploy (10% jitter). One
-// tenant with about 150 index entries keeps a 5-minute update cheap.
+// tenant with about 150 index entries keeps a 2-minute update cheap: two
+// listings, the new blocks' meta.json and one small index write.
+//
+// The update must also list a new block well inside the querier's
+// consistency grace (3 × the bucket store's sync_interval, see
+// mimirBucketStoreConfig). At 5m it could list the block only after the
+// 3-minute grace had passed, and queries failed until the store-gateways
+// synced it.
 //
 // It also bounds the compactor's transfers to object storage, which Mimir
 // cannot rate-limit. With Mimir's defaults a job downloads up to 8 source
@@ -1391,7 +1415,7 @@ func mimirTSDBConfig() map[string]any {
 func mimirCompactorConfig(lanIp string, grpcPort int) map[string]any {
 	return map[string]any{
 		"data_dir":         "/var/lib/mimir/compactor",
-		"cleanup_interval": "5m",
+		"cleanup_interval": "2m",
 		// one source block at a time
 		"block_sync_concurrency": 1,
 		"sharding_ring": map[string]any{

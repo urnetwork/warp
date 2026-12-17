@@ -123,8 +123,14 @@ services --push /metrics/job/...--> 127.0.0.1:<local_port> --> go front --> loca
   their heads to minio on stop. The queriers read every time range from the
   store-gateways as well as from the ingesters (`query_store_after` and
   `ignore_blocks_within` are 0). The flushed history is readable once the
-  compactor's next bucket-index update lists it (`cleanup_interval: 5m`),
-  within about 10 minutes of the deploy. With Mimir's defaults, the 12 hours
+  compactor's next bucket-index update lists it (`cleanup_interval: 2m`) and
+  the store-gateways' next sync loads it (`sync_interval: 2m`), within about
+  6 minutes of the deploy. The same two intervals bound every new block: a
+  querier fails a query on a block uploaded more than 3 × `sync_interval`
+  ago that no store-gateway serves yet, so a store-gateway must load it
+  sooner. With a 5-minute cleanup and a 1-minute sync it could not, and alert
+  rules went to Error a few minutes after each two-hourly ingester block
+  (2026-12-14 to 12-17). With Mimir's defaults, the 12 hours
   before each deploy stayed unreadable until they were 12 hours old. A head
   that cannot reach minio when its container stops is lost: history is
   missing for parts of 2026-10-11 and 2026-10-12, when edge-6's full minio
