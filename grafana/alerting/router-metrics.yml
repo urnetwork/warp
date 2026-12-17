@@ -1,0 +1,282 @@
+# Main's EdgeRouters, from the counters they push (owner, 2026-12-17: "Add a
+# lightweight push"). Until then the routers had no metrics in Mimir: a hot
+# core, a dropping port or a filling conntrack table was seen only by an ssh
+# read of /proc and /sys, and the 2026-12-14 uplink outage behind
+# by-us-fmt-5-a was read from the edge's side (edge-lb-uplink.yml).
+#
+# Each router runs xops files/router-metrics/router-metrics.sh once a minute
+# from cron (playbook-router-metrics.yml, run-router-metrics.sh). It posts
+# /proc/stat, /proc/softirqs, /proc/net/softnet_stat, the ports'
+# /sys/class/net statistics and carrier_changes and the conntrack count and
+# limit to the stats push receiver (push.go), which stamps them with its
+# receive time. Every series has job=router, env and router; per core cpu,
+# per port iface. No address is a label.
+#
+# Levels when the push was added (2026-12-17 06:00Z, read over ssh by the
+# health round): the hottest core was 5-8's cpu15 (eth1's receive interrupt)
+# at 56-59% softirq, about 80-85% at the evening peak; every port's receive
+# drops were 0.0025-0.017% of its packets but 5-9's crisp and fireside ports
+# at 0.15-0.17%, a known level that ends when those hosts retire; conntrack
+# was at most 19% of its limit (5-8, 200k of 1,048,576); 5-a's ports had 7
+# carrier changes over a day of edge-8's cabling and two reboots, every other
+# router none.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: router-metrics
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # A core busier than 85% (everything but idle) for 10 minutes. On these
+      # routers a port's receive work runs on the one core its interrupt lands
+      # on (xops router/README.md, rx_contexts=1), so a hot core is the port
+      # that drops next: 5-8's cpu13 ran 78-86% before the 2026-12-16 fix and
+      # its port dropped 0.1-0.16%. The receive steering and interrupt
+      # placement are xops router/rps/<router> (run-router-rps.sh).
+      - uid: router-core-hot
+        title: RouterCoreHot
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (router, cpu) (1 - rate(urnetwork_router_cpu_seconds_total{env="main",job="router",mode="idle"}[3m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.85], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: router, severity: warn}
+        annotations:
+          summary: "Router {{ $labels.router }}'s cpu{{ $labels.cpu }} has been more than 85% busy for 10 minutes ({{ $values.A }} of 1). The port whose receive interrupt or steering lands on it is next to drop; see xops router/README.md (receive packet steering, interrupt placement)."
+        isPaused: false
+
+      # A port's receive drops, as a share of its received packets over 15
+      # minutes, above 4 times its own share over the last day, or above 1%
+      # whatever the day was, while it drops more than 20 packets a second
+      # and more than 0.05% of them, for 15 minutes. Each port is judged
+      # against its own day, so a port that always drops a little (5-9's
+      # crisp and fireside ports, 0.15-0.17%) warns only when it gets worse,
+      # while a step on a clean port warns at once. A step that lasts a day
+      # becomes the port's level: past 1% it keeps firing.
+      - uid: router-rx-drops
+        title: RouterReceiveDrops
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 86400, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: |-
+                (
+                  (
+                    sum by (router, iface) (rate(urnetwork_router_network_receive_drop_total{env="main",job="router"}[15m]))
+                    / sum by (router, iface) (rate(urnetwork_router_network_receive_packets_total{env="main",job="router"}[15m]))
+                  )
+                  > on (router, iface)
+                  4 * (
+                    sum by (router, iface) (rate(urnetwork_router_network_receive_drop_total{env="main",job="router"}[1d]))
+                    / sum by (router, iface) (rate(urnetwork_router_network_receive_packets_total{env="main",job="router"}[1d]))
+                  )
+                  or
+                  (
+                    sum by (router, iface) (rate(urnetwork_router_network_receive_drop_total{env="main",job="router"}[15m]))
+                    / sum by (router, iface) (rate(urnetwork_router_network_receive_packets_total{env="main",job="router"}[15m]))
+                  ) > 0.01
+                )
+                and on (router, iface)
+                sum by (router, iface) (rate(urnetwork_router_network_receive_drop_total{env="main",job="router"}[15m])) > 20
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.0005], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: router, severity: warn}
+        annotations:
+          summary: "Router {{ $labels.router }}'s {{ $labels.iface }} has dropped {{ $values.A }} of its received packets (of 1) for the last 15 minutes, more than 4 times its own share over the last day (or over 1%). Check its receive core (RouterCoreHot, the router dashboard) and its softnet drops."
+        isPaused: false
+
+      # The conntrack table over 80% of its limit for 5 minutes. When it is
+      # full the router drops the first packet of every new flow ("table
+      # full, dropping packet"): every client and provider behind it that
+      # reconnects fails. It ran at most 19% (5-8) on 2026-12-17.
+      - uid: router-conntrack-high
+        title: RouterConntrackHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (router) (urnetwork_router_nf_conntrack_entries{env="main",job="router"} / urnetwork_router_nf_conntrack_entries_limit{env="main",job="router"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.8], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: router, severity: page}
+        annotations:
+          summary: "Router {{ $labels.router }}'s conntrack table is {{ $values.A }} full (of 1) for 5 minutes. When it fills, the router drops the first packet of every new flow and every reconnect behind it fails."
+        isPaused: false
+
+      # Five or more carrier changes on one port within 30 minutes: the link
+      # went down and up at least twice and a half. A reboot of the host on
+      # the other end costs 2 to 4 (edge-8's two reboots and recabling on
+      # 2026-12-16 put 2 or 3 on each of 5-a's ports over the day), so a
+      # planned restart does not warn.
+      - uid: router-carrier-flaps
+        title: RouterCarrierFlaps
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (router, iface) (increase(urnetwork_router_network_carrier_changes_total{env="main",job="router"}[30m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [4.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: router, severity: warn}
+        annotations:
+          summary: "Router {{ $labels.router }}'s {{ $labels.iface }} changed carrier about {{ $values.A }} times in 30 minutes: the link is flapping (cable, optic, or the host on the other end)."
+        isPaused: false
+
+      # A router that has pushed nothing for 15 minutes: its series go stale
+      # 5 minutes after the last push, and this holds 10 more. The router is
+      # down or unreachable over the management VPN, its cron or script
+      # stopped, or both Grafana fronts refuse it; every other rule here is
+      # blind for that router until it returns. The routers are listed, as
+      # in xops inventory.yml (routers), so one that never pushed warns too;
+      # router_metrics_alerts_test.go holds the list.
+      - uid: router-metrics-missing
+        title: RouterMetricsMissing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: |-
+                max by (router) (
+                  absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-1"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-2"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-3"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-4"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-5"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-6"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-7"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-8"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-9"})
+                  or absent(urnetwork_router_metrics_heartbeat_timestamp_seconds{env="main",job="router",router="by-us-fmt-5-a"})
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: router, severity: warn}
+        annotations:
+          summary: "Router {{ $labels.router }} has pushed no metrics for 15 minutes: it is down or off the management VPN, its cron or router-metrics.sh stopped, or the Grafana fronts refuse its push (syslog tag router-metrics on the router). The other router rules are blind for it."
+        isPaused: false
