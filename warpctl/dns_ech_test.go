@@ -1,17 +1,21 @@
 package main
 
 // Tests of the HTTPS records of the dns ech_names (dns.go, dns_route53.go,
-// dns_ech.go): the advertised configs read from the vault's ech/ech.yml, the
-// names that carry them, the plan against a zone that holds one in another
-// spelling, and the removal once nothing is advertised.
+// dns_cloudflare.go, dns_ech.go): the advertised configs read from the
+// vault's ech/ech.yml, the names that carry them, the plan against a zone
+// that holds one in another spelling, and the removal once nothing is
+// advertised.
 
 import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 
@@ -247,13 +251,13 @@ func TestDnsEchNamesPublishTheAdvertisedConfigs(t *testing.T) {
 	}
 }
 
-// An ech name must be a name the derivation produces on a route53 domain
-// that resolves to the lb set: an unknown name, an interface's address
-// record, a name of a cloudflare domain and one under no registrar domain
-// are refused. While an lb set member is not lb_alt, nginx serves no ECH,
-// so no name carries a record, noted.
+// An ech name must be a name the derivation produces on a route53 or
+// cloudflare domain that resolves to the lb set: an unknown name on either,
+// an interface's address record and one under no registrar domain are
+// refused. While an lb set member is not lb_alt, nginx serves no ECH, so no
+// name carries a record, noted.
 func TestDnsEchNamesRefuseNamesTheEdgeCannotServe(t *testing.T) {
-	for _, echName := range []string{"absent.example.com", "edge-3-ens1np0.example.com", "www.example.net", "api.example.org"} {
+	for _, echName := range []string{"absent.example.com", "absent.example.net", "edge-3-ens1np0.example.com", "api.example.org"} {
 		input := newDnsTestInput(t, func(servicesYaml string) string {
 			return dnsEchServicesYaml(t, servicesYaml, lbAltVyosInterfaces{connectDefault: true}, echName)
 		})
@@ -299,5 +303,208 @@ func TestDnsRoute53NormalizeHttpsValue(t *testing.T) {
 		if got := route53NormalizeHttpsValue(unreadable); got != unreadable {
 			t.Errorf("%q = %q, want it as it was", unreadable, got)
 		}
+	}
+}
+
+// The HTTPS changes of a plan or sync, as their lines.
+func dnsHttpsChanges(changes []dnsChange) []string {
+	got := []string{}
+	for _, change := range changes {
+		if strings.HasPrefix(change.What, "HTTPS ") {
+			got = append(got, change.String())
+		}
+	}
+	return got
+}
+
+// An HTTPS record as the cloudflare api lists it, with its fields and its
+// content in the api's spelling, or with its content alone.
+func dnsCloudflareHttpsRecord(id string, name string, value string, withData bool, comment string) map[string]any {
+	record := map[string]any{"id": id, "type": "HTTPS", "name": name, "content": "1 . " + value, "ttl": 120, "proxied": false, "comment": comment}
+	if withData {
+		record["data"] = map[string]any{"priority": 1, "target": ".", "value": value}
+	}
+	return record
+}
+
+// On a cloudflare domain an ech name carries its HTTPS record like on
+// route53: the advertised list at the dns ttl, beside address records. The
+// name carries the lb set's addresses, not a cname, which no other record
+// may share a name with; a name that is no ech name keeps its cname. The
+// plan leaves a record cloudflare holds in another spelling, rewrites in
+// place one with another list, removes one at a derived name that is no ech
+// name and never looks at a name it does not derive; the sync writes the
+// record by its fields, never proxied, and once nothing is advertised
+// removes them. Before, the derivation refused every cloudflare ech name.
+func TestDnsEchNamesPublishTheAdvertisedConfigsOnCloudflare(t *testing.T) {
+	configList := testDnsEchConfigList(testDnsEchConfig(1))
+	input := newDnsTestInput(t, func(servicesYaml string) string {
+		return dnsEchServicesYaml(t, servicesYaml, lbAltVyosInterfaces{connectDefault: true}, "www.example.net", "WWW-v6.example.net.")
+	})
+	input.EchConfigList = configList
+	domains, err := dnsDerive(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	net := findDnsDomain(t, domains, "example.net")
+	env := input.Env
+	comment := "warpctl dns " + env
+	for _, name := range []string{"www.example.net", "www-v6.example.net"} {
+		if derived := findDnsName(t, net, name); derived.Ech != configList || derived.Kind != dnsAliasTo {
+			t.Fatalf("%s = %+v, want an lb alias carrying the advertised list", name, derived)
+		}
+	}
+	if derived := findDnsName(t, net, "example.net"); derived.Ech != "" {
+		t.Fatalf("example.net, not an ech name, carries %q", derived.Ech)
+	}
+
+	wantValue := `1 . ech="` + configList + `"`
+	lbAddresses := []string{}
+	wwwAddresses := []string{}
+	for _, record := range cloudflareDesired(net, input) {
+		switch record.Name {
+		case env + "-lb.example.net":
+			lbAddresses = append(lbAddresses, record.Type+" "+record.Content)
+		case "www.example.net":
+			switch record.Type {
+			case "A", "AAAA":
+				wwwAddresses = append(wwwAddresses, record.Type+" "+record.Content)
+			case "HTTPS":
+				if record.Content != wantValue || record.Ttl != 120 || record.Proxied || record.Comment != comment || record.Data == nil || *record.Data != (cloudflareHttpsData{Priority: 1, Target: ".", Value: `ech="` + configList + `"`}) {
+					t.Errorf("the www HTTPS record = %+v %+v, want %s at ttl 120", record, record.Data, wantValue)
+				}
+			default:
+				t.Errorf("www.example.net is rendered with %s, want its addresses and an HTTPS record", record)
+			}
+		case "example.net":
+			if record.Type != "CNAME" {
+				t.Errorf("example.net, not an ech name, is rendered as %s; want its cname", record)
+			}
+		}
+	}
+	sort.Strings(lbAddresses)
+	sort.Strings(wwwAddresses)
+	if len(lbAddresses) == 0 || !slices.Equal(wwwAddresses, lbAddresses) {
+		t.Fatalf("www.example.net carries %v; want the lb set's %v", wwwAddresses, lbAddresses)
+	}
+
+	// the zone holds the www record in another spelling and with no fields,
+	// an old list at www-v6's name, one at the apex, which is no ech name,
+	// and one at a name the derivation does not produce
+	oldList := testDnsEchConfigList(testDnsEchConfig(7))
+	zone := []map[string]any{
+		dnsCloudflareHttpsRecord("h-www", "www.example.net", "ECH="+configList, false, comment),
+		dnsCloudflareHttpsRecord("h-v6", "www-v6.example.net", `ech="`+oldList+`"`, true, comment),
+		dnsCloudflareHttpsRecord("h-apex", "example.net", `alpn="h2"`, true, "by hand"),
+		dnsCloudflareHttpsRecord("h-other", "other.example.net", `ech="`+oldList+`"`, true, "by hand"),
+	}
+	provider, requests := newFakeCloudflareZoneOf(t, "example.net", "zone-net", zone)
+	planned, err := provider.Plan(net, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantChanges := []string{
+		`- HTTPS example.net 1 . alpn="h2" ttl=120`,
+		`~ HTTPS www-v6.example.net ` + wantValue + ` ttl=120 (was HTTPS www-v6.example.net 1 . ech="` + oldList + `" ttl=120)`,
+	}
+	if got := dnsHttpsChanges(planned); !reflect.DeepEqual(got, wantChanges) {
+		t.Fatalf("HTTPS changes =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantChanges, "\n"))
+	}
+	for _, r := range *requests {
+		if r.method != http.MethodGet {
+			t.Fatalf("plan issued %s %s", r.method, r.path)
+		}
+	}
+
+	*requests = nil
+	if _, err := provider.Apply(net, input); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range *requests {
+		switch {
+		case r.method == http.MethodGet:
+		case strings.HasSuffix(r.path, "/h-www"), strings.HasSuffix(r.path, "/h-other"):
+			t.Errorf("the sync sent %s %s", r.method, r.path)
+		case r.method == http.MethodDelete && strings.HasSuffix(r.path, "/h-apex"):
+		case r.method == http.MethodPut && strings.HasSuffix(r.path, "/h-v6"):
+			data, _ := r.body["data"].(map[string]any)
+			if r.body["type"] != "HTTPS" || r.body["name"] != "www-v6.example.net" || data["priority"] != float64(1) || data["target"] != "." || data["value"] != `ech="`+configList+`"` {
+				t.Errorf("the www-v6 HTTPS update = %v", r.body)
+			}
+			if _, ok := r.body["proxied"]; ok {
+				t.Errorf("the www-v6 HTTPS update sets proxied: %v", r.body)
+			}
+		case r.body["type"] == "HTTPS":
+			t.Errorf("the sync sent %s %s %v", r.method, r.path, r.body)
+		}
+	}
+
+	// nothing advertised: no name carries a record, and the sync removes
+	// every HTTPS record at a derived name
+	input.EchConfigList = ""
+	domains, err = dnsDerive(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	net = findDnsDomain(t, domains, "example.net")
+	if !strings.Contains(strings.Join(net.Notes, "\n"), "www.example.net: the vault's ech/ech.yml advertises no key: no HTTPS record") {
+		t.Fatalf("notes lack the unadvertised www name:\n%s", strings.Join(net.Notes, "\n"))
+	}
+	*requests = nil
+	if _, err := provider.Apply(net, input); err != nil {
+		t.Fatal(err)
+	}
+	deletes := []string{}
+	for _, r := range *requests {
+		if r.method == http.MethodDelete {
+			deletes = append(deletes, r.path)
+		} else if r.body["type"] == "HTTPS" {
+			t.Errorf("the sync sent %s %s %v with nothing advertised", r.method, r.path, r.body)
+		}
+	}
+	sort.Strings(deletes)
+	if want := []string{"/zones/zone-net/dns_records/h-apex", "/zones/zone-net/dns_records/h-v6", "/zones/zone-net/dns_records/h-www"}; !reflect.DeepEqual(deletes, want) {
+		t.Fatalf("deletes with nothing advertised = %v, want %v", deletes, want)
+	}
+}
+
+// A proxied ech name on cloudflare carries no HTTPS record: cloudflare
+// answers its own for a proxied name, with its own ECH configs, so ours
+// would send browsers to its edge with our config. The sync never changes a
+// name's proxy flag, so it keeps the name's proxied cname as it is, writes
+// no HTTPS record, removes one found there, and says why.
+func TestDnsEchNamesOnCloudflareSkipAProxiedName(t *testing.T) {
+	configList := testDnsEchConfigList(testDnsEchConfig(1))
+	input := newDnsTestInput(t, func(servicesYaml string) string {
+		return dnsEchServicesYaml(t, servicesYaml, lbAltVyosInterfaces{connectDefault: true}, "www.example.net")
+	})
+	input.EchConfigList = configList
+	domains, err := dnsDerive(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	net := findDnsDomain(t, domains, "example.net")
+	env := input.Env
+	comment := "warpctl dns " + env
+	provider, requests := newFakeCloudflareZoneOf(t, "example.net", "zone-net", []map[string]any{
+		{"id": "c-www", "type": "CNAME", "name": "www.example.net", "content": env + "-lb.example.net", "ttl": 1, "proxied": true, "comment": comment},
+		dnsCloudflareHttpsRecord("h-www", "www.example.net", `ech="`+configList+`"`, true, comment),
+	})
+	changes, err := provider.Apply(net, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range changes {
+		if strings.Contains(change.What, " www.example.net ") && change.String() != `- HTTPS www.example.net 1 . ech="`+configList+`" ttl=120` {
+			t.Errorf("the sync changes the proxied ech name: %s", change)
+		}
+	}
+	for _, r := range *requests {
+		if strings.HasSuffix(r.path, "/c-www") || (r.method != http.MethodGet && r.body["name"] == "www.example.net") {
+			t.Errorf("the sync sent %s %s %v", r.method, r.path, r.body)
+		}
+	}
+	if !slices.Contains(net.Notes, "www.example.net: proxied, and cloudflare answers its own HTTPS record for a proxied name: no HTTPS record (dns ech_names); set it DNS only to publish one") {
+		t.Errorf("no note reports the proxied ech name; notes are %v", net.Notes)
 	}
 }

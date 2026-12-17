@@ -99,11 +99,33 @@ type DnsConfig struct {
 	// the names whose HTTPS record publishes the edge's encrypted client
 	// hello configs (server nginx/ech.go, connect/ECH.md §4), such as the
 	// api and connect names: each a name the derivation produces on a
-	// route53 domain that resolves to the lb set. The configs are the
-	// advertised keys of the vault's ech/ech.yml. While it advertises none,
-	// or an lb set member is not lb_alt (nginx serves no ECH), no name
-	// carries a record, and a sync removes the ones there.
+	// route53 or cloudflare domain that resolves to the lb set. The configs
+	// are the advertised keys of the vault's ech/ech.yml. While it
+	// advertises none, or an lb set member is not lb_alt (nginx serves no
+	// ECH), no name carries a record, and a sync removes the ones there. On
+	// cloudflare a name that is proxied carries none either: cloudflare
+	// answers its own HTTPS record for a proxied name.
 	EchNames []string `yaml:"ech_names,omitempty"`
+	// dns-only names, under any registrar domain, that carry the IPv4
+	// addresses of the env's lb set: A records only, never proxied, with no
+	// certificate or server name, such as the H3DnsPump hosts (connect
+	// transport.go), whose pump is IPv4 only. On route53 each is an A alias
+	// of `<env>-lb.<domain>`; on cloudflare, the lb set's IPv4 addresses.
+	LbIpv4Names []string `yaml:"lb_ipv4_names,omitempty"`
+}
+
+// DnsLbIpv4Names returns the dns-only names of the lb set's IPv4
+// addresses, lowercase without a trailing dot, sorted and without repeats.
+func (self *ServicesConfig) DnsLbIpv4Names() []string {
+	if self.Dns == nil {
+		return nil
+	}
+	names := []string{}
+	for _, name := range self.Dns.LbIpv4Names {
+		names = append(names, strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), "."))
+	}
+	sort.Strings(names)
+	return slices.Compact(names)
 }
 
 // DnsEchNames returns the names whose HTTPS record publishes the edge's ECH
