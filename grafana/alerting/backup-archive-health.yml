@@ -10,6 +10,15 @@
 # that stops pushing pages instead of going quiet, and every other rule is
 # then covered by that page. The freshness of each archive's newest copy is
 # backup-archives.yml's (BackupArchive*Stale).
+#
+# While the archive is locked (after a reboot, until the owner loads its key
+# and mounts it) the locked page is the one signal (owner, 2026-12-17: "Only
+# 'locked' pages, escalate at 5 d"): every archive job waits, so the
+# freshness pages in backup-archives.yml and the missed self-verify here hold
+# while the archive host reports its dataset locked or unmounted, and
+# BackupArchiveLockedFiveDays pages at 5 days. They judge again as soon as it
+# is usable. The heartbeat page is never held, and none is held when the lock
+# series is missing: a host that stops pushing pages as before.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -61,7 +70,8 @@ groups:
 
       # After a reboot the archive dataset's key is a typed passphrase: until
       # the owner loads it (zfs load-key, then zfs mount) every archive job
-      # refuses to run.
+      # waits. This page is the one signal while it lasts; the freshness and
+      # self-verify rules hold on the same expression (< 1).
       - uid: backup-archive-locked
         title: BackupArchiveLocked
         condition: B
@@ -97,7 +107,57 @@ groups:
         for: 10m
         labels: {service: backup-archive, severity: page}
         annotations:
-          summary: "The encrypted archive dataset's key is not loaded or the dataset is not mounted at the archive mount, so every archive job refuses to run. After a reboot the owner must unlock it: zfs load-key, then zfs mount."
+          summary: "The encrypted archive dataset's key is not loaded or the dataset is not mounted at the archive mount, so every archive job waits and the archive freshness pages hold. After a reboot the owner must unlock it: zfs load-key {{ $labels.dataset }}; zfs mount {{ $labels.dataset }}. The jobs then catch up by themselves."
+        isPaused: false
+
+      # The archive has been locked for 5 days: the stronger page, before the
+      # sources rotate out what the archive host has not pulled. edge-6's pg
+      # and Redis final/ keep only their two newest generations (Sun/Thu), so
+      # a generation the archive host has not pulled within about 7 days of
+      # its publication leaves its reach and stays on-site only. The lock's age
+      # is the host's own record: the earliest time an archive job began
+      # waiting for the unlock (its first skipped run, every 30 minutes for
+      # the SN25 check; or the start of a run the reboot cut short), which
+      # survives reboots and gaps in the push. It counts only while the
+      # dataset is locked: the owner's unlock resolves it at once.
+      - uid: backup-archive-locked-5d
+        title: BackupArchiveLockedFiveDays
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (0 * (min by (dataset) (urnetwork_backup_archive_zfs_dataset_key_loaded{env="main"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main"}) < 1))
+                + on() group_left() (time() - min(urnetwork_backup_archive_job_waiting_since_timestamp_seconds{env="main"}))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [432000], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "Archive locked 5+ days: off-site copies at risk. Unlock it now: zfs load-key {{ $labels.dataset }}; zfs mount {{ $labels.dataset }}. edge-6 keeps only the two newest pg and Redis generations in final/, so after about 7 days of lock the generations the archive host has not pulled leave its reach and stay on-site only."
         isPaused: false
 
       - uid: backup-archive-pool-degraded
@@ -390,7 +450,8 @@ groups:
         isPaused: false
 
       # The self-verify runs daily; 2.25 days without a finished run warns
-      # (a missing series counts from 1970).
+      # (a missing series counts from 1970). It waits while the archive is
+      # locked, so the warning holds then: BackupArchiveLocked is the signal.
       - uid: backup-archive-verify-stale
         title: BackupArchiveVerifyStale
         condition: B
@@ -400,7 +461,9 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - (max(urnetwork_backup_archive_verify_run_timestamp_seconds{env="main"}) or vector(0))'
+              expr: >-
+                (time() - (max(urnetwork_backup_archive_verify_run_timestamp_seconds{env="main"}) or vector(0)))
+                unless on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main"}) < 1)
               instant: true
               range: false
               intervalMs: 1000

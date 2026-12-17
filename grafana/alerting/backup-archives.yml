@@ -7,6 +7,17 @@
 # The archive jobs move from planetoid to passenger, one job at a time (owner,
 # 2026-12-05), so every rule reads the newest copy on either host: max() over
 # both. A host whose job is off keeps exporting its last copy, which only ages.
+#
+# While an archive host reports its archive dataset locked or unmounted
+# (after a reboot, until the owner loads the key and mounts it), its jobs wait
+# and its copies only age, so the freshness pages (each BackupArchive*Stale)
+# and the SN25 export behind page hold: backup-archive-health.yml's
+# BackupArchiveLocked is the one signal, and BackupArchiveLockedFiveDays
+# escalates at 5 days (owner, 2026-12-17: "Only 'locked' pages, escalate at
+# 5 d"). Each judges again once the archive is usable, so after a lock of
+# days a page may fire until the catch-up lands its copy. No lock series (a
+# host that stops pushing) holds nothing. So that the hold can clear a rule,
+# a missing copy counts from 1970 (or vector(0)) and no data is OK.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -53,6 +64,7 @@ groups:
                 or on() ((time() - max(urnetwork_backup_onsite_last_success_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="pg"})) < 187200))
                 and on() (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="pg"}) >= max(max_over_time(urnetwork_backup_onsite_last_success_timestamp_seconds{env="main",host="by-us-fmt-5-edge-6",archive="pg"}[1h] offset 52h)) - 43200)
                 and on() ((time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="pg"})) < 1058400))
+                unless on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main",host=~"planetoid|passenger"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main",host=~"planetoid|passenger"}) < 1)
               instant: true
               range: false
               intervalMs: 1000
@@ -90,7 +102,9 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="redis"})'
+              expr: >-
+                (time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="redis"}) or vector(0)))
+                unless on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main",host=~"planetoid|passenger"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main",host=~"planetoid|passenger"}) < 1)
               instant: true
               range: false
               intervalMs: 1000
@@ -111,7 +125,7 @@ groups:
                   query: {params: [B]}
                   reducer: {params: [], type: last}
                   type: query
-        noDataState: Alerting
+        noDataState: OK
         execErrState: Error
         for: 5m
         labels: {service: backup-archive, severity: page, archive: redis}
@@ -128,7 +142,9 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="github-urnetwork"})'
+              expr: >-
+                (time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="github-urnetwork"}) or vector(0)))
+                unless on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main",host=~"planetoid|passenger"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main",host=~"planetoid|passenger"}) < 1)
               instant: true
               range: false
               intervalMs: 1000
@@ -149,7 +165,7 @@ groups:
                   query: {params: [B]}
                   reducer: {params: [], type: last}
                   type: query
-        noDataState: Alerting
+        noDataState: OK
         execErrState: Error
         for: 5m
         labels: {service: backup-archive, severity: page, archive: github-urnetwork}
@@ -166,7 +182,9 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="github-urfoundation"})'
+              expr: >-
+                (time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="github-urfoundation"}) or vector(0)))
+                unless on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main",host=~"planetoid|passenger"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main",host=~"planetoid|passenger"}) < 1)
               instant: true
               range: false
               intervalMs: 1000
@@ -187,7 +205,7 @@ groups:
                   query: {params: [B]}
                   reducer: {params: [], type: last}
                   type: query
-        noDataState: Alerting
+        noDataState: OK
         execErrState: Error
         for: 5m
         labels: {service: backup-archive, severity: page, archive: github-urfoundation}
@@ -204,7 +222,9 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="router-config"})'
+              expr: >-
+                (time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="router-config"}) or vector(0)))
+                unless on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main",host=~"planetoid|passenger"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main",host=~"planetoid|passenger"}) < 1)
               instant: true
               range: false
               intervalMs: 1000
@@ -225,7 +245,7 @@ groups:
                   query: {params: [B]}
                   reducer: {params: [], type: last}
                   type: query
-        noDataState: Alerting
+        noDataState: OK
         execErrState: Error
         for: 5m
         labels: {service: backup-archive, severity: page, archive: router-config}
@@ -246,6 +266,8 @@ groups:
       # heartbeat from some archive host in the last 30 days, and the others
       # read only series the job writes. Until its first check,
       # BackupArchiveSn25ExportNeverRan warns instead, so the gap stays in view.
+      # The job waits while the archive is locked, so the behind and check
+      # pages hold then, as the freshness pages do.
 
       - uid: backup-archive-sn25-export-behind
         title: BackupArchiveSn25ExportBehind
@@ -256,7 +278,10 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: '(max(urnetwork_backup_archive_source_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0)) - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0))'
+              expr: >-
+                ((max(urnetwork_backup_archive_source_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0))
+                - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0)))
+                unless on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main",host=~"planetoid|passenger"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main",host=~"planetoid|passenger"}) < 1)
               instant: true
               range: false
               intervalMs: 1000
@@ -299,8 +324,9 @@ groups:
             model:
               editorMode: code
               expr: >-
-                (time() - (max(urnetwork_backup_archive_heartbeat_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0)))
-                and on() max(max_over_time(urnetwork_backup_archive_heartbeat_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}[30d]))
+                ((time() - (max(urnetwork_backup_archive_heartbeat_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}) or vector(0)))
+                and on() max(max_over_time(urnetwork_backup_archive_heartbeat_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="sn25-validator-export"}[30d])))
+                unless on() (min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main",host=~"planetoid|passenger"} * urnetwork_backup_archive_zfs_dataset_mounted{env="main",host=~"planetoid|passenger"}) < 1)
               instant: true
               range: false
               intervalMs: 1000

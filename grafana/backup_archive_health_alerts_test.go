@@ -1,6 +1,8 @@
 package main
 
 import (
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,6 +31,7 @@ func TestBackupArchiveHealthRulesArePushOnlyAndGeneric(t *testing.T) {
 	}{
 		"backup-archive-heartbeat-missing": {"BackupArchiveHostHeartbeatMissing", "page", "gt", 1800},
 		"backup-archive-locked":            {"BackupArchiveLocked", "page", "lt", 1},
+		"backup-archive-locked-5d":         {"BackupArchiveLockedFiveDays", "page", "gt", 5 * 86400},
 		"backup-archive-pool-degraded":     {"BackupArchivePoolDegraded", "page", "lt", 1},
 		"backup-archive-pool-errors":       {"BackupArchivePoolErrors", "page", "gt", 0},
 		"backup-archive-scrub-errors":      {"BackupArchiveScrubErrors", "page", "gt", 0},
@@ -140,6 +143,54 @@ func TestBackupArchiveLockedEvaluate(t *testing.T) {
 		{name: "locked for 5 minutes", series: map[string]string{key: archiveHealthConstant(0, 2), mounted: archiveHealthConstant(0, 2)}, evalTime: "5m"},
 		{name: "unlocked but not mounted", series: map[string]string{key: archiveHealthConstant(1, 2), mounted: archiveHealthConstant(0, 2)}, evalTime: "1h", fires: true},
 		{name: "nothing pushed (the heartbeat pages)", series: map[string]string{}, evalTime: "1h"},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "5m", firing, cases)
+}
+
+// The stronger page (owner, 2026-12-17: "Only 'locked' pages, escalate at
+// 5 d"): the archive locked for 5 days, by the host's own record of when its
+// jobs began waiting for the unlock, before edge-6's final/ rotates out the
+// generations the archive host has not pulled (about 7 days). It counts only
+// while the dataset is locked, and names it for the unlock.
+func TestBackupArchiveLockedFiveDaysEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
+	rule := provisionedAlertRuleByUID(t, group, "backup-archive-locked-5d")
+	for _, text := range []string{"5+ days", "off-site copies at risk", "zfs load-key {{ $labels.dataset }}", "zfs mount {{ $labels.dataset }}", "7 days"} {
+		if !strings.Contains(rule.Annotations["summary"], text) {
+			t.Errorf("%s summary %q does not say %q", rule.UID, rule.Annotations["summary"], text)
+		}
+	}
+	const hours = 131
+	key := archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_key_loaded", `dataset="tank/archive"`)
+	mounted := archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_mounted", `dataset="tank/archive"`)
+	waitingSince := func(job string) string {
+		return archiveHealthSeries("urnetwork_backup_archive_job_waiting_since_timestamp_seconds", `backup_job="`+job+`"`)
+	}
+	// locked from promtool's zero; the SN25 check first skipped then, the
+	// data pull 11 hours later
+	locked := map[string]string{
+		key:                                   archiveHealthConstant(0, hours),
+		mounted:                               archiveHealthConstant(0, hours),
+		waitingSince("sn25-validator-export"): archiveHealthConstant(0, hours),
+		waitingSince("data"):                  archiveHealthConstant(11*3600, hours),
+	}
+	unlockedOwed := map[string]string{
+		key:                  archiveHealthConstant(1, hours),
+		mounted:              archiveHealthConstant(1, hours),
+		waitingSince("data"): archiveHealthConstant(0, hours),
+	}
+	lockedNoSkip := map[string]string{
+		key:     archiveHealthConstant(0, hours),
+		mounted: archiveHealthConstant(0, hours),
+	}
+	firing := map[string]string{"dataset": "tank/archive"}
+	cases := []promtoolAlertCase{
+		{name: "locked for 4 days", series: locked, evalTime: "96h"},
+		{name: "locked for 4 days 23 hours", series: locked, evalTime: "119h"},
+		{name: "locked for 5 days and an hour", series: locked, evalTime: "121h", fires: true},
+		{name: "unlocked, a job owed for 5 days not yet started", series: unlockedOwed, evalTime: "130h"},
+		{name: "locked, no job has skipped a run", series: lockedNoSkip, evalTime: "130h"},
+		{name: "nothing pushed (the heartbeat pages)", series: map[string]string{}, evalTime: "130h"},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "5m", firing, cases)
 }
@@ -294,6 +345,194 @@ func TestBackupArchiveVerifyStaleEvaluate(t *testing.T) {
 		{name: "a run finished a day ago", series: map[string]string{run: archiveHealthConstant(96*3600, hours)}, evalTime: "120h"},
 		{name: "the last run finished 3 days ago", series: map[string]string{run: archiveHealthConstant(48*3600, hours)}, evalTime: "120h", fires: true},
 		{name: "no run ever finished", series: map[string]string{}, evalTime: "120h", fires: true},
+		// the self-verify waits while the archive is locked: BackupArchiveLocked
+		// is the signal (owner, 2026-12-17)
+		{
+			name: "the last run finished 3 days ago, the archive locked",
+			series: map[string]string{
+				run: archiveHealthConstant(48*3600, hours),
+				archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_key_loaded", `dataset="tank/archive"`): archiveHealthConstant(0, hours),
+				archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_mounted", `dataset="tank/archive"`):    archiveHealthConstant(0, hours),
+			},
+			evalTime: "120h",
+		},
+		{
+			name: "the last run finished 3 days ago, the archive unlocked",
+			series: map[string]string{
+				run: archiveHealthConstant(48*3600, hours),
+				archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_key_loaded", `dataset="tank/archive"`): archiveHealthConstant(1, hours),
+				archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_mounted", `dataset="tank/archive"`):    archiveHealthConstant(1, hours),
+			},
+			evalTime: "120h",
+			fires:    true,
+		},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
+}
+
+// One archive host's whole push over 210 hours, every series both rule
+// files read, at 5-minute samples. Healthy, its daily copies land at 12:00
+// (hour 12, 36, ...), the self-verify finishes at 22:00 and the SN25 check
+// runs every 30 minutes. Stopped at stopHour (83, a reboot; negative: never),
+// every job stops there and the copies only age; with locked, the archive's
+// dataset is locked from then on and the jobs record when they first waited
+// (the SN25 check at 83.5, the self-verify at 94, the data pull at 108). The
+// last SN25 check before the stop, at 82.5, found a set taken at 82 that was
+// not yet copied. After silentHour (negative: never) the host pushes nothing.
+func archiveLockHistory(stopHour float64, locked bool, silentHour float64) map[string]string {
+	const hours = 210
+	steps := hours*12 + 1
+	series := map[string]string{}
+	add := func(metric string, labels string, value func(hour float64) (float64, bool)) {
+		values := make([]string, steps)
+		for k := range values {
+			hour := float64(k) / 12
+			v, ok := value(hour)
+			if !ok || (0 <= silentHour && silentHour < hour) {
+				values[k] = "_"
+				continue
+			}
+			values[k] = strconv.FormatFloat(v, 'f', -1, 64)
+		}
+		extra := ""
+		if labels != "" {
+			extra = "," + labels
+		}
+		series["urnetwork_backup_archive_"+metric+`{env="main",host="passenger",job="node"`+extra+`}`] = promtoolValues(values)
+	}
+	constant := func(value float64) func(float64) (float64, bool) {
+		return func(float64) (float64, bool) { return value, true }
+	}
+	stopped := func(hour float64) bool {
+		return 0 <= stopHour && stopHour < hour
+	}
+	// the hour a job's run last happened, runs every period hours from phase
+	last := func(hour, phase, period float64) float64 {
+		if stopped(hour) {
+			hour = stopHour
+		}
+		if hour < phase {
+			return 0
+		}
+		return phase + period*math.Floor((hour-phase)/period)
+	}
+	add("host_heartbeat_timestamp_seconds", "", func(hour float64) (float64, bool) { return hour * 3600, true })
+	add("zfs_pool_online", `pool="tank",state="ONLINE"`, constant(1))
+	add("zfs_pool_errors", `pool="tank",type="cksum"`, constant(0))
+	add("zfs_pool_data_errors", `pool="tank"`, constant(0))
+	add("zfs_pool_status_readable", `pool="tank"`, constant(1))
+	add("zfs_scrub_last_errors", `pool="tank"`, constant(0))
+	add("zfs_scrub_last_end_timestamp_seconds", `pool="tank"`, constant(3600))
+	unlocked := func(hour float64) (float64, bool) {
+		if locked && stopped(hour) {
+			return 0, true
+		}
+		return 1, true
+	}
+	add("zfs_dataset_key_loaded", `dataset="tank/archive"`, unlocked)
+	add("zfs_dataset_mounted", `dataset="tank/archive"`, unlocked)
+	add("zfs_dataset_available_bytes", `dataset="tank/archive"`, constant(70e12))
+	add("zfs_dataset_used_bytes", `dataset="tank/archive"`, constant(30e12))
+	for _, job := range []string{"data", "github"} {
+		add("job_last_run_failed", `backup_job="`+job+`"`, constant(0))
+	}
+	if locked {
+		for job, firstSkip := range map[string]float64{"sn25-validator-export": 83.5, "verify": 94, "data": 108} {
+			add("job_waiting_since_timestamp_seconds", `backup_job="`+job+`"`, func(hour float64) (float64, bool) {
+				return firstSkip * 3600, firstSkip <= hour
+			})
+		}
+	}
+	for _, archive := range []string{"pg", "redis", "github-urnetwork", "github-urfoundation", "router-config"} {
+		add("verify_ok", `archive="`+archive+`"`, constant(1))
+	}
+	add("verify_run_timestamp_seconds", "", func(hour float64) (float64, bool) { return last(hour, 22, 24) * 3600, true })
+	// pg: a generation of hour 10, and one of 110 landed at 120
+	add("latest_timestamp_seconds", `archive="pg",generation="g"`, func(hour float64) (float64, bool) {
+		if !stopped(120) && 120 <= hour {
+			return 110 * 3600, true
+		}
+		return 10 * 3600, true
+	})
+	for _, archive := range []string{"redis", "github-urnetwork", "github-urfoundation", "router-config"} {
+		add("latest_timestamp_seconds", `archive="`+archive+`",generation="g"`, func(hour float64) (float64, bool) {
+			return last(hour, 12, 24) * 3600, true
+		})
+	}
+	add("latest_timestamp_seconds", `archive="sn25-validator-export",generation="g"`, constant(10*3600))
+	add("source_latest_timestamp_seconds", `archive="sn25-validator-export",generation="s"`, func(hour float64) (float64, bool) {
+		if 0 <= stopHour && 82.5 <= hour {
+			return 82 * 3600, true
+		}
+		return 10 * 3600, true
+	})
+	add("heartbeat_timestamp_seconds", `archive="sn25-validator-export"`, func(hour float64) (float64, bool) {
+		return last(hour, 0, 0.5) * 3600, true
+	})
+	return series
+}
+
+// While the archive is locked, its page is the one signal (owner,
+// 2026-12-17: "Only 'locked' pages, escalate at 5 d"). Every rule of both
+// archive files on one archive host's histories: locked 4 days after a
+// reboot, only BackupArchiveLocked pages, where before every freshness page,
+// the SN25 export pages and the missed self-verify fired with it; locked 5
+// days, BackupArchiveLockedFiveDays joins it. The same stopped jobs on an
+// unlocked archive page as before, and a host that stops pushing pages its
+// missing heartbeat, with nothing held: the lock it last reported is gone.
+func TestBackupArchiveLockedIsTheOneSignalEvaluate(t *testing.T) {
+	health := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
+	archives := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")["planetoid-backup-archives"]
+	stale := []string{
+		"backup-archive-pg-stale",
+		"backup-archive-redis-stale",
+		"backup-archive-github-urnetwork-stale",
+		"backup-archive-github-urfoundation-stale",
+		"backup-archive-router-config-stale",
+		"backup-archive-sn25-export-check-stale",
+		"backup-archive-verify-stale",
+	}
+	scenarios := []struct {
+		name     string
+		series   map[string]string
+		evalTime string
+		firing   []string
+	}{
+		{name: "healthy", series: archiveLockHistory(-1, false, -1), evalTime: "183h"},
+		{name: "locked 4 days after a reboot", series: archiveLockHistory(83, true, -1), evalTime: "183h", firing: []string{"backup-archive-locked"}},
+		{name: "locked 4 days 23 hours", series: archiveLockHistory(83, true, -1), evalTime: "203h", firing: []string{"backup-archive-locked"}},
+		{name: "locked 5 days", series: archiveLockHistory(83, true, -1), evalTime: "208h", firing: []string{"backup-archive-locked", "backup-archive-locked-5d"}},
+		{
+			name:     "unlocked, the jobs stopped 4 days ago",
+			series:   archiveLockHistory(83, false, -1),
+			evalTime: "183h",
+			firing:   append([]string{"backup-archive-sn25-export-behind"}, stale...),
+		},
+		{
+			name:     "locked, then the host stopped pushing",
+			series:   archiveLockHistory(83, true, 120),
+			evalTime: "183h",
+			firing:   append([]string{"backup-archive-heartbeat-missing"}, stale...),
+		},
+	}
+	rules := append(append([]provisionedAlertRule{}, health.Rules...), archives.Rules...)
+	if len(rules) != 21 {
+		t.Fatalf("archive rules = %d, want 21", len(rules))
+	}
+	for _, rule := range rules {
+		firingLabels := map[string]string{}
+		if rule.UID == "backup-archive-locked" || rule.UID == "backup-archive-locked-5d" {
+			firingLabels = map[string]string{"dataset": "tank/archive"}
+		}
+		cases := []promtoolAlertCase{}
+		for _, scenario := range scenarios {
+			cases = append(cases, promtoolAlertCase{
+				name:     rule.UID + ": " + scenario.name,
+				series:   scenario.series,
+				evalTime: scenario.evalTime,
+				fires:    slices.Contains(scenario.firing, rule.UID),
+			})
+		}
+		evaluateAlertRuleWithPromtool(t, rule, "5m", firingLabels, cases)
+	}
 }
