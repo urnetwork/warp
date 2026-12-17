@@ -17,12 +17,13 @@
 # Page when a disk says it is failing, or when an archive or scratch disk's
 # pending, reallocated or offline-uncorrectable sectors grow. Warn when a
 # boot disk's sectors grow, a disk runs hot, a self-test fails, a disk cannot
-# be read, or the push stops while the host's heartbeat is current. A growth
-# rule fires while the count is above its lowest of the last 24 hours, so a
-# replaced disk (a new serial) is quiet. Every rule but the push's holds 40
-# minutes, two of the timer's runs, so one misread run does not alert. The
-# disks report whether or not the archive is locked, so nothing here holds on
-# the lock.
+# be read, or the push stops while the host's heartbeat is current. A
+# temp-pool SSD at 90% of its rated endurance pages; a temp or boot SSD at
+# 80% warns. A growth rule fires while the count is above its lowest of the
+# last 24 hours, so a replaced disk (a new serial) is quiet. Every rule but
+# the push's holds 40 minutes, two of the timer's runs, so one misread run
+# does not alert. The disks report whether or not the archive is locked, so
+# nothing here holds on the lock.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -332,4 +333,90 @@ groups:
         labels: {service: backup-archive, severity: warn}
         annotations:
           summary: "The archive host's disk SMART metrics are over an hour old, or missing ({{ $values.A }} s since the last run), while its health heartbeat is current: backup-archive-smart.timer or the collector has stopped, so every disk rule is blind."
+        isPaused: false
+
+      # A temp-pool SSD has used 90% of its rated endurance: a page. The temp
+      # pool is a stripe without redundancy that stages the pg and Redis
+      # pulls, so one worn-out SSD takes the whole stage with it. Replace it
+      # before it wears out (owner's coordinator, 2026-12-17: one temp SSD was
+      # at 73%). The value is the disk's own endurance indicator (NVMe
+      # percentage used, the ATA device statistic, or SCSI); a disk that
+      # reports none has no series.
+      - uid: backup-archive-temp-ssd-worn-out
+        title: BackupArchiveTempSsdWornOut
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (serial, model, role, pool, kind) (urnetwork_backup_archive_disk_percentage_used{env="main",role="temp",kind!="hdd"}) >= 90'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The archive host's temp-pool SSD {{ $labels.serial }} ({{ $labels.model }}, pool {{ $labels.pool }}) has used {{ $values.A }}% of its rated endurance. The temp pool is a stripe without redundancy that stages the pg and Redis pulls: replace this SSD now, before it wears out and takes the stage with it."
+        isPaused: false
+
+      # A temp-pool or boot SSD has used 80% of its rated endurance: a warn,
+      # time to order its replacement. The boot SSDs are a RAID mirror, so
+      # they only ever warn.
+      - uid: backup-archive-ssd-endurance-low
+        title: BackupArchiveSsdEnduranceLow
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (serial, model, role, pool, kind) (urnetwork_backup_archive_disk_percentage_used{env="main",role=~"temp|boot",kind!="hdd"}) >= 80'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive host's {{ $labels.role }} SSD {{ $labels.serial }} ({{ $labels.model }}, {{ if $labels.pool }}pool {{ $labels.pool }}{{ else }}no pool: the boot RAID mirror{{ end }}) has used {{ $values.A }}% of its rated endurance: order its replacement."
         isPaused: false
