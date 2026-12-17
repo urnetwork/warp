@@ -136,11 +136,11 @@ Usage:
         --desired=<desired_dir> --in=<indir>
     warpctl dns plan <env>
         [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
-        [--country=<country>] [--undo-out=<path>]
+        [--skip-host=<skiphost>] [--country=<country>] [--undo-out=<path>]
         [--cloudflare-token-file=<path>]
     warpctl dns sync <env>
         [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
-        [--country=<country>] [--undo-out=<path>]
+        [--skip-host=<skiphost>] [--country=<country>] [--undo-out=<path>]
         [--cloudflare-token-file=<path>]
     warpctl logs <env> <service> [<blocks>...]
         [--query=<query>] [--since=<since>] [--until=<until>] [--limit=<n>] [-f]
@@ -195,6 +195,7 @@ Options:
     --desired=<desired_dir>    Use the already-rendered <router>-config.boot in this dir for migration and protection, without reloading configuration. Requires an explicit router.
     --commit-confirm=<minutes>  Commit the vyos migration with commit-confirm, so the router reboots into its saved configuration unless the change is confirmed within this many minutes.
     --domain=<domain>          Only this registrar domain. For dns plan and sync.
+    --skip-host=<skiphost>     A full run that holds this host's route53 records (its names, lb set members, any set with its address or its health check) and skips the cloudflare zones, e.g. a new edge whose front does not serve yet. For dns plan and sync.
     --country=<country>        Only this multi-answer country's answer in the route53 zones (e.g. RU): the A sets of the names it splits and the multi answer with its health checks. For dns plan and sync.
     --undo-out=<path>          With --country, write the route53 change batch that undoes the run at the names it splits, for aws route53 change-resource-record-sets. For dns plan and sync.
     --names=<names>            Comma-separated hostnames for certs issue, in place of every hostname of the env, e.g. new expose aliases, whose certificates must exist before they are added. Each must be under one of the env's domains.

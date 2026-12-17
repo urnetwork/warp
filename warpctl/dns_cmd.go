@@ -14,8 +14,8 @@ import (
 	"github.com/urnetwork/warp/services"
 )
 
-// warpctl dns plan <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--country=<country>] [--undo-out=<path>] [--cloudflare-token-file=<path>]
-// warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--country=<country>] [--undo-out=<path>] [--cloudflare-token-file=<path>]
+// warpctl dns plan <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--skip-host=<host>] [--country=<country>] [--undo-out=<path>] [--cloudflare-token-file=<path>]
+// warpctl dns sync <env> [--envalias=<envalias>] [--domain=<domain>] [--host=<host>] [--skip-host=<host>] [--country=<country>] [--undo-out=<path>] [--cloudflare-token-file=<path>]
 //
 // plan prints the records each registrar would change; sync applies them.
 // Both read the vault's ech/ech.yml for the HTTPS records of the dns
@@ -26,6 +26,10 @@ import (
 // edge can be published while other changes wait for review. It deletes
 // nothing and skips the cloudflare zones, whose round robin sets carry no
 // member names. A plan's note counts the changes it held back.
+//
+// --skip-host is the converse of --host: a full run that holds one host's
+// records out (dnsPlanInput.SkipHost), for an edge already in services.yml
+// whose front does not serve yet. It skips the cloudflare zones too.
 //
 // --country limits both to one multi-answer country's answer in the route53
 // zones: the A sets of the names the multi answer splits, which replace the A
@@ -68,6 +72,7 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 	}
 	onlyDomain, _ := opts.String("--domain")
 	onlyHost, _ := opts.String("--host")
+	skipHost, _ := opts.String("--skip-host")
 	onlyCountry, _ := opts.String("--country")
 	undoOut, _ := opts.String("--undo-out")
 	tokenFile, _ := opts.String("--cloudflare-token-file")
@@ -78,6 +83,9 @@ func dnsRun(opts docopt.Opts, apply bool) error {
 	servicesConfig := getServicesConfig(env)
 	input, err := newDnsRunInput(env, envAliases, servicesConfig, onlyHost, onlyCountry, undoOut)
 	if err != nil {
+		return err
+	}
+	if input, err = input.skippingHost(skipHost); err != nil {
 		return err
 	}
 	input.EchConfigList, err = dnsEchConfigList(getWarpState().warpSettings.RequireVaultHome(), env)

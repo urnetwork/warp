@@ -231,6 +231,15 @@ type dnsPlanInput struct {
 	// undoes its changes at the split names, for `aws route53
 	// change-resource-record-sets` (--undo-out)
 	UndoOut string
+	// SkipHost holds one host out of an otherwise full run (--skip-host): in
+	// the route53 zones its sets (the ones --host would select), any other
+	// set that holds one of its addresses or references a health check of
+	// one (a legacy member named for its router), and those health checks
+	// are neither written nor deleted, while every other change applies.
+	// It skips the cloudflare zones, whose round robin sets carry no member
+	// names. For a new edge whose front does not serve yet, so a full sync
+	// publishes nothing of it.
+	SkipHost string
 }
 
 // The flag that limits a run, for its notes; empty for a full run.
@@ -240,8 +249,23 @@ func (self dnsPlanInput) scope() string {
 		return "--host=" + self.OnlyHost
 	case self.OnlyCountry != "":
 		return "--country=" + self.OnlyCountry
+	case self.SkipHost != "":
+		return "--skip-host=" + self.SkipHost
 	}
 	return ""
+}
+
+// skippingHost returns the input with SkipHost set (--skip-host), which
+// limits a full run only: it combines with neither --host nor --country.
+func (self dnsPlanInput) skippingHost(skipHost string) (dnsPlanInput, error) {
+	if skipHost == "" {
+		return self, nil
+	}
+	if self.OnlyHost != "" || self.OnlyCountry != "" {
+		return dnsPlanInput{}, fmt.Errorf("--skip-host holds one host out of a full run; give it without --host and --country")
+	}
+	self.SkipHost = skipHost
+	return self, nil
 }
 
 // The multi-answer countries as route53 geolocation takes them: upper case,
@@ -269,12 +293,19 @@ func (self dnsPlanInput) selectsRoute53(rrset *route53Rrset) bool {
 	if self.OnlyHost == "" {
 		return true
 	}
-	return strings.HasPrefix(rrset.Name, self.OnlyHost+"-") ||
-		strings.HasPrefix(rrset.Name, self.OnlyHost+".") ||
+	return dnsHostNamesRoute53(self.OnlyHost, rrset)
+}
+
+// dnsHostNamesRoute53 reports whether a route53 set carries the host's short
+// name: its interface records, its own name and wildcard, and its lb set
+// members.
+func dnsHostNamesRoute53(host string, rrset *route53Rrset) bool {
+	return strings.HasPrefix(rrset.Name, host+"-") ||
+		strings.HasPrefix(rrset.Name, host+".") ||
 		// the wildcard expose alias `*.<host>.P` of the host's own name
-		strings.HasPrefix(rrset.Name, "*."+self.OnlyHost+".") ||
-		rrset.SetId == self.OnlyHost ||
-		strings.HasPrefix(rrset.SetId, self.OnlyHost+"-")
+		strings.HasPrefix(rrset.Name, "*."+host+".") ||
+		rrset.SetId == host ||
+		strings.HasPrefix(rrset.SetId, host+"-")
 }
 
 // dnsFamilySuffix reports whether a name's first label ends in -v4 or -v6,
