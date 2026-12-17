@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -790,6 +791,12 @@ func TestDnsCloudflareReconciles(t *testing.T) {
 		if !strings.Contains(planText, want) {
 			t.Errorf("plan lacks %q:\n%s", want, planText)
 		}
+	}
+	// what the sync publishes for the first time, for its preflight: the
+	// members the zone holds in no record, not the one it holds
+	published := dnsPublishedAddresses(planned)
+	if !slices.Contains(published, "203.0.113.85") || !slices.Contains(published, "2001:db8:a0:5880:200:5eff:fe00:5320") || slices.Contains(published, "203.0.113.84") {
+		t.Errorf("published = %v", published)
 	}
 	// names outside the pattern stay, however they look
 	for _, absent := range []string{"other.example.net", env + "-web.example.net", "203.0.113.84 ttl=120 (was"} {

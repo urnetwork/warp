@@ -493,6 +493,28 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 	if err != nil {
 		return nil, err
 	}
+	// every address the zone holds in an address record, stale ones too: an
+	// upsert that writes another publishes it for the first time
+	zoneAddresses := map[string]bool{}
+	for _, rrset := range observedAndStale {
+		if rrset.AliasTarget == "" && (rrset.Type == "A" || rrset.Type == "AAAA") {
+			for _, value := range rrset.Values {
+				zoneAddresses[dnsCanonicalAddress(value)] = true
+			}
+		}
+	}
+	publishes := func(rrset *route53Rrset) []string {
+		if rrset.AliasTarget != "" || (rrset.Type != "A" && rrset.Type != "AAAA") {
+			return nil
+		}
+		addresses := []string{}
+		for _, value := range rrset.Values {
+			if address := dnsCanonicalAddress(value); !zoneAddresses[address] {
+				addresses = append(addresses, address)
+			}
+		}
+		return addresses
+	}
 	observed := []*route53Rrset{}
 	for _, rrset := range observedAndStale {
 		if stale(rrset.Name) {
@@ -700,9 +722,9 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		}
 		reconciliation.upserts = append(reconciliation.upserts, rrset)
 		if ok {
-			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: rrset.String() + " (was " + existing.String() + ")"})
+			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: rrset.String() + " (was " + existing.String() + ")", Publishes: publishes(rrset)})
 		} else {
-			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: rrset.String()})
+			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: rrset.String(), Publishes: publishes(rrset)})
 		}
 		if splitNames[rrset.Name] {
 			if ok {

@@ -426,6 +426,14 @@ func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput)
 			record.Ttl = 1
 		}
 	}
+	// every address the zone holds in an address record: a record created
+	// with another publishes it for the first time
+	zoneAddresses := map[string]bool{}
+	for _, record := range observed {
+		if record.Type == "A" || record.Type == "AAAA" {
+			zoneAddresses[dnsCanonicalAddress(record.Content)] = true
+		}
+	}
 	desiredByKey := map[string]bool{}
 	for _, record := range desired {
 		desiredByKey[record.key()] = true
@@ -452,8 +460,12 @@ func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput)
 			continue
 		}
 		if !ok {
+			var publishes []string
+			if address := dnsCanonicalAddress(record.Content); (record.Type == "A" || record.Type == "AAAA") && !zoneAddresses[address] {
+				publishes = []string{address}
+			}
 			reconciliation.creates = append(reconciliation.creates, record)
-			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: record.String()})
+			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: record.String(), Publishes: publishes})
 			continue
 		}
 		if existing.Ttl != record.Ttl || existing.Proxied != record.Proxied || existing.Comment != record.Comment {

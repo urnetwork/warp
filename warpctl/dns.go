@@ -24,7 +24,13 @@ import (
 //     address family each
 //   - `<env>-<service>.P` for every exposed service, and the service's
 //     expose_aliases and expose_domains under P: aliases of `<env>-lb.P`,
-//     where a name whose first label ends in -v4 or -v6 carries one family
+//     where a name whose first label ends in -v4 or -v6 carries one family.
+//     An lb fronts only the services on its own host, so when the fronts of
+//     only some lb set members serve a service (host_services, the service's
+//     hosts or host_overrides keep it off a host), `<env>-<service>.P` is
+//     instead a set of those members, like `<env>-lb.P`, and the service's
+//     aliases alias it: no name of a service resolves to a front that would
+//     answer it with the default server's 404
 //   - `<host>-<iface>.P`: the address of every lb interface
 //   - `<env>-<service>.P` for a host-pinned service with no lb in front (the
 //     alt service) with -v4 and -v6 names, and its dns_aliases under P: the
@@ -71,7 +77,9 @@ import (
 //
 // Every other domain X carries only `<env>-lb.X` and, aliased to it, the
 // expose aliases under X of the services the dns block lists in
-// other_domain_services (the web service).
+// other_domain_services (the web service); for such a service the fronts of
+// only some members serve, its aliases alias `<env>-<service>.X`, the set of
+// those members.
 //
 // On every domain, each name under it in dns `lb_ipv4_names` is a dns-only
 // alias of `<env>-lb` of its domain with the A family alone: the lb set's
@@ -256,6 +264,8 @@ type dnsPlanInput struct {
 	// written and deleted like a full run's, and every other name is left
 	// alone. It skips the route53 zones. For a name whose records were kept
 	// by hand, so the tool takes it over without the zone's other changes.
+	// The preflight (dns_preflight.go) covers the addresses it would add at
+	// those names that the zone does not hold there.
 	OnlyNames []string
 }
 
@@ -416,6 +426,8 @@ type dnsDerivation struct {
 	interfaces []dnsInterface
 	lbHosts    map[string]bool
 	members    []dnsMember
+	// the host of each lb set member, by member id
+	memberHosts map[string]string
 	// whether any lb set member has an IPv6 address
 	hasIpv6Member bool
 	envNames      []string
@@ -460,6 +472,43 @@ func (self *dnsDerivation) interfaceAddresses(host string, onlyInterface string)
 	return ipv4s, ipv6s
 }
 
+// The lb set members whose front serves an exposed service, in the lb set's
+// order, and whether one has an IPv6 address: the members on the hosts the
+// service is placed on (services.HostsForService, which host_services and
+// the service's hosts narrow) where it is not placed beside the host's fronts
+// (host_overrides). An lb proxies only to the blocks on its own host
+// (NginxConfig.services, the lb_alt route render too), so a member on a host
+// that does not run the service answers its names with the default server's
+// 404.
+func (self *dnsDerivation) serviceMembers(service string) (members []dnsMember, hasIpv6 bool) {
+	latest := self.input.ServicesConfig.Latest()
+	serviceConfig := latest.Services[service]
+	frontHosts := map[string]bool{}
+	for _, host := range services.HostsForService(latest, service) {
+		if serviceConfig.HostInterface(host) == "" {
+			frontHosts[host] = true
+		}
+	}
+	for _, member := range self.members {
+		if frontHosts[self.memberHosts[member.Id]] {
+			members = append(members, member)
+			if member.Ipv6 != "" {
+				hasIpv6 = true
+			}
+		}
+	}
+	return members, hasIpv6
+}
+
+// Whether the fronts of only some lb set members serve the exposed service,
+// so its names are a set of those members rather than aliases of the lb set.
+// A service no member's front serves keeps the lb set (a service placed only
+// beside the fronts or only on transparent hosts), as before.
+func (self *dnsDerivation) servedBySomeMembers(service string) bool {
+	members, _ := self.serviceMembers(service)
+	return 0 < len(members) && len(members) < len(self.members)
+}
+
 // dnsDerive builds the desired names of every registrar domain.
 func dnsDerive(input dnsPlanInput) ([]*dnsDomain, error) {
 	servicesConfig := input.ServicesConfig
@@ -468,10 +517,11 @@ func dnsDerive(input dnsPlanInput) ([]*dnsDomain, error) {
 		return nil, fmt.Errorf("the services config has no lb")
 	}
 	derivation := &dnsDerivation{
-		input:    input,
-		primary:  servicesConfig.GetDomain(),
-		lbHosts:  map[string]bool{},
-		envNames: append([]string{input.Env}, input.EnvAliases...),
+		input:       input,
+		primary:     servicesConfig.GetDomain(),
+		lbHosts:     map[string]bool{},
+		memberHosts: map[string]string{},
+		envNames:    append([]string{input.Env}, input.EnvAliases...),
 	}
 	hosts := maps.Keys(latest.Lb.Interfaces)
 	sort.Strings(hosts)
@@ -505,6 +555,7 @@ func dnsDerive(input dnsPlanInput) ([]*dnsDomain, error) {
 				Weight: block.GetDnsWeight(),
 			}
 			derivation.members = append(derivation.members, member)
+			derivation.memberHosts[member.Id] = host
 			if block.Ipv6 != "" {
 				derivation.hasIpv6Member = true
 			}
@@ -660,6 +711,35 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 		}
 		return nil
 	}
+	// `<env>-<service>` under this domain as a set of the lb set members
+	// whose fronts serve the service (serviceMembers), for a service the
+	// fronts of only some members serve; returns the name
+	addServiceSet := func(service string, env string) (string, error) {
+		members, hasIpv6 := self.serviceMembers(service)
+		name := strings.ToLower(fmt.Sprintf("%s-%s.%s", env, service, domain))
+		return name, add(&dnsName{Name: name, Kind: dnsLbSet, Members: members, HasIpv4: true, HasIpv6: hasIpv6, Source: "service " + service + " (the lb set members whose front serves it)"})
+	}
+	// an alias under this domain of an exposed service, one family per
+	// -v4/-v6 name: of the env's lb set, or, when the fronts of only some lb
+	// set members serve the service, of the env's set of those members, so
+	// no name of the service resolves to a front that answers it with a 404
+	addServiceAlias := func(service string, alias string, source string) error {
+		if !self.servedBySomeMembers(service) {
+			return addLbAlias(alias, source)
+		}
+		target, err := addServiceSet(service, self.input.Env)
+		if err != nil {
+			return err
+		}
+		_, serviceHasIpv6 := self.serviceMembers(service)
+		hasIpv4, hasIpv6 := dnsFamilySuffix(alias)
+		hasIpv6 = hasIpv6 && serviceHasIpv6
+		if !hasIpv4 && !hasIpv6 {
+			derived.Notes = append(derived.Notes, fmt.Sprintf("%s: no lb member whose front serves %s has an ipv6 address (%s)", alias, service, source))
+			return nil
+		}
+		return add(&dnsName{Name: alias, Kind: dnsAliasTo, Target: target, HasIpv4: hasIpv4, HasIpv6: hasIpv6, Source: source})
+	}
 	// an alias of a service that lies elsewhere: noted once, on the primary
 	// domain, when no registrar domain carries it
 	foreign := func(alias string, source string) {
@@ -698,7 +778,7 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 				if !dnsUnderDomain(alias, domain) {
 					continue
 				}
-				if err := addLbAlias(alias, "service "+service+" alias"); err != nil {
+				if err := addServiceAlias(service, alias, "service "+service+" alias"); err != nil {
 					return nil, err
 				}
 			}
@@ -797,8 +877,14 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 		}
 		aliases := append(append([]string{}, serviceConfig.ExposeAliases...), serviceConfig.ExposeDomains...)
 		if serviceConfig.IsExposed() {
-			// behind the lb
+			// behind the lb: the lb set, or the members whose fronts serve it
 			for _, env := range self.envNames {
+				if self.servedBySomeMembers(service) {
+					if _, err := addServiceSet(service, env); err != nil {
+						return nil, err
+					}
+					continue
+				}
 				if err := add(&dnsName{Name: fmt.Sprintf("%s-%s.%s", env, service, domain), Kind: dnsAliasTo, Target: fmt.Sprintf("%s-lb.%s", env, domain), HasIpv4: true, HasIpv6: self.hasIpv6Member, Source: "service " + service}); err != nil {
 					return nil, err
 				}
@@ -809,7 +895,7 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 					foreign(alias, "service "+service)
 					continue
 				}
-				if err := addLbAlias(alias, "service "+service+" alias"); err != nil {
+				if err := addServiceAlias(service, alias, "service "+service+" alias"); err != nil {
 					return nil, err
 				}
 			}
@@ -931,7 +1017,9 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 	// clients dial that alias the env's lb set answer A to resolvers in the
 	// multi-answer countries with every lb set member at once. A name that
 	// is not such an alias (an lb_alt name with its own set, a host-pinned
-	// name, an unmanaged name) is left as it is.
+	// name, an unmanaged name, a name of a service the fronts of only some
+	// members serve, whose own set the multi answer's members are not) is
+	// left as it is.
 	if registrar == "route53" && 0 < len(self.input.MultiAnswerCountries) {
 		countryCodes, err := dnsMultiAnswerCountryCodes(self.input.MultiAnswerCountries)
 		if err != nil {
@@ -942,6 +1030,9 @@ func (self *dnsDerivation) domain(domain string, registrar string) (*dnsDomain, 
 			serviceConfig := latest.Services[service]
 			if serviceConfig == nil {
 				continue
+			}
+			if serviceConfig.IsExposed() && self.servedBySomeMembers(service) {
+				derived.Notes = append(derived.Notes, fmt.Sprintf("the fronts of only some lb set members serve %s, so its names get no multi answer", service))
 			}
 			for _, alias := range append(append([]string{}, serviceConfig.ExposeAliases...), serviceConfig.ExposeDomains...) {
 				clientNames[strings.ToLower(alias)] = true
@@ -1133,6 +1224,10 @@ type dnsChange struct {
 	// "+" create, "~" update, "-" delete
 	Op   string
 	What string
+	// the addresses the change writes that the zone holds in no address
+	// record, canonical: what a sync publishes for the first time, which
+	// its preflight checks every lb host knows (dns_preflight.go)
+	Publishes []string
 }
 
 func (c dnsChange) String() string {

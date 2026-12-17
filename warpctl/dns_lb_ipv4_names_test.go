@@ -20,13 +20,18 @@ import (
 // whodis.example.com (route53, given in another spelling), and extra names.
 func dnsFixtureWithLbIpv4Names(extra ...string) func(string) string {
 	return func(servicesYaml string) string {
-		servicesYaml = dnsFixtureWithDns(servicesYaml)
-		names := "    lb_ipv4_names:\n        - whodis.example.net\n        - Whodis.Example.com.\n"
-		for _, name := range extra {
-			names += "        - " + name + "\n"
-		}
-		return strings.Replace(servicesYaml, "    other_domain_services:\n        - web\n", "    other_domain_services:\n        - web\n"+names, 1)
+		return dnsWithLbIpv4Names(dnsFixtureWithDns(servicesYaml), extra...)
 	}
+}
+
+// A services yaml already in the dns fixture's shape with the lb_ipv4_names
+// of dnsFixtureWithLbIpv4Names.
+func dnsWithLbIpv4Names(servicesYaml string, extra ...string) string {
+	names := "    lb_ipv4_names:\n        - whodis.example.net\n        - Whodis.Example.com.\n"
+	for _, name := range extra {
+		names += "        - " + name + "\n"
+	}
+	return strings.Replace(servicesYaml, "    other_domain_services:\n        - web\n", "    other_domain_services:\n        - web\n"+names, 1)
 }
 
 // The IPv4 addresses of the env's lb set on a domain, sorted.
@@ -244,5 +249,93 @@ func TestDnsNamesRefusals(t *testing.T) {
 	}
 	if unlimited, err := input.limitingNames(" "); err != nil || unlimited.OnlyNames != nil || unlimited.scopeRegistrar() != "" {
 		t.Errorf("no --names: %v, %v", unlimited.OnlyNames, err)
+	}
+}
+
+// A --names run plans and syncs the cloudflare zones only, and runs the
+// preflight on exactly the addresses it would add at those names that the
+// zone does not hold there. Here whodis.example.net holds every lb IPv4
+// address of the services.yml before edge-9; the controller's vault names
+// edge-9 now, so the run would add edge-9's address: it is refused, writing
+// nothing, while the other lb hosts hold the file from before, and once the
+// file is delivered it adds that one record and touches no other name. The
+// route53 zones are skipped, and the provider never asked for them.
+func TestDnsNamesSyncRunsThePreflightOnTheNamesNewAddresses(t *testing.T) {
+	before, after := dnsPreflightFixtures(t)
+	before = dnsWithLbIpv4Names(before)
+	after = dnsWithLbIpv4Names(after)
+	env := setupTestVault(t, []byte(after))
+	input, err := dnsPlanInput{Env: env, ServicesConfig: getServicesConfig(env)}.limitingNames("whodis.example.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domains, err := dnsDerive(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the lb set's IPv4 addresses but edge-9's
+	zone := []map[string]any{}
+	for i, address := range dnsLbSetIpv4s(t, findDnsDomain(t, domains, "example.net"), env) {
+		if address != "198.51.100.63" {
+			zone = append(zone, map[string]any{"id": fmt.Sprintf("w-%d", i), "type": "A", "name": "whodis.example.net", "content": address, "ttl": 120, "proxied": false, "comment": "warpctl dns " + env})
+		}
+	}
+	if len(zone) == 0 || len(zone) == len(dnsLbSetIpv4s(t, findDnsDomain(t, domains, "example.net"), env)) {
+		t.Fatalf("the zone holds %d addresses; want the lb set's but edge-9's", len(zone))
+	}
+	cloudflare, requests := newFakeCloudflareZoneOf(t, "example.net", "zone-net", zone)
+	registrars := []string{}
+	edges := &fakeDnsEdgeVaults{
+		hostFiles: map[string][]byte{},
+		vault: map[string]dnsVaultServices{
+			dnsSha1([]byte(before)): {Rev: "vault 1111111", Data: []byte(before)},
+			dnsSha1([]byte(after)):  {Rev: "the controller's vault", Data: []byte(after)},
+		},
+	}
+	runner := &dnsRunner{
+		input: input,
+		provider: func(registrar string) (dnsProvider, error) {
+			registrars = append(registrars, registrar)
+			return cloudflare, nil
+		},
+		edges: func() (dnsEdgeVaults, error) { return edges, nil },
+	}
+	for _, host := range runner.lbHosts() {
+		edges.hostFiles[host] = []byte(before)
+	}
+	edges.hostFiles["edge-9.example.com"] = []byte(after)
+	writes := func() []fakeCloudflareRequest {
+		found := []fakeCloudflareRequest{}
+		for _, r := range *requests {
+			if r.method != http.MethodGet {
+				found = append(found, r)
+			}
+		}
+		return found
+	}
+
+	err = runner.run(true)
+	if err == nil || !strings.Contains(err.Error(), "dns sync refused") {
+		t.Fatalf("the --names sync = %v, want the preflight's refusal of edge-9's address", err)
+	}
+	if edges.reads != 1 || 0 < len(writes()) {
+		t.Fatalf("the refused sync read the hosts %d times and wrote %v", edges.reads, writes())
+	}
+
+	for host := range edges.hostFiles {
+		edges.hostFiles[host] = []byte(after)
+	}
+	*requests = nil
+	if err := runner.run(true); err != nil {
+		t.Fatal(err)
+	}
+	got := writes()
+	if len(got) != 1 || got[0].method != http.MethodPost || got[0].body["name"] != "whodis.example.net" || got[0].body["content"] != "198.51.100.63" || got[0].body["type"] != "A" {
+		t.Fatalf("the delivered --names sync wrote %v, want edge-9's A record at whodis.example.net alone", got)
+	}
+	for _, registrar := range registrars {
+		if registrar != "cloudflare" {
+			t.Fatalf("a --names run asked for the %s provider", registrar)
+		}
 	}
 }
