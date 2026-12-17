@@ -631,3 +631,48 @@ groups:
         annotations:
           summary: "The SSD stage is not mounted, so pulls write straight to the archive's HDDs again (loud all-day trickle writes) until the scratch pool is back."
         isPaused: false
+
+      # The encrypted SSD vault the GitHub tarballs are built on before one
+      # copy into the archive is missing or locked: not mounted, not
+      # ZFS-encrypted, its key not loaded, or on the archive's own pool. Its
+      # key is a typed passphrase, so it stays locked after every reboot until
+      # the owner loads it. Meanwhile the GitHub job writes its tarballs
+      # straight to the archive's HDDs; nothing is lost. Info only (owner,
+      # 2026-12-17): warn, the lowest severity the routing allows.
+      - uid: backup-archive-vault-unavailable
+        title: BackupArchiveVaultUnavailable
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min(urnetwork_backup_archive_vault_ready{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The encrypted SSD vault the GitHub tarballs build on is missing or locked, so they are written straight to the archive's HDDs until the owner loads its key (zfs load-key and zfs mount of the vault dataset, as for the archive after a reboot). Nothing is lost."
+        isPaused: false
