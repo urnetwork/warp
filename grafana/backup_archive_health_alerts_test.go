@@ -43,6 +43,7 @@ func TestBackupArchiveHealthRulesArePushOnlyAndGeneric(t *testing.T) {
 		"backup-archive-stage-not-moved":   {"BackupArchiveStageNotMoved", "page", "gt", 0},
 		"backup-archive-stage-low":         {"BackupArchiveStageLow", "warn", "lt", 0},
 		"backup-archive-stage-unavailable": {"BackupArchiveStageUnavailable", "warn", "lt", 1},
+		"backup-archive-vault-unavailable": {"BackupArchiveVaultUnavailable", "warn", "lt", 1},
 	}
 	if len(group.Rules) != len(want) {
 		t.Fatalf("backup-archive-health has %d rules, want %d", len(group.Rules), len(want))
@@ -450,6 +451,8 @@ func archiveLockHistory(stopHour float64, locked bool, silentHour float64) map[s
 		add("stage_waiting_files", `archive="`+archive+`"`, constant(0))
 		add("stage_partial_bytes", `archive="`+archive+`"`, constant(0))
 	}
+	// the encrypted SSD vault the GitHub tarballs build on, unlocked
+	add("vault_ready", "", constant(1))
 	if locked {
 		for job, firstSkip := range map[string]float64{"sn25-validator-export": 83.5, "verify": 94, "data": 108} {
 			add("job_waiting_since_timestamp_seconds", `backup_job="`+job+`"`, func(hour float64) (float64, bool) {
@@ -530,8 +533,8 @@ func TestBackupArchiveLockedIsTheOneSignalEvaluate(t *testing.T) {
 		},
 	}
 	rules := append(append([]provisionedAlertRule{}, health.Rules...), archives.Rules...)
-	if len(rules) != 24 {
-		t.Fatalf("archive rules = %d, want 24", len(rules))
+	if len(rules) != 25 {
+		t.Fatalf("archive rules = %d, want 25", len(rules))
 	}
 	for _, rule := range rules {
 		firingLabels := map[string]string{}
@@ -646,6 +649,26 @@ func TestBackupArchiveStageUnavailableEvaluate(t *testing.T) {
 		{name: "the stage is mounted", series: map[string]string{ready: archiveHealthConstant(1, 2)}, evalTime: "1h"},
 		{name: "the stage pool is missing", series: map[string]string{ready: archiveHealthConstant(0, 2)}, evalTime: "1h", fires: true},
 		{name: "the stage pool is missing for 20 minutes", series: map[string]string{ready: archiveHealthConstant(0, 2)}, evalTime: "20m"},
+		{name: "nothing pushed (the heartbeat pages)", series: map[string]string{}, evalTime: "1h"},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
+}
+
+// The GitHub tarballs build on an encrypted SSD vault before one copy into
+// the archive. While it is missing or locked (its key is a typed passphrase,
+// so after every reboot until the owner loads it) they are written straight
+// to the archive's HDDs; nothing is lost, so it only warns (owner,
+// 2026-12-17: info only).
+func TestBackupArchiveVaultUnavailableEvaluate(t *testing.T) {
+	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
+	rule := provisionedAlertRuleByUID(t, group, "backup-archive-vault-unavailable")
+	ready := archiveHealthSeries("urnetwork_backup_archive_vault_ready", "")
+	cases := []promtoolAlertCase{
+		{name: "the vault is unlocked", series: map[string]string{ready: archiveHealthConstant(1, 2)}, evalTime: "1h"},
+		{name: "the vault is missing or locked", series: map[string]string{ready: archiveHealthConstant(0, 2)}, evalTime: "1h", fires: true},
+		{name: "the vault is locked for 20 minutes", series: map[string]string{ready: archiveHealthConstant(0, 2)}, evalTime: "20m"},
+		// locked until 1h, then the owner loads its key
+		{name: "the owner loaded its key", series: map[string]string{ready: "0x12 1x12"}, evalTime: "1h30m"},
 		{name: "nothing pushed (the heartbeat pages)", series: map[string]string{}, evalTime: "1h"},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
