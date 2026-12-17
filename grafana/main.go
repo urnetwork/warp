@@ -85,6 +85,13 @@ import (
 //go:embed alerting/*.yml
 var alertingFs embed.FS
 
+// recording rules for the mimir ruler, written to its local rule store at
+// start (see writeMimirRecordingRules). They pre-aggregate the heavy panels of
+// the server repo's default dashboards.
+//
+//go:embed recording/*.yml
+var recordingFs embed.FS
+
 // this value is set via the linker, e.g.
 // -ldflags "-X main.Version=$WARP_VERSION-$WARP_VERSION_CODE"
 var Version string
@@ -1394,6 +1401,76 @@ func mimirCompactorConfig(lanIp string, grpcPort int) map[string]any {
 	}
 }
 
+// The ruler reads its rule groups from the local rule store, the recording
+// rules this image carries (writeMimirRecordingRules), instead of from the
+// bucket: they change only with a deploy, as the alert rules do, and nothing
+// writes rules through the ruler API. In the store each directory is a tenant
+// and each file a namespace; without multitenancy the tenant is Mimir's
+// no-auth tenant.
+const mimirRulesDir = runDir + "/mimir-rules"
+const mimirNoAuthTenant = "anonymous"
+
+func mimirRulerStorageConfig() map[string]any {
+	return map[string]any{
+		"backend": "local",
+		"local": map[string]any{
+			"directory": mimirRulesDir,
+		},
+	}
+}
+
+// mimirRulerConfig evaluates every rule group each minute, on one ruler: the
+// ring gives each group to one replica.
+//
+// The ruler stages rule files on local disk at rule_path, which defaults to
+// the RELATIVE ./data-ruler/ -- the working directory is "/" (the image sets
+// no WORKDIR), so the default is unwritable to the unprivileged runtime uid and
+// mimir's startup sanity-check fails the whole process: "ruler: failed to
+// access directory ./data-ruler/: open .check: permission denied". That took
+// every mimir down on 2026-08-11. It was latent for as long as the container
+// still ran as root and only surfaced when the bundle moved to USER 65532. Pin
+// it under /var/lib/mimir like every other directory here -- the image chowns
+// that tree to the runtime uid.
+//
+// The ring advertises the external ring grpc port like the other rings. The
+// default is the internal grpc_listen_port on the detected address, where
+// nothing listens (the child binds loopback), so a ruler could not reach the
+// others and every rules API read failed: "unable to retrieve rules from
+// ruler ...: connection refused".
+func mimirRulerConfig(lanIp string, grpcPort int) map[string]any {
+	return map[string]any{
+		"rule_path":           "/var/lib/mimir/ruler",
+		"evaluation_interval": "1m",
+		"ring": map[string]any{
+			"instance_addr": lanIp,
+			"instance_port": grpcPort,
+		},
+	}
+}
+
+// writeMimirRecordingRules stages the embedded recording rules in the ruler's
+// local rule store under rulesDir, one namespace per file.
+func writeMimirRecordingRules(rulesDir string) error {
+	tenantDir := filepath.Join(rulesDir, mimirNoAuthTenant)
+	if err := os.MkdirAll(tenantDir, 0755); err != nil {
+		return err
+	}
+	entries, err := recordingFs.ReadDir("recording")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		rulesYaml, err := recordingFs.ReadFile(fmt.Sprintf("recording/%s", entry.Name()))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(tenantDir, entry.Name()), rulesYaml, 0644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func mimirLimitsConfig(settings *MimirConfig) map[string]any {
 	if settings == nil {
 		settings = &MimirConfig{}
@@ -1535,22 +1612,8 @@ func mimirConfig(host string, lanIp string, mimirHttpPort int, grpcListenPort in
 			"tsdb":           mimirTSDBConfig(),
 			"bucket_store":   mimirBucketStoreConfig(),
 		},
-		"ruler_storage": map[string]any{
-			"storage_prefix": "ruler",
-		},
-		// The ruler stages rule files on local disk at rule_path, which
-		// defaults to the RELATIVE ./data-ruler/ -- the working directory is
-		// "/" (the image sets no WORKDIR), so the default is unwritable to the
-		// unprivileged runtime uid and mimir's startup sanity-check fails the
-		// whole process: "ruler: failed to access directory ./data-ruler/:
-		// open .check: permission denied". That took every mimir down on
-		// 2026-08-11. It was latent for as long as the container still ran as
-		// root and only surfaced when the bundle moved to USER 65532. Pin it
-		// under /var/lib/mimir like every other directory here -- the image
-		// chowns that tree to the runtime uid.
-		"ruler": map[string]any{
-			"rule_path": "/var/lib/mimir/ruler",
-		},
+		"ruler_storage": mimirRulerStorageConfig(),
+		"ruler":         mimirRulerConfig(lanIp, grpcPort),
 		"activity_tracker": map[string]any{
 			"filepath": "/var/lib/mimir/metrics-activity.log",
 		},
@@ -1591,6 +1654,9 @@ func renderMimirConfig(host string, lanIp string, mimirHttpPort int, hostSetting
 	writeFile(mimirConfigPath, string(mimirConfigYaml), 0600)
 
 	if err := os.MkdirAll("/var/lib/mimir", 0755); err != nil {
+		panic(err)
+	}
+	if err := writeMimirRecordingRules(mimirRulesDir); err != nil {
 		panic(err)
 	}
 

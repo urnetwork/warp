@@ -41,6 +41,16 @@ services --push /metrics/job/...--> 127.0.0.1:<local_port> --> go front --> loca
   `urnetwork_connect_contract_failures_total` counter; the corresponding
   application logs are rate-limited exemplars and must not be used to
   reconstruct failure rates.
+- Mimir recording rules pre-aggregate the heaviest dashboard panels: the
+  yamls in `grafana/recording/` are embedded in the go front and written to
+  the ruler's local rule store (`/run/warp-grafana/mimir-rules/anonymous/`)
+  at container start, so they too change only with a deploy. The ring gives
+  each group to one ruler, which evaluates it every minute (Mimir's 1m
+  evaluation delay stamps each sample a minute back). Each rule keeps only
+  the labels its panel uses; `recording_rules_test.go` checks with promtool
+  that each recorded panel returns what its raw query did. A panel switches
+  to a recorded series only once the rule has the panel's default range of
+  history, so no range shows a gap.
 - Contact points and the notification-policy tree are not file provisioned.
   They live in the env postgres, so they survive redeploys, and stay editable
   in the ui. `bringyourctl grafana reconcile-alerting` (server repo; also run
