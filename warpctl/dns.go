@@ -1041,6 +1041,10 @@ type dnsChange struct {
 	// "+" create, "~" update, "-" delete
 	Op   string
 	What string
+	// the addresses the change writes that the zone holds in no address
+	// record, canonical: what a sync publishes for the first time, which
+	// its preflight checks every lb host knows (dns_preflight.go)
+	Publishes []string
 }
 
 func (c dnsChange) String() string {
