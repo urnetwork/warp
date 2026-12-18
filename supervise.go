@@ -7,16 +7,29 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
+
+// DefaultChildMaxProcs is the most processors a supervised child schedules on
+// when its block runs without a core limit. The grafana bundle's children
+// (mimir, loki, grafana) are Go programs, and a Go program sizes its scheduler
+// and its garbage collector's idle workers to GOMAXPROCS, which is every CPU
+// of the host unless something sets it. warp sets GOMAXPROCS only from a
+// block's core limit, so on a 72-96 CPU edge mimir ran with 72-96 processors
+// and used 4-5 times the CPU of a 24-CPU host's mimir for the same ingester
+// and rule share. 24 is the processor count those hosts already run it with.
+const DefaultChildMaxProcs = 24
 
 func DefaultChildSettings() *ChildSettings {
 	return &ChildSettings{
 		StopSignal:   syscall.SIGTERM,
 		StopTimeout:  30 * time.Second,
 		RestartDelay: 1 * time.Second,
+		MaxProcs:     DefaultChildMaxProcs,
 	}
 }
 
@@ -41,6 +54,37 @@ type ChildSettings struct {
 	// the unready window a rolling fleet deploy opens (a ring-gated /ready
 	// goes 503 while peers cycle).
 	UnhealthyTimeout time.Duration
+	// the most processors the child schedules on when the supervisor runs
+	// without a core limit: the child starts with GOMAXPROCS = the smaller of
+	// this and the host's CPUs. A core limit (GOMAXPROCS in the supervisor's
+	// environment, set by warp from the block's `cores`) is passed on as it
+	// is. 0 leaves the child's environment untouched.
+	MaxProcs int
+}
+
+// childEnviron is the environment a child starts with: the supervisor's own
+// environ, with GOMAXPROCS bounded by maxProcs (and the host's numCPU) when
+// environ carries no core limit. A GOMAXPROCS that is not a positive number
+// is no limit to the Go runtime, so it is replaced as well. Nil means the
+// child inherits environ unchanged.
+func childEnviron(environ []string, numCPU int, maxProcs int) []string {
+	if maxProcs <= 0 {
+		return nil
+	}
+	const key = "GOMAXPROCS="
+	childEnv := make([]string, 0, len(environ)+1)
+	for _, entry := range environ {
+		if value, ok := strings.CutPrefix(entry, key); ok {
+			if procs, err := strconv.Atoi(value); err == nil && 0 < procs {
+				// the block's core limit
+				return nil
+			}
+			continue
+		}
+		childEnv = append(childEnv, entry)
+	}
+	procs := min(maxProcs, max(1, numCPU))
+	return append(childEnv, key+strconv.Itoa(procs))
 }
 
 // Child runs a command in a restart loop until the event is set.
@@ -69,6 +113,7 @@ func Child(event *Event, name string, settings *ChildSettings, path string, args
 
 	for !event.IsSet() {
 		cmd := exec.Command(path, args...)
+		cmd.Env = childEnviron(os.Environ(), runtime.NumCPU(), settings.MaxProcs)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if credential != nil {
