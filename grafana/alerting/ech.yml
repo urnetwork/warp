@@ -21,7 +21,11 @@
 # second handshake, and a lasting share means the advertised key is missing on
 # some block or clients hold a config no block accepts (a key retired before
 # its overlap ended). echctl status in the vault checkout and the lb_alt
-# dashboard's ECH panels show which.
+# dashboard's ECH panels show which. It judges only while some front
+# advertises a key: with none (ECH off by echctl retire --all, or keys
+# accepted only) nothing can be accepted, and every ECH handshake is a client
+# still holding a list from an earlier publish, which the edge's rejection
+# with no retry configs clears once: the rollback working, not a fault.
 #
 # EchKeyRotationOverdue warns when the newest key a front loaded is over 45
 # days old: keys rotate monthly (echctl generate, publish, retire), and a
@@ -60,7 +64,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: '(sum by (env) (rate(urnetwork_front_ech_handshakes_total{result="rejected"}[30m])) / sum by (env) (rate(urnetwork_front_ech_handshakes_total[30m]))) and on (env) (sum by (env) (increase(urnetwork_front_ech_handshakes_total[30m])) > 20)'
+              expr: '(sum by (env) (rate(urnetwork_front_ech_handshakes_total{result="rejected"}[30m])) / sum by (env) (rate(urnetwork_front_ech_handshakes_total[30m]))) and on (env) (sum by (env) (increase(urnetwork_front_ech_handshakes_total[30m])) > 20) and on (env) (max by (env) (urnetwork_front_ech_keys{retry="true"}) > 0)'
               instant: true
               range: false
               intervalMs: 1000
