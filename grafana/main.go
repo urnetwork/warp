@@ -652,12 +652,7 @@ func main() {
 	childWaitGroup.Add(1)
 	go func() {
 		defer childWaitGroup.Done()
-		mimirSettings := warp.DefaultChildSettings()
-		// flush blocks to minio on stop
-		mimirSettings.StopTimeout = 120 * time.Second
-		mimirSettings.HealthCheck = childHealthCheck(requireChildReadyCheck(readyChecks, "mimir"))
-		mimirSettings.HealthCheckInterval = childHealthCheckInterval
-		mimirSettings.UnhealthyTimeout = childUnhealthyTimeout
+		mimirSettings := mimirChildSettings(readyChecks)
 		warp.Child(childEvent, "mimir", mimirSettings, "/usr/local/sbin/mimir", fmt.Sprintf("-config.file=%s", mimirConfigPath))
 	}()
 
@@ -667,7 +662,7 @@ func main() {
 		warp.Child(
 			childEvent,
 			"grafana",
-			warp.DefaultChildSettings(),
+			grafanaChildSettings(),
 			"/usr/share/grafana/bin/grafana",
 			"server",
 			fmt.Sprintf("--config=%s", grafanaIniPath),
@@ -2442,6 +2437,23 @@ func childHealthCheck(check childReadyCheck) func(ctx context.Context) error {
 }
 
 // lokiChildSettings supervises loki on exit and on lokiHealthCheck.
+// Each child of the bundle starts from warp.DefaultChildSettings, so each
+// starts with GOMAXPROCS bounded by warp.DefaultChildMaxProcs when the block
+// has no core limit (and with the block's limit when it has one).
+func mimirChildSettings(readyChecks []childReadyCheck) *warp.ChildSettings {
+	mimirSettings := warp.DefaultChildSettings()
+	// flush blocks to minio on stop
+	mimirSettings.StopTimeout = 120 * time.Second
+	mimirSettings.HealthCheck = childHealthCheck(requireChildReadyCheck(readyChecks, "mimir"))
+	mimirSettings.HealthCheckInterval = childHealthCheckInterval
+	mimirSettings.UnhealthyTimeout = childUnhealthyTimeout
+	return mimirSettings
+}
+
+func grafanaChildSettings() *warp.ChildSettings {
+	return warp.DefaultChildSettings()
+}
+
 func lokiChildSettings(readyChecks []childReadyCheck, lokiHttpPort int) *warp.ChildSettings {
 	lokiSettings := warp.DefaultChildSettings()
 	// flush chunks to minio on stop
