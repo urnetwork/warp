@@ -41,8 +41,6 @@ github.com/aws/smithy-go v1.28.13/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCq
 github.com/coreos/go-semver v0.3.1 h1:yi21YpKnrx1gt5R+la8n5WgS0kCrsPp33dmEyHReZr4=
 github.com/coreos/go-semver v0.3.1/go.mod h1:irMmmIw/7yzSRPWryHsK7EYSg09caPQL03VsM8rvUec=
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
-github.com/decred/dcrd/crypto/blake256 v1.1.0 h1:zPMNGQCm0g4QTY27fOCorQW7EryeQ/U0x++OzVrdms8=
-github.com/decred/dcrd/crypto/blake256 v1.1.0/go.mod h1:2OfgNZ5wDpcsFmHmCK5gZTPcCXqlm2ArzUIkw9czNJo=
 github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 h1:5RVFMOWjMyRy8cARdy79nAmgYw3hK/4HUq48LQ6Wwqo=
 github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1/go.mod h1:ZXNYxsqcloTdSy/rNShjYzMhyjf0LaoftYK0p+A3h40=
 github.com/docopt/docopt-go v0.0.0-20180111231733-ee0de3bc6815 h1:bWDMxwH3px2JBh6AyO7hdCn/PkvCZXii8TGj7sbtEbQ=
@@ -119,6 +117,14 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/theodorsm/covert-dtls v1.5.1 h1:qTp59YIwGpY4eDJbR237R1MAahWLZNryDNknFRGR0FU=
 github.com/theodorsm/covert-dtls v1.5.1/go.mod h1:MTb9IO4aqSxrcrh569UGO4PlC1Yel37M440z+gcm13E=
+github.com/urnetwork/connect/v2026 v2026.12.18-1128571400 h1:RW7ZSSGIUcqx/vwCPVJZ2hj6zq78MkvFDq+vj55XKB4=
+github.com/urnetwork/connect/v2026 v2026.12.18-1128571400/go.mod h1:/w+oIU51fN0NDl4lJpN4oYvvzcQcUt08wUYrj09CxVM=
+github.com/urnetwork/glog/v2026 v2026.12.18-1128571400 h1:J9r6NHPBI6H9AQahDdLJE+eGYm03mqOlWwsVb8WwtCA=
+github.com/urnetwork/glog/v2026 v2026.12.18-1128571400/go.mod h1:DLFDf7e2l9WPj7ER5HgqiQOH8j50NrUN2GVUaCGJd+w=
+github.com/urnetwork/gvisor v0.0.0-20261206164923-0e19706f06fb h1:bFCe4nNk68dNx18WlRQQ+QzT7zIbPoMSJYbXPg4/0d0=
+github.com/urnetwork/gvisor v0.0.0-20261206164923-0e19706f06fb/go.mod h1:kqMsvRGFMA/cjJMpP5Rrq4ZeVgfhRyoGVrTgCnegIM8=
+github.com/urnetwork/quic-go/v2026 v2026.12.18-1128571400 h1:Sg3ZF1rNZ4qm2SaciyRBmt2ZZ68hGKnpOJlp4iEJBAA=
+github.com/urnetwork/quic-go/v2026 v2026.12.18-1128571400/go.mod h1:TcuXLQEtJAP3Mpi3JbJ577dhVHIJ6FU6iygJI7idnTE=
 github.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
 github.com/wlynxg/anet v0.0.5/go.mod h1:eay5PRQr7fIVAMbTbchTnO9gG65Hg/uYGdc7mguHxoA=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
