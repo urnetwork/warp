@@ -2513,14 +2513,17 @@ func (self *NginxConfig) addServiceBlocks() {
 							// progress, 503 unavailable). The allow list must ship
 							// before any browser client sends a key: a preflight
 							// that does not allow it stops the request in the
-							// browser.
+							// browser. And WWW-Authenticate: an mcp 401 names the
+							// protected resource metadata in its challenge
+							// (rfc 9728 5.1), and a browser client reads it there
+							// to find where to authorize; it is not safelisted.
 							if 0 < len(corsOrigins) {
 								self.raw(`
 	                            # see https://enable-cors.org/server_nginx.html
 	                            add_header 'Access-Control-Allow-Origin' $cors_origin always;
 	                            add_header 'Access-Control-Allow-Methods' 'GET, POST, OPTIONS' always;
 	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT,Idempotency-Key,X-UR-Idempotency-Key' always;
-	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE,Idempotent-Replayed,Retry-After' always;
+	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE,Idempotent-Replayed,Retry-After,WWW-Authenticate' always;
 	                            `)
 								// No service is sent credentialed cross-origin requests:
 								// the browser clients send their jwt in Authorization and

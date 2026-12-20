@@ -442,6 +442,48 @@ func TestNginxConfigCorsCarriesIdempotencyHeaders(t *testing.T) {
 	}
 }
 
+// An mcp 401 names where to authorize in WWW-Authenticate (rfc 9728 5.1), and
+// a browser client of an allowed origin reads the challenge to start the flow.
+// WWW-Authenticate is not CORS-safelisted, so a browser hid it from the client
+// until every generated CORS block exposed it: the client saw the 401 and
+// nothing to act on. Before this change the expose list did not name it.
+func TestNginxConfigCorsExposesWwwAuthenticate(t *testing.T) {
+	servicesYaml, err := testServicesFS.ReadFile("testdata/services.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env, _ := setupTestVaultWithTLS(t, servicesYaml)
+	nginxConfig, err := NewNginxConfig(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exposeHeadersDirective := "add_header 'Access-Control-Expose-Headers' '"
+	exposeHeadersCount := 0
+	for blockName, config := range nginxConfig.Generate() {
+		for _, line := range strings.Split(config, "\n") {
+			i := strings.Index(line, exposeHeadersDirective)
+			if i < 0 {
+				continue
+			}
+			exposeHeadersCount += 1
+			headers := line[i+len(exposeHeadersDirective):]
+			headers = headers[:strings.Index(headers, "'")]
+			if !slices.Contains(strings.Split(headers, ","), "WWW-Authenticate") {
+				t.Errorf("block %s exposes CORS headers %q without WWW-Authenticate", blockName, headers)
+			}
+			// the directive applies to every status, the 401 included
+			if !strings.HasSuffix(strings.TrimSpace(line), "' always;") {
+				t.Errorf("block %s: %q is not sent on every status", blockName, strings.TrimSpace(line))
+			}
+		}
+	}
+	if exposeHeadersCount == 0 {
+		t.Fatal("generated config has no CORS expose-headers directive")
+	}
+}
+
 // Proxy traffic leaves through a small set of infrastructure prefixes. The
 // services config puts those prefixes in exclude_subnets; every generated LB
 // must turn them into an empty nginx limit key so neither request nor
