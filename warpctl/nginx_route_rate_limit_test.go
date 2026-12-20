@@ -263,17 +263,8 @@ func TestNginxConfigValidationWithRouteRateLimits(t *testing.T) {
 				t.Fatalf("block %s has no route zone to validate", block)
 			}
 			config = localNginxConfig(config, vaultDir)
-			tmpDir := t.TempDir()
-			confPath := filepath.Join(tmpDir, "nginx.conf")
-			if err := os.WriteFile(confPath, []byte(config), 0644); err != nil {
-				t.Fatal(err)
-			}
-			for _, dir := range []string{"logs", "run"} {
-				os.MkdirAll(filepath.Join(tmpDir, dir), 0755)
-			}
-			cmd := exec.Command(nginxBinary, "-t", "-c", confPath, "-p", tmpDir, "-e", filepath.Join(tmpDir, "error.log"))
-			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Errorf("nginx config validation failed for block %s (hidden prefixes %q):\n%s\n\nConfig written to: %s", block, extra, string(output), confPath)
+			if output, confPath, err := checkNginxConfig(t, nginxBinary, config); err != nil {
+				t.Errorf("nginx config validation failed for block %s (hidden prefixes %q):\n%s\n\nConfig written to: %s", block, extra, output, confPath)
 			}
 		}
 	}
@@ -341,17 +332,8 @@ func TestNginxConfigValidationWithUnsetBursts(t *testing.T) {
 	}
 	for block, config := range blockConfigs {
 		config = localNginxConfig(config, vaultDir)
-		tmpDir := t.TempDir()
-		confPath := filepath.Join(tmpDir, "nginx.conf")
-		if err := os.WriteFile(confPath, []byte(config), 0644); err != nil {
-			t.Fatal(err)
-		}
-		for _, dir := range []string{"logs", "run"} {
-			os.MkdirAll(filepath.Join(tmpDir, dir), 0755)
-		}
-		cmd := exec.Command(nginxBinary, "-t", "-c", confPath, "-p", tmpDir, "-e", filepath.Join(tmpDir, "error.log"))
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Errorf("nginx config validation failed for block %s:\n%s\n\nConfig written to: %s", block, string(output), confPath)
+		if output, confPath, err := checkNginxConfig(t, nginxBinary, config); err != nil {
+			t.Errorf("nginx config validation failed for block %s:\n%s\n\nConfig written to: %s", block, output, confPath)
 		}
 	}
 }
