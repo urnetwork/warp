@@ -169,7 +169,7 @@ func TestSnValidatorAlertsCoverEachFailureMode(t *testing.T) {
 		"sn-validator-intent-late":            {"intent_missing_blocks", "gt", 100, "warn", "OK"},
 		"sn-validator-intent-missing":         {"intent_missing_blocks", "gt", 150, "page", "OK"},
 		"sn-validator-epoch-missed":           {"intent_epoch_lag", "gt", 1, "page", "OK"},
-		"sn-validator-steering-slow":          {"steering_cycle_max_seconds", "gt", 45, "warn", "OK"},
+		"sn-validator-steering-slow":          {"steering_cycle_max_seconds", "gt", 1500, "warn", "OK"},
 		"sn-validator-steering-failing":       {"steering_hard_errors_recent", "gt", 3, "warn", "OK"},
 		"sn-validator-steering-stuck":         {"steering_last_success_timestamp_seconds", "gt", 1800, "page", "OK"},
 		"sn-validator-native-gap-edge":        {"native_gap_edges_recorded_recent", "gt", 0, "warn", "OK"},
@@ -520,8 +520,11 @@ func TestSnValidatorStartingWeightsAgingEvaluate(t *testing.T) {
 // threshold of more than three in 15 minutes. The stuck rule measures time
 // since the later of the last steering success and 15 minutes after the
 // process started, but never from later than 15 minutes after that success, so
-// the starts of a crash loop cannot keep moving it. These are the cases it was
-// written for, run on the rule's own constants.
+// the starts of a crash loop cannot keep moving it. An operation of the running
+// process that has not returned for a while and began before steering was
+// overdue counts from its start plus the threshold instead, so a pass pages
+// only past its 60-minute budget. These are the cases it was written for, run
+// on the rule's own constants.
 func TestSnValidatorSteeringStuckSeparatesStuckFromSlow(t *testing.T) {
 	var stuck *snValidatorRule
 	rules := loadSnValidatorRules(t)
@@ -536,47 +539,80 @@ func TestSnValidatorSteeringStuckSeparatesStuckFromSlow(t *testing.T) {
 	expr := stuck.Data[0].Model.Expr
 	success := `urnetwork_sn_validator_steering_last_success_timestamp_seconds{env="main",host="snow"}`
 	start := `urnetwork_sn_validator_process_start_timestamp_seconds{env="main",host="snow"}`
+	observed := `urnetwork_sn_validator_steering_observed_timestamp_seconds{env="main",host="snow"}`
 	allowance := regexp.MustCompile(regexp.QuoteMeta(start)+` \+ (\d+)\)`).FindAllStringSubmatch(expr, -1)
-	if !strings.HasPrefix(expr, "time() - min(max((") || !strings.Contains(expr, success+" > ("+start+" + ") ||
+	if !strings.HasPrefix(expr, "time() - max(min(max((") || !strings.Contains(expr, success+" > ("+start+" + ") ||
 		!strings.Contains(expr, ") or ("+start+" + ") || len(allowance) != 2 || allowance[0][1] != allowance[1][1] {
 		t.Fatalf("the stuck rule does not count from the later of the last success and its start allowance: %s", expr)
 	}
 	// Without the cap, every start of a crash loop renews the allowance.
-	allowanceCap := regexp.MustCompile(`\) or label_replace\(max\(`+regexp.QuoteMeta(success)+`\) \+ (\d+), `).FindAllStringSubmatch(expr, -1)
-	if len(allowanceCap) != 1 || allowanceCap[0][1] != allowance[0][1] || !strings.HasSuffix(expr, `, "", ""))`) {
+	allowanceCap := regexp.MustCompile(`\) or label_replace\(max\(`+regexp.QuoteMeta(success)+`\) \+ (\d+), "cap", "last_success", "", ""\)\) or `).FindAllStringSubmatch(expr, -1)
+	if len(allowanceCap) != 1 || allowanceCap[0][1] != allowance[0][1] {
 		t.Fatalf("the stuck rule's start allowance does not end the allowance after the last success: %s", expr)
 	}
-	startup, err := strconv.ParseFloat(allowance[0][1], 64)
-	if err != nil {
-		t.Fatal(err)
+	// The running process's operation that has not returned for quiet seconds
+	// and began within bound of the last success counts from its start plus
+	// credit, when that is later.
+	running := regexp.MustCompile(` or label_replace\(max\(\(\(`+regexp.QuoteMeta(observed)+` > `+regexp.QuoteMeta(start)+
+		`\) <= \(`+regexp.QuoteMeta(success)+` \+ (\d+)\)\) < \(time\(\) - (\d+)\)\) \+ (\d+), "allowance", "running_operation", "", ""\)\)$`).FindAllStringSubmatch(expr, -1)
+	if len(running) != 1 {
+		t.Fatalf("the stuck rule does not allow a running operation its budget: %s", expr)
 	}
+	constants := []float64{}
+	for _, text := range append([]string{allowance[0][1]}, running[0][1:]...) {
+		value, err := strconv.ParseFloat(text, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		constants = append(constants, value)
+	}
+	startup, bound, quiet, credit := constants[0], constants[1], constants[2], constants[3]
 	threshold := stuck.Data[1].Model.Conditions[0].Evaluator.Params[0]
 	if stuck.For != "2m" {
 		t.Fatalf("the stuck rule holds for %s, want 2m", stuck.For)
 	}
+	// An operation's budget is the validator's --steering-operation-timeout,
+	// 60m on snow (xops group_vars/validator.yml). An operation that began once
+	// steering was already overdue gets none. Read waits, holds and hard errors
+	// return within a read's 300 s timeout, so a quiet of twice that is a pass.
+	if credit+threshold != 3600 || bound != threshold || quiet < 600 {
+		t.Fatalf("the stuck rule allows a running operation %v s after %v s quiet when it began within %v s of a success; want a 3600 s budget within %v s", credit+threshold, quiet, bound, threshold)
+	}
 	// age mirrors the expression: a success before the start allowance ends,
 	// or none at all, counts from the allowance's end, but never from later
-	// than the allowance after the last success.
-	age := func(now, lastSuccess, processStart float64) float64 {
-		return now - min(max(lastSuccess, processStart+startup), lastSuccess+startup)
+	// than the allowance after the last success. The running process's
+	// operation, quiet since its last return and begun before steering was
+	// overdue, counts from that return plus the credit instead.
+	age := func(now, lastSuccess, processStart, lastReturn float64) float64 {
+		reference := min(max(lastSuccess, processStart+startup), lastSuccess+startup)
+		if processStart < lastReturn && lastReturn <= lastSuccess+bound && lastReturn < now-quiet {
+			reference = max(reference, lastReturn+credit)
+		}
+		return now - reference
 	}
 	const minute = 60.0
 	for _, test := range []struct {
-		name                           string
-		now, lastSuccess, processStart float64
-		fires                          bool
+		name                                       string
+		now, lastSuccess, processStart, lastReturn float64
+		fires                                      bool
 	}{
-		{name: "a 25 minute operation after a success", now: 200 * minute, lastSuccess: 175 * minute, processStart: 0},
-		{name: "15 minute startup, then a 25 minute operation", now: 40 * minute, lastSuccess: 0, processStart: 0},
-		{name: "an intent waiting to apply, a success every 3 s", now: 300 * minute, lastSuccess: 300*minute - 3, processStart: 0},
-		{name: "a success carried over from the previous process", now: 140 * minute, lastSuccess: 100 * minute, processStart: 120 * minute},
-		{name: "a deploy just after a success, quiet for 34 minutes", now: 34 * minute, lastSuccess: 0, processStart: 9},
-		{name: "a crash loop's second start, 46 minutes after the last success", now: 46 * minute, lastSuccess: 0, processStart: 33*minute + 6, fires: true},
-		{name: "a stuck read, a read wait every 5 minutes", now: 236 * minute, lastSuccess: 204 * minute, processStart: 0, fires: true},
-		{name: "a native gap hold looking once a minute", now: 400 * minute, lastSuccess: 365 * minute, processStart: 0, fires: true},
-		{name: "a new process that never succeeds", now: 46 * minute, lastSuccess: 0, processStart: 0, fires: true},
+		{name: "a 25 minute operation after a success", now: 200 * minute, lastSuccess: 175 * minute, processStart: 0, lastReturn: 175 * minute},
+		{name: "15 minute startup, then a 25 minute operation", now: 40 * minute, lastSuccess: 0, processStart: 0, lastReturn: 0},
+		{name: "an intent waiting to apply, a success every 3 s", now: 300 * minute, lastSuccess: 300*minute - 3, processStart: 0, lastReturn: 300*minute - 3},
+		{name: "a success carried over from the previous process", now: 140 * minute, lastSuccess: 100 * minute, processStart: 120 * minute, lastReturn: 100 * minute},
+		{name: "a deploy just after a success, quiet for 34 minutes", now: 34 * minute, lastSuccess: 0, processStart: 9, lastReturn: 0},
+		{name: "a 2,000 s boundary pass after a read wait, 34 minutes after the last success", now: 234 * minute, lastSuccess: 200 * minute, processStart: 0, lastReturn: 201 * minute},
+		{name: "a pass within its 60-minute budget, 59 minutes in", now: 260 * minute, lastSuccess: 200 * minute, processStart: 0, lastReturn: 201 * minute},
+		{name: "a pass after 20 minutes of cut waits, 11 minutes in", now: 231 * minute, lastSuccess: 200 * minute, processStart: 0, lastReturn: 220 * minute},
+		{name: "a pass past its 60-minute budget that never returns", now: 263 * minute, lastSuccess: 200 * minute, processStart: 0, lastReturn: 201 * minute, fires: true},
+		{name: "a pass that began 35 minutes after the last success", now: 250 * minute, lastSuccess: 200 * minute, processStart: 0, lastReturn: 235 * minute, fires: true},
+		{name: "a crash loop's second start, 46 minutes after the last success", now: 46 * minute, lastSuccess: 0, processStart: 33*minute + 6, lastReturn: 0, fires: true},
+		{name: "a startup that never ends after the previous process's quiet pass", now: 70 * minute, lastSuccess: 0, processStart: 20 * minute, lastReturn: 1 * minute, fires: true},
+		{name: "a stuck read, a read wait every 5 minutes", now: 236 * minute, lastSuccess: 204 * minute, processStart: 0, lastReturn: 233 * minute, fires: true},
+		{name: "a native gap hold looking once a minute", now: 400 * minute, lastSuccess: 365 * minute, processStart: 0, lastReturn: 399 * minute, fires: true},
+		{name: "a new process that never succeeds", now: 46 * minute, lastSuccess: 0, processStart: 0, lastReturn: 0, fires: true},
 	} {
-		if fires := age(test.now, test.lastSuccess, test.processStart) > threshold; fires != test.fires {
+		if fires := age(test.now, test.lastSuccess, test.processStart, test.lastReturn) > threshold; fires != test.fires {
 			t.Errorf("%s: fires=%t, want %t", test.name, fires, test.fires)
 		}
 	}
@@ -584,24 +620,38 @@ func TestSnValidatorSteeringStuckSeparatesStuckFromSlow(t *testing.T) {
 
 // A validator's steering as health.py samples it once a minute, in seconds
 // from the test's zero. Within each success span steering succeeds every 3
-// seconds. The newest success is kept across restarts, as the validator's
-// progress file keeps it.
+// seconds; within each wait span it returns without a success every span's
+// period, as a read wait, a hold or a hard error does. Between returns an
+// operation runs. The newest success and return are kept across restarts, as
+// the validator's progress file keeps them.
 type snValidatorSteering struct {
 	// [from, to] in seconds, in order
 	successSpans [][2]int
+	// [from, to, period] in seconds
+	waitSpans [][3]int
 	// in seconds, in order
 	processStarts []int
 }
 
-// The two series the stuck rule reads, a sample a minute from 0 through minutes.
+// The three series the stuck rule reads, a sample a minute from 0 through minutes.
 func (self snValidatorSteering) series(minutes int) map[string]string {
-	successes, starts := []string{}, []string{}
+	successes, returns, starts := []string{}, []string{}, []string{}
 	for minute := 0; minute <= minutes; minute++ {
 		at := 60 * minute
 		success, start := "_", "_"
+		lastReturn, returned := 0, false
 		for _, span := range self.successSpans {
 			if newest := min(at-3, span[1]); span[0] <= newest {
 				success = strconv.Itoa(newest)
+				lastReturn, returned = newest, true
+			}
+		}
+		for _, span := range self.waitSpans {
+			if span[0] <= at {
+				newest := span[0] + (min(at, span[1])-span[0])/span[2]*span[2]
+				if !returned || lastReturn < newest {
+					lastReturn, returned = newest, true
+				}
 			}
 		}
 		for _, processStart := range self.processStarts {
@@ -610,10 +660,16 @@ func (self snValidatorSteering) series(minutes int) map[string]string {
 			}
 		}
 		successes = append(successes, success)
+		if returned {
+			returns = append(returns, strconv.Itoa(lastReturn))
+		} else {
+			returns = append(returns, "_")
+		}
 		starts = append(starts, start)
 	}
 	return map[string]string{
 		`urnetwork_sn_validator_steering_last_success_timestamp_seconds{env="main",host="snow",job="node"}`: strings.Join(successes, " "),
+		`urnetwork_sn_validator_steering_observed_timestamp_seconds{env="main",host="snow",job="node"}`:     strings.Join(returns, " "),
 		`urnetwork_sn_validator_process_start_timestamp_seconds{env="main",host="snow",job="node"}`:         strings.Join(starts, " "),
 	}
 }
@@ -639,6 +695,22 @@ func TestSnValidatorSteeringStuckEvaluate(t *testing.T) {
 	crashLoop := snValidatorSteering{successSpans: [][2]int{healthy}, processStarts: crashLoopStarts}
 	// A deploy 9 seconds after the last success, as at 01:25:59Z.
 	deployStarts := []int{-36000, 3606}
+	// A stuck read: a read wait every 293 seconds from the last success on.
+	stuckRead := snValidatorSteering{successSpans: [][2]int{healthy}, waitSpans: [][3]int{{lastSuccess + 293, 36000, 293}}, processStarts: []int{-36000}}
+	// A native epoch's boundary: its first attempt returns a read wait a
+	// minute after the last success, as at 12-18 14:31Z and 12-20 22:56Z, and
+	// then the pass runs without a return until it ends. A pass re-seals and
+	// reads back its settlement epoch's attempts, so it lengthens through each
+	// 7-day settlement epoch (1,341 s on 12-18) and has a 60-minute budget.
+	const passStart = lastSuccess + 63
+	boundary := [3]int{passStart, passStart, 60}
+	pass := func(seconds int) snValidatorSteering {
+		return snValidatorSteering{
+			successSpans:  [][2]int{healthy, {passStart + seconds, 36000}},
+			waitSpans:     [][3]int{boundary},
+			processStarts: []int{-36000},
+		}
+	}
 	// A fix deployed into the loop at 200 minutes whose startup runs 30.
 	fixed := snValidatorSteering{
 		successSpans:  [][2]int{healthy, {13800, 36000}},
@@ -701,14 +773,66 @@ func TestSnValidatorSteeringStuckEvaluate(t *testing.T) {
 		},
 		{
 			name:     "a stuck read, 31 minutes after the last success",
-			series:   snValidatorSteering{successSpans: [][2]int{healthy}, processStarts: []int{-36000}}.series(300),
+			series:   stuckRead.series(300),
 			evalTime: "91m",
 		},
 		{
 			name:     "a stuck read, 32 minutes after the last success",
-			series:   snValidatorSteering{successSpans: [][2]int{healthy}, processStarts: []int{-36000}}.series(300),
+			series:   stuckRead.series(300),
 			evalTime: "92m",
 			fires:    true,
+		},
+		{
+			// Counted from the last success alone, this paged from 32 minutes on.
+			name:      "a 2,000 second boundary pass",
+			series:    pass(2000).series(300),
+			evalTime:  "92m",
+			evalTimes: []string{"93m", "94m", "95m"},
+		},
+		{
+			name:     "a pass within its 60-minute budget, 59 minutes in",
+			series:   pass(3590).series(300),
+			evalTime: "120m",
+		},
+		{
+			name:     "a pass within its 60-minute budget, ended",
+			series:   pass(3590).series(300),
+			evalTime: "122m",
+		},
+		{
+			name:     "a pass past its 60-minute budget that never returns, 61 minutes in",
+			series:   pass(36000).series(300),
+			evalTime: "122m",
+		},
+		{
+			name:     "a pass past its 60-minute budget that never returns, 63 minutes in",
+			series:   pass(36000).series(300),
+			evalTime: "124m",
+			fires:    true,
+		},
+		{
+			// The budget's timeout returns the pass as a hard error, and the
+			// errors repeat.
+			name: "a pass that times out at its budget",
+			series: snValidatorSteering{
+				successSpans:  [][2]int{healthy},
+				waitSpans:     [][3]int{boundary, {passStart + 3600, 36000, 72}},
+				processStarts: []int{-36000},
+			}.series(300),
+			evalTime: "124m",
+			fires:    true,
+		},
+		{
+			// Steering was already overdue when this operation began.
+			name: "a pass that began after 35 minutes of read waits",
+			series: snValidatorSteering{
+				successSpans:  [][2]int{healthy, {lastSuccess + 2100 + 2000, 36000}},
+				waitSpans:     [][3]int{{lastSuccess + 300, lastSuccess + 2100, 300}},
+				processStarts: []int{-36000},
+			}.series(300),
+			evalTime:  "110m",
+			evalTimes: []string{"120m"},
+			fires:     true,
 		},
 		{
 			name:     "an intent waiting to apply, a success every 3 seconds",
@@ -751,23 +875,40 @@ func TestSnValidatorSteeringSlowEvaluate(t *testing.T) {
 			evalTime: "3h",
 		},
 		{
-			// 11-16 from 07:05Z: read waits of 61 to 89 seconds.
-			name:     "read waits of 65 seconds, 9 minutes on",
-			series:   cycle("30x60 65x30"),
-			evalTime: "70m",
+			// 11-16 from 07:05Z: read waits of 61 to 89 seconds. They are not a
+			// slow pass; SnValidatorSteeringFailing counts them.
+			name:      "read waits of 65 seconds, an hour on",
+			series:    cycle("30x60 65x60"),
+			evalTime:  "71m",
+			evalTimes: []string{"120m"},
 		},
 		{
-			name:     "read waits of 65 seconds, 10 minutes on",
-			series:   cycle("30x60 65x30"),
-			evalTime: "71m",
+			// A pass still running counts for as long as it has run. A boundary
+			// pass re-seals and reads back its settlement epoch's attempts, so it
+			// lengthens through each 7-day settlement epoch: 12-18 14:30Z's ran
+			// 1,341 seconds, the longest healthy pass through 12-20. Until 12-20
+			// this warned over 45 seconds for 10 minutes, at every pass over
+			// about 9.5 minutes.
+			name:      "a 1,341 second boundary pass",
+			series:    cycle("35x60 60+60x21 1341 35x60"),
+			evalTime:  "72m",
+			evalTimes: []string{"82m", "83m", "84m"},
+		},
+		{
+			name:     "a 1,600 second pass, 26 minutes in",
+			series:   cycle("35x60 60+60x25 1600 35x60"),
+			evalTime: "86m",
+		},
+		{
+			name:     "a 1,600 second pass, 27 minutes in",
+			series:   cycle("35x60 60+60x25 1600 35x60"),
+			evalTime: "87m",
 			fires:    true,
 		},
 		{
-			// A pass still running counts for as long as it has run; 11-16 07:53Z's ran 549 seconds.
-			name:     "a pass still running after 11 minutes",
-			series:   cycle("30x60 60+60x10 30x60"),
-			evalTime: "71m",
-			fires:    true,
+			name:     "a 1,600 second pass, ended",
+			series:   cycle("35x60 60+60x25 1600 35x60"),
+			evalTime: "88m",
 		},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{}, cases)
