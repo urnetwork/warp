@@ -51,9 +51,11 @@ package main
 //
 // The edge tests and the client agent are linux files, which a darwin build of
 // this package never compiles, so a change or a merge that breaks them shows
-// only in a linux build. Check them without Docker with:
+// only in a linux build. The syscall package differs by architecture too (it
+// has SO_REUSEPORT on arm64 and not on amd64), so check both without Docker:
 //
-//	GOOS=linux GOFLAGS=-trimpath go vet .
+//	GOOS=linux GOARCH=amd64 GOFLAGS=-trimpath go vet .
+//	GOOS=linux GOARCH=arm64 GOFLAGS=-trimpath go vet .
 
 import (
 	"bufio"
