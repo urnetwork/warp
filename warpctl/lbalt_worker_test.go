@@ -789,6 +789,13 @@ func TestLbAltWorkerRecoversASplitTwoSlotPool(t *testing.T) {
 		}
 		return run(cmd)
 	}
+	// A drain a failed check leaves running ends before the fixture commands
+	// are restored, so it runs no real docker command.
+	t.Cleanup(func() {
+		if f.worker.orphanDrain != nil {
+			<-f.worker.orphanDrain
+		}
+	})
 	f.readinessErr = errors.New("fixture predecessor unready")
 	if err := f.worker.deployContainerOverlap(true, nil); !errors.Is(err, f.readinessErr) || f.worker.orphanDrain != nil || len(f.chainsCalls) != 0 {
 		t.Fatalf("unready pool owner returned %v, events %v", err, f.events)
@@ -801,8 +808,10 @@ func TestLbAltWorkerRecoversASplitTwoSlotPool(t *testing.T) {
 	if err := f.worker.deployContainerOverlap(true, nil); err == nil || f.worker.orphanDrain == nil {
 		t.Fatalf("full pool recovery returned %v, events %v", err, f.events)
 	}
-	if err := <-f.worker.orphanDrain; err != nil {
-		t.Fatal(err)
+	drainErr := <-f.worker.orphanDrain
+	f.worker.orphanDrain = nil
+	if drainErr != nil {
+		t.Fatal(drainErr)
 	}
 	poll := f.readinessCalls[len(f.readinessCalls)-1]
 	if poll.generation != generation || poll.revision != revision || poll.statusUrl != "http://127.0.0.1:17011/status" || len(poll.expected) != len(expectedSockets) {
@@ -820,7 +829,6 @@ func TestLbAltWorkerRecoversASplitTwoSlotPool(t *testing.T) {
 		t.Fatalf("replacement could not use the recovered slot: %v", ports)
 	}
 	// A stopped candidate can also leave a public rule holding its port.
-	f.worker.orphanDrain = nil
 	f.setRunningContainers(predecessor)
 	ipv6Target = 17012
 	if err := f.worker.deployContainerOverlap(true, nil); err == nil || f.worker.orphanDrain != nil || ipv6Target != 17011 || len(stoppedIds) != 1 {
