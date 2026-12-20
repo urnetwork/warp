@@ -1522,6 +1522,16 @@ func TestLbAltWorkerRetiresNginxOnlyAfterTheSplitIsInPlace(t *testing.T) {
 	// the routing reconcile is not due in this test
 	worker.nextRoutingTableReconcile = time.Now().Add(time.Hour)
 	reconcile := worker.routingOnlyReconcile()
+	// A retirement still running when the test ends, as after a failed check,
+	// is released and joined before the commands above are restored, so it
+	// runs neither a later test's fixtures nor a real docker stop.
+	release := sync.OnceFunc(func() { close(releaseStop) })
+	t.Cleanup(func() {
+		release()
+		if worker.orphanDrain != nil {
+			<-worker.orphanDrain
+		}
+	})
 
 	reconcile()
 	if want := []string{"split failed"}; !slices.Equal(recorded(), want) {
@@ -1530,13 +1540,18 @@ func TestLbAltWorkerRetiresNginxOnlyAfterTheSplitIsInPlace(t *testing.T) {
 
 	splitErr = nil
 	reconcile()
-	if want := []string{"split failed", "split", "list test-lb-edge-a.example-eth1- {{.ID}}"}; !slices.Equal(recorded(), want) {
-		t.Fatalf("events %v, want %v", recorded(), want)
-	}
+	// the retirement runs on a goroutine of its own, and records until it
+	// holds in its stop
 	select {
 	case <-stopping:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the listed nginx was not stopped")
+	}
+	if want := []string{
+		"split failed", "split", "list test-lb-edge-a.example-eth1- {{.ID}}",
+		"update", "docker container stop -t 3600 " + nginxContainerId,
+	}; !slices.Equal(recorded(), want) {
+		t.Fatalf("events %v, want %v", recorded(), want)
 	}
 	reconcile()
 	if want := []string{
@@ -1547,13 +1562,13 @@ func TestLbAltWorkerRetiresNginxOnlyAfterTheSplitIsInPlace(t *testing.T) {
 		t.Fatalf("events while nginx drains %v, want %v", recorded(), want)
 	}
 
-	close(releaseStop)
+	release()
 	// join the retirement, and hand its result back for the worker to observe
 	retirementErr := <-worker.orphanDrain
+	worker.orphanDrain <- retirementErr
 	if retirementErr != nil {
 		t.Fatalf("retirement error = %v", retirementErr)
 	}
-	worker.orphanDrain <- retirementErr
 	reconcile()
 	if want := []string{
 		"split failed", "split", "list test-lb-edge-a.example-eth1- {{.ID}}",
