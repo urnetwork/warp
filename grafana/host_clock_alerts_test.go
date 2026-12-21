@@ -38,8 +38,8 @@ func hostUnameSeries(host string) string {
 }
 
 // The owner's clock watch (2026-11-18): page on a clock more than a second
-// off NTP for 5 minutes, warn on a clock not synchronized for 15 minutes, and
-// warn on a check that is stale or missing.
+// off NTP for 5 minutes, warn on a clock not synchronized for an hour (15
+// minutes until 2026-12-21), and warn on a check that is stale or missing.
 func TestHostClockAlertsWatchEveryHostsClock(t *testing.T) {
 	want := map[string]struct {
 		title     string
@@ -50,7 +50,7 @@ func TestHostClockAlertsWatchEveryHostsClock(t *testing.T) {
 		forValue  string
 	}{
 		"host-clock-offset":     {"HostClockOffset", "max by (host) (abs(urnetwork_host_clock_offset_seconds" + hostClockSelector + "))", "gt", 1, "page", "5m"},
-		"host-clock-not-synced": {"HostClockNotSynced", "min by (host) (urnetwork_host_clock_synced" + hostClockSelector + ")", "lt", 1, "warn", "15m"},
+		"host-clock-not-synced": {"HostClockNotSynced", "min by (host) (urnetwork_host_clock_synced" + hostClockSelector + ")", "lt", 1, "warn", "1h"},
 		"host-clock-check-stale": {
 			"HostClockCheckStale",
 			"time() - ( max by (host) (urnetwork_host_clock_check_timestamp_seconds" + hostClockSelector + ")" +
@@ -139,10 +139,45 @@ func TestHostClockAlertsEvaluate(t *testing.T) {
 		},
 		"host-clock-not-synced": {
 			{name: "synchronized", series: map[string]string{synced(edge0): "1x40", synced(edge6): "1x40"}, evalTime: "40m"},
-			{name: "not synchronized for 20 minutes", series: map[string]string{synced(edge0): "1x20 0x20", synced(edge6): "1x40"}, evalTime: "40m", fires: true},
+			{name: "not synchronized for 70 minutes", series: map[string]string{synced(edge0): "1x20 0x70", synced(edge6): "1x90"}, evalTime: "90m", fires: true},
 			{name: "not synchronized for 10 minutes", series: map[string]string{synced(edge0): "1x30 0x10"}, evalTime: "40m"},
 			// timesyncd restarted and synchronized again
 			{name: "12 minutes without, then synchronized", series: map[string]string{synced(edge0): "1x20 0x12 1x8"}, evalTime: "40m"},
+			// 2026-12-21 15:58-16:30Z at the 512 s poll: timesyncd threw away
+			// five replies in a row as spikes, +0.8 to +2.4 ms, so the
+			// collector read the clock unsynchronized for 33 minutes though
+			// every reply put it within 2.4 ms of the server's. At 15
+			// minutes this fired from 16:13Z to 16:30Z.
+			{
+				name: "33 minutes unsynchronized through replies thrown away as spikes",
+				series: map[string]string{
+					synced(edge0): "1x59 0x32 1x28",
+					offset(edge0): "-0.00098x67 0.00082x8 0.00141x8 0.00136x8 0.00172x8 0.00210x8 0.00239x10",
+					synced(edge6): "1x120",
+				},
+				evalTime:  "92m",
+				evalTimes: []string{"76m", "85m", "100m", "120m"},
+			},
+			// no reply for 2 hours: the clock is not being kept, however small
+			// its last measured offset
+			{
+				name: "2 hours unsynchronized",
+				series: map[string]string{
+					synced(edge0): "1x9 0x120",
+					offset(edge0): "-0.00098x129",
+					synced(edge6): "1x129",
+				},
+				evalTime:  "129m",
+				evalTimes: []string{"70m", "100m"},
+				fires:     true,
+			},
+			// under the hour, it waits
+			{
+				name:      "59 minutes unsynchronized",
+				series:    map[string]string{synced(edge0): "1x9 0x120"},
+				evalTime:  "69m",
+				evalTimes: []string{"40m", "60m"},
+			},
 		},
 		"host-clock-check-stale": {
 			{name: "fresh every minute", series: map[string]string{check(edge0): "0+60x40", hostUnameSeries(edge0): "1x40"}, evalTime: "40m"},
