@@ -12,13 +12,23 @@
 # Page when a clock stays more than a second off NTP for 5 minutes. timesyncd
 # slews the clock by each offset it measures, or beyond 0.4 s steps it and
 # measures again within a minute, so an offset that holds means the clock is
-# not being kept. Warn when a clock has not been synchronized for 15 minutes:
-# timesyncd is not running, or has not synchronized it for over an hour,
-# twice its longest poll interval. Warn when a host's check is over 5 minutes
-# old for 5 minutes, or missing while the host ships its other metrics: the
-# collector runs every minute, and without it the other two rules are blind
-# there. A host's series dropping out leaves the first two rules quiet for it,
-# which the third covers.
+# not being kept. Warn when a clock has not been synchronized for an hour:
+# timesyncd is not running, or has not synchronized it for 18 minutes, twice
+# its longest poll interval (512 s, xops files/host-ntp) and a minute. The
+# hour is for timesyncd's spike filter: it throws a reply away when its
+# offset is larger than the shortest round trip among its last eight, so runs
+# of 2-5 thrown-away replies, all within +-2.4 ms of the server, read
+# unsynchronized for 20-35 minutes on 2026-12-20 and 12-21 and fired this rule
+# at 15 minutes. Seven in a row read so for 50 minutes and stay quiet; a clock
+# that hears no reply warns 78 minutes after its last synchronization, as it
+# did at 84 before the 512 s poll. xops host-clock.py (2026-12-21) also reads a
+# clock synced through such replies while each measures it within 50 ms, and
+# HostClockOffset still pages on any clock a second off.
+#
+# Warn when a host's check is over 5 minutes old for 5 minutes, or missing
+# while the host ships its other metrics: the collector runs every minute, and
+# without it the other two rules are blind there. A host's series dropping out
+# leaves the first two rules quiet for it, which the third covers.
 #
 # The rules go live with the next grafana deploy. Apply the xops play to every
 # host first: until a host runs the collector, the third rule reads it as
@@ -100,10 +110,10 @@ groups:
                   type: query
         noDataState: OK
         execErrState: Error
-        for: 15m
+        for: 1h
         labels: {service: host-clock, severity: warn}
         annotations:
-          summary: '{{ $labels.host }}''s clock has not been synchronized for 15 minutes: systemd-timesyncd is not running, or has not synchronized it for over an hour (journalctl -u host-clock.service says which). The clock drifts from the others while it is not. Read timedatectl timesync-status and journalctl -u systemd-timesyncd on the host.'
+          summary: '{{ $labels.host }}''s clock has not been synchronized for an hour: systemd-timesyncd is not running, hears no NTP reply, or throws every reply away (journalctl -u host-clock.service says which). The clock drifts from the others while it is not. Read timedatectl timesync-status and journalctl -u systemd-timesyncd on the host.'
         isPaused: false
 
       # Fluent Bit stamps the textfile with its own scrape time, so only the
