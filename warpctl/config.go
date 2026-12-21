@@ -1399,8 +1399,15 @@ func (self *NginxConfig) addNginxConfig() {
             # both can carry a client address forwarded from elsewhere -- and so
             # is $http_user_agent: the lb writes no client details (owner
             # 2026-12-01: no logs, full stop).
+            # the request line is written without its query ($request carries
+            # it): a query can hold anything a client sent, an OAuth code or an
+            # email among them. $warp_request_path is the path alone (its map
+            # follows map_hash_bucket_size below), and the lb process, which reads
+            # this stream, hashes the path's identifiers and scrubs its addresses
+            # (warp nginx_log_scrub.go; owner 2026-12-08: "logs should not
+            # include unhashed ids").
             log_format noclientaddr '$time_iso8601 $connection $connection_requests '
-                                    '$server_name "$request" $status $body_bytes_sent $request_time '
+                                    '$server_name "$request_method $warp_request_path $server_protocol" $status $body_bytes_sent $request_time '
                                     '$upstream_addr $upstream_status $upstream_response_time';
             access_log /dev/stdout noclientaddr{{.accessLogCondition}};
             # nginx appends ", client: <addr>" to request-scoped error entries
@@ -1459,6 +1466,13 @@ func (self *NginxConfig) addNginxConfig() {
             # any listener. Keep one explicit cache-line-aligned bucket large
             # enough for those generated keys.
             map_hash_bucket_size 128;
+
+            # the access log's request path, without the query (log_format
+            # noclientaddr). A map must follow map_hash_bucket_size, which
+            # nginx refuses after the first map.
+            map $request_uri $warp_request_path {
+                "~^(?<warp_request_path_match>[^?]*)" $warp_request_path_match;
+            }
 
             `, map[string]any{
 				"accessLogCondition": accessLogCondition,
@@ -2490,13 +2504,26 @@ func (self *NginxConfig) addServiceBlocks() {
 							// (v2) or X-PAYMENT (v1), and reads the terms in
 							// PAYMENT-REQUIRED and the receipt in PAYMENT-RESPONSE
 							// (v2) or X-PAYMENT-RESPONSE (v1). None is safelisted.
+							// And the idempotency key of a POST (server
+							// router/idempotency.go): a browser client sends it in
+							// X-UR-Idempotency-Key, or a third party in the IETF
+							// draft's Idempotency-Key, and reads Idempotent-Replayed
+							// on a replayed answer and Retry-After on an answer
+							// that asks it to retry with the same key (409 in
+							// progress, 503 unavailable). The allow list must ship
+							// before any browser client sends a key: a preflight
+							// that does not allow it stops the request in the
+							// browser. And WWW-Authenticate: an mcp 401 names the
+							// protected resource metadata in its challenge
+							// (rfc 9728 5.1), and a browser client reads it there
+							// to find where to authorize; it is not safelisted.
 							if 0 < len(corsOrigins) {
 								self.raw(`
 	                            # see https://enable-cors.org/server_nginx.html
 	                            add_header 'Access-Control-Allow-Origin' $cors_origin always;
 	                            add_header 'Access-Control-Allow-Methods' 'GET, POST, OPTIONS' always;
-	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT' always;
-	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE' always;
+	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT,Idempotency-Key,X-UR-Idempotency-Key' always;
+	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE,Idempotent-Replayed,Retry-After,WWW-Authenticate' always;
 	                            `)
 								// No service is sent credentialed cross-origin requests:
 								// the browser clients send their jwt in Authorization and

@@ -77,18 +77,28 @@ func provisionedAlertRuleByUID(t *testing.T, group provisionedAlertGroup, uid st
 	return provisionedAlertRule{}
 }
 
-// One synthetic history and whether the rule fires at evalTime.
+// One synthetic history and whether the rule fires at evalTime. The series'
+// samples are seriesInterval apart, or the rule's evaluation interval apart
+// when it is empty.
 type promtoolAlertCase struct {
-	name     string
-	series   map[string]string
-	evalTime string
-	fires    bool
+	name           string
+	series         map[string]string
+	evalTime       string
+	fires          bool
+	seriesInterval string
+	// more times the same expectation holds at, in one evaluation of the
+	// history
+	evalTimes []string
+	// when set, the alerts expected instead of the one with firingLabels, by
+	// their labels; empty, none
+	alerts []map[string]string
 }
 
 // Evaluates a rule whose noDataState is OK through promtool, the official
 // evaluator: the query, then its threshold, held for the rule's for. Grafana's
 // empty result and promtool's are both quiet, so the rule translates as is.
-// A case that fires expects one alert with firingLabels, the query's labels.
+// A case that fires expects one alert with firingLabels, the query's labels,
+// unless it names its alerts.
 // Run it with URNETWORK_PROMTOOL naming promtool 3.5.0 (server
 // grafana/promtool.sh prints one); the structure tests run without it.
 func evaluateAlertRuleWithPromtool(t *testing.T, rule provisionedAlertRule, interval string, firingLabels map[string]string, cases []promtoolAlertCase) {
@@ -131,18 +141,33 @@ func evaluateAlertRuleWithPromtool(t *testing.T, rule provisionedAlertRule, inte
 			inputSeries = append(inputSeries, map[string]string{"series": series, "values": values})
 		}
 		expected := []map[string]any{}
-		if testCase.fires {
+		if testCase.alerts != nil {
+			for _, labels := range testCase.alerts {
+				expected = append(expected, map[string]any{"exp_labels": labels})
+			}
+		} else if testCase.fires {
 			expected = append(expected, map[string]any{"exp_labels": firingLabels})
 		}
-		tests = append(tests, map[string]any{
-			"name":         testCase.name,
-			"interval":     interval,
-			"input_series": inputSeries,
-			"alert_rule_test": []map[string]any{{
-				"eval_time":  testCase.evalTime,
+		seriesInterval := interval
+		if testCase.seriesInterval != "" {
+			seriesInterval = testCase.seriesInterval
+		}
+		alertRuleTests := []map[string]any{}
+		for _, evalTime := range append([]string{testCase.evalTime}, testCase.evalTimes...) {
+			if evalTime == "" {
+				continue
+			}
+			alertRuleTests = append(alertRuleTests, map[string]any{
+				"eval_time":  evalTime,
 				"alertname":  rule.Title,
 				"exp_alerts": expected,
-			}},
+			})
+		}
+		tests = append(tests, map[string]any{
+			"name":            testCase.name,
+			"interval":        seriesInterval,
+			"input_series":    inputSeries,
+			"alert_rule_test": alertRuleTests,
 		})
 	}
 	encoded, err := yaml.Marshal(map[string]any{

@@ -1,0 +1,67 @@
+# Mimir recording rules for the heavy panels of the server repo's default
+# dashboards (server grafana/dashboards). The go front writes this file to the
+# ruler's local rule store at container start (writeMimirRecordingRules), so
+# the rules change only with a grafana deploy, like the alert rules.
+#
+# Each rule keeps only the labels its panel selects or groups by, evaluated
+# every minute. A panel that read the raw counter reads the recorded series
+# with the same selector and grouping, and returns the same values (the
+# promtool cases in recording_rules_test.go). The windows are the panels'
+# own:
+#   - rate5m and increase1h: the panel's literal window;
+#   - rate75s: Grafana's $__rate_interval for the panel's 1m minimum interval
+#     and the datasource's 15s scrape setting (max(1m + 15s, 4 x 15s)). The
+#     panel reads avg_over_time(<recorded>[$__interval]), which is the
+#     recorded sample itself at the 1m step.
+#
+# Record names follow level:metric:operation, the level naming the kept labels.
+groups:
+  # server providers.json panels 53, 941, 942 and 945. About 24,000 api series
+  # in, 68 out.
+  - name: dashboards-findproviders2
+    interval: 1m
+    rules:
+      - record: env_force_minimum_rank_mode_result_count:urnetwork_findproviders2_outcomes_total:rate5m
+        expr: sum by (env, force_minimum, rank_mode, result_count) (rate(urnetwork_findproviders2_outcomes_total[5m]))
+      - record: env_rank_mode_ip_protocol:urnetwork_findproviders2_select_requests_total:rate5m
+        expr: sum by (env, rank_mode, ip, protocol) (rate(urnetwork_findproviders2_select_requests_total[5m]))
+      - record: env_rank_mode_overflow_step_ip_protocol:urnetwork_findproviders2_select_answered_total:rate5m
+        expr: sum by (env, rank_mode, overflow_step, ip, protocol) (rate(urnetwork_findproviders2_select_answered_total[5m]))
+      - record: env_lookup_plan_served:urnetwork_findproviders2_quality_lookups_total:rate5m
+        expr: sum by (env, lookup, plan, served) (rate(urnetwork_findproviders2_quality_lookups_total[5m]))
+
+  # server egress-probes.json panel 177. About 14,000 taskworker series in
+  # (instance x country x resolver x outcome), about 1,800 out.
+  - name: dashboards-url-probe-dns
+    interval: 1m
+    rules:
+      - record: env_service_country_resolver_outcome:urnetwork_url_probe_dns_attempts_total:rate75s
+        expr: sum by (env, service, country, resolver, outcome) (rate(urnetwork_url_probe_dns_attempts_total{instance!=""}[75s]))
+
+  # server egress-probes.json panel 178, the trailing hour. Its own group, so
+  # the ring can give the one hour-long read to another ruler.
+  - name: dashboards-url-probe-dns-hourly
+    interval: 1m
+    rules:
+      - record: env_service_country_resolver_outcome:urnetwork_url_probe_dns_attempts_total:increase1h
+        expr: sum by (env, service, country, resolver, outcome) (increase(urnetwork_url_probe_dns_attempts_total{instance!=""}[1h]))
+
+  # server extenders.json panel 65. About 38,000 bucket series in, 360 out.
+  - name: dashboards-extender-activation
+    interval: 1m
+    rules:
+      - record: env_service_le_step:urnetwork_extender_activation_step_seconds_bucket:rate75s
+        expr: sum by (env, service, le, step) (rate(urnetwork_extender_activation_step_seconds_bucket[75s]))
+
+  # server api.json panels 6 and 10. The block and host variables keep those
+  # labels, so these drop only the instance: they save the panel its rate over
+  # four samples a minute, not series.
+  - name: dashboards-http
+    interval: 1m
+    rules:
+      - record: env_service_block_host_route_status:urnetwork_http_requests_total:rate75s
+        expr: sum by (env, service, block, host, route, status) (rate(urnetwork_http_requests_total{instance!=""}[75s]))
+      - record: env_service_block_host_route:urnetwork_http_request_duration_seconds_sum:rate75s
+        expr: sum by (env, service, block, host, route) (rate(urnetwork_http_request_duration_seconds_sum{instance!=""}[75s]))
+      - record: env_service_block_host_route:urnetwork_http_request_duration_seconds_count:rate75s
+        expr: sum by (env, service, block, host, route) (rate(urnetwork_http_request_duration_seconds_count{instance!=""}[75s]))

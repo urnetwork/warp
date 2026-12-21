@@ -24,7 +24,10 @@
 # StLedgerV2CommitWindowAtRisk pages once the newest sync turn finds a window
 # open for 45 minutes with no root. The precompute leaves a build only the
 # last hours of usage, minutes of reading, so a build still running then is
-# struggling, with about three hours of the window left. StLedgerV2EpochStepTimedOut
+# struggling, with the rest of the window left: the epoch's policy sets it,
+# 1,200 blocks (about 4 h) until the owner Safe widens it from a later epoch,
+# up to 14,400 (two days), and the close series reads it from the chain, so
+# the page comes 45 minutes in whatever the window. StLedgerV2EpochStepTimedOut
 # pages on the first epoch step attempt cut by its bound in the last 30
 # minutes, and StLedgerV2CommitWindowMissed for an hour after a window closes
 # with no root. StLedgerV2UsagePrecomputeBehind warns while the running epoch's
@@ -80,7 +83,7 @@ groups:
         for: 0s
         labels: {service: sn-settlement-v2, severity: page}
         annotations:
-          summary: 'A settlement v2 commit window has been open {{ $values.A }} s with no root: the epoch build is running long, and the window closes about four hours after it opened. Read the taskworker log ("[st]v2 epoch step", "usage read through its checkpoints", "ran past its"); the build resumes from its usage checkpoints on each attempt.'
+          summary: 'A settlement v2 commit window has been open {{ $values.A }} s with no root: the epoch build is running long, and the window closes at urnetwork_st_ledger_v2_commit_window_close_timestamp_seconds (the epoch''s end plus its policy''s root commit window). Read the taskworker log ("[st]v2 epoch step", "usage read through its checkpoints", "ran past its"); the build resumes from its usage checkpoints on each attempt.'
         isPaused: false
 
       - uid: st-ledger-v2-epoch-step-timed-out

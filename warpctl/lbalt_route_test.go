@@ -1560,8 +1560,9 @@ func TestValidateLbAltRouteTableRefusesWhatConnectRefuses(t *testing.T) {
 }
 
 // The tlds whodis decodes come from the inputs, sorted and without repeats,
-// and a generation whose inputs name none gets the one connect's trusted
-// listener decodes today.
+// and a generation whose inputs name none gets the ones connect's h3dns
+// listener decodes: the legacy ur.xyz. first, which every client decodes and
+// the front names a reply with no query to pair under, then ww.dev.
 func TestLbAltRouteWhodisTlds(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -1571,7 +1572,7 @@ func TestLbAltRouteWhodisTlds(t *testing.T) {
 		{
 			name:       "none named",
 			whodisTlds: nil,
-			want:       []string{lbAltDefaultWhodisTld},
+			want:       []string{"ur.xyz.", "ww.dev."},
 		},
 		{
 			name:       "named out of order and twice",

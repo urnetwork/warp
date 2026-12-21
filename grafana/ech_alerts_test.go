@@ -57,23 +57,58 @@ func echAlertSeries(name string, block string, labels string) string {
 	return series + "}"
 }
 
-// The rejection rule on synthetic counters at 1-minute samples: quiet with
-// only accepted handshakes, a small share of rejections and too few
-// handshakes to judge; firing once rejections hold over a fifth of a busy
-// front's handshakes for 15 minutes, across blocks.
+// The rejection rule on synthetic counters at 1-minute samples, a key
+// advertised on both blocks: quiet with only accepted handshakes, a small
+// share of rejections and too few handshakes to judge; firing once
+// rejections hold over a fifth of a busy front's handshakes for 15 minutes,
+// across blocks.
 func TestEchRejectionsHighEvaluate(t *testing.T) {
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ech.yml")["ech"], "ech-rejections-high")
 	accepted := echAlertSeries("urnetwork_front_ech_handshakes_total", "g1", `transport="tcp",result="accepted"`)
 	rejected := echAlertSeries("urnetwork_front_ech_handshakes_total", "g1", `transport="tcp",result="rejected"`)
 	otherAccepted := echAlertSeries("urnetwork_front_ech_handshakes_total", "g2", `transport="quic",result="accepted"`)
 	otherRejected := echAlertSeries("urnetwork_front_ech_handshakes_total", "g2", `transport="quic",result="rejected"`)
+	advertised := echAlertSeries("urnetwork_front_ech_keys", "g1", `retry="true"`)
+	otherAdvertised := echAlertSeries("urnetwork_front_ech_keys", "g2", `retry="true"`)
 	cases := []promtoolAlertCase{
-		{name: "only accepted", series: map[string]string{accepted: "0+60x120", rejected: "0x120"}, evalTime: "90m"},
-		{name: "a tenth rejected", series: map[string]string{accepted: "0+54x120", rejected: "0+6x120"}, evalTime: "90m"},
-		{name: "half rejected, too few to judge", series: map[string]string{accepted: "0+0.2x120", rejected: "0+0.2x120"}, evalTime: "90m"},
-		{name: "half rejected", series: map[string]string{accepted: "0+30x120", rejected: "0+30x120"}, evalTime: "90m", fires: true},
-		{name: "mostly rejected for only 10 minutes", series: map[string]string{accepted: "0+60x120", rejected: "0x80 0+300x40"}, evalTime: "90m"},
-		{name: "rejected on another block", series: map[string]string{accepted: "0+60x120", rejected: "0x120", otherAccepted: "0+10x120", otherRejected: "0+40x120"}, evalTime: "90m", fires: true},
+		{name: "only accepted", series: map[string]string{accepted: "0+60x120", rejected: "0x120", advertised: "1x120", otherAdvertised: "1x120"}, evalTime: "90m"},
+		{name: "a tenth rejected", series: map[string]string{accepted: "0+54x120", rejected: "0+6x120", advertised: "1x120", otherAdvertised: "1x120"}, evalTime: "90m"},
+		{name: "half rejected, too few to judge", series: map[string]string{accepted: "0+0.2x120", rejected: "0+0.2x120", advertised: "1x120", otherAdvertised: "1x120"}, evalTime: "90m"},
+		{name: "half rejected", series: map[string]string{accepted: "0+30x120", rejected: "0+30x120", advertised: "1x120", otherAdvertised: "1x120"}, evalTime: "90m", fires: true},
+		{name: "mostly rejected for only 10 minutes", series: map[string]string{accepted: "0+60x120", rejected: "0x80 0+300x40", advertised: "1x120", otherAdvertised: "1x120"}, evalTime: "90m"},
+		{name: "rejected on another block", series: map[string]string{accepted: "0+60x120", rejected: "0x120", otherAccepted: "0+10x120", otherRejected: "0+40x120", advertised: "1x120", otherAdvertised: "1x120"}, evalTime: "90m", fires: true},
+		{name: "rejected where the advertised key is missing", series: map[string]string{accepted: "0+60x120", rejected: "0x120", otherAccepted: "0x120", otherRejected: "0+40x120", advertised: "1x120", otherAdvertised: "0x120"}, evalTime: "90m", fires: true},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{"env": "main"}, cases)
+}
+
+// The rejection rule while no front advertises a key: ECH turned off
+// (echctl retire --all) or keys loaded accepted only. Nothing can be accepted
+// then, so every ECH handshake is a rejection: a client still holding a list
+// from an earlier publish offers it, gets the edge's authenticated word that
+// it has no ECH (a rejection with no retry configs), clears the list and
+// dials without ECH. That is the rollback working, once per client, and the
+// rule stays quiet however many there are, a burst of them included; the
+// same rejections fire it once a front advertises a key.
+func TestEchRejectionsHighQuietWhileNoKeyIsAdvertised(t *testing.T) {
+	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ech.yml")["ech"], "ech-rejections-high")
+	if !strings.Contains(rule.Data[0].Model.Expr, `urnetwork_front_ech_keys{retry="true"}`) {
+		t.Errorf("ech-rejections-high does not wait for an advertised key: %s", rule.Data[0].Model.Expr)
+	}
+	rejected := echAlertSeries("urnetwork_front_ech_handshakes_total", "g1", `transport="tcp",result="rejected"`)
+	otherRejected := echAlertSeries("urnetwork_front_ech_handshakes_total", "g2", `transport="tcp",result="rejected"`)
+	advertised := func(block string) string {
+		return echAlertSeries("urnetwork_front_ech_keys", block, `retry="true"`)
+	}
+	acceptedOnly := func(block string) string {
+		return echAlertSeries("urnetwork_front_ech_keys", block, `retry="false"`)
+	}
+	cases := []promtoolAlertCase{
+		{name: "no keys, clients clearing stale lists", series: map[string]string{rejected: "0+30x120", otherRejected: "0+10x120", advertised("g1"): "0x120", advertised("g2"): "0x120", acceptedOnly("g1"): "0x120", acceptedOnly("g2"): "0x120"}, evalTime: "90m"},
+		{name: "no keys, a burst of stale lists on one block", series: map[string]string{rejected: "0x60 25 81x59", advertised("g1"): "0x120", advertised("g2"): "0x120", acceptedOnly("g1"): "0x120", acceptedOnly("g2"): "0x120"}, evalTime: "80m"},
+		{name: "keys accepted only, none advertised", series: map[string]string{rejected: "0+30x120", advertised("g1"): "0x120", advertised("g2"): "0x120", acceptedOnly("g1"): "1x120", acceptedOnly("g2"): "1x120"}, evalTime: "90m"},
+		{name: "a key advertised, the same rejections", series: map[string]string{rejected: "0+30x120", otherRejected: "0+10x120", advertised("g1"): "1x120", advertised("g2"): "1x120"}, evalTime: "90m", fires: true},
+		{name: "a key advertised, the same burst", series: map[string]string{rejected: "0x60 25 81x59", advertised("g1"): "1x120", advertised("g2"): "1x120"}, evalTime: "80m", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{"env": "main"}, cases)
 }

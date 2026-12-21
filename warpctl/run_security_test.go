@@ -49,7 +49,7 @@ func TestContainerIsolationArgsRejectsDockerSocket(t *testing.T) {
 
 // A direct run invocation cannot escape the vault through a scoped filename.
 func TestScopedSecretMountArgsRejectsTraversal(t *testing.T) {
-	if _, err := scopedSecretMountArgs(t.TempDir(), "main", []string{"../pg.yml"}); err == nil {
+	if _, err := scopedSecretMountArgs(t.TempDir(), t.TempDir(), "main", []string{"../pg.yml"}); err == nil {
 		t.Fatal("expected scoped secret traversal to fail")
 	}
 }
@@ -64,7 +64,7 @@ func TestScopedSecretMountArgsRejectsSymlink(t *testing.T) {
 	if err := os.Symlink(filepath.Join(vaultHome, "outside.yml"), filepath.Join(envHome, "grafana.yml")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := scopedSecretMountArgs(vaultHome, "main", []string{"grafana.yml"}); err == nil {
+	if _, err := scopedSecretMountArgs(t.TempDir(), vaultHome, "main", []string{"grafana.yml"}); err == nil {
 		t.Fatal("expected a scoped secret symlink to fail")
 	}
 }
@@ -76,7 +76,7 @@ func TestScopedSecretMountArgsRejectsDuplicate(t *testing.T) {
 	if err := os.WriteFile(secretPath, []byte("secret"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := scopedSecretMountArgs(vaultHome, "main", []string{"grafana.yml", "grafana.yml"}); err == nil {
+	if _, err := scopedSecretMountArgs(t.TempDir(), vaultHome, "main", []string{"grafana.yml", "grafana.yml"}); err == nil {
 		t.Fatal("expected a duplicate scoped secret to fail")
 	}
 }
@@ -92,12 +92,108 @@ func TestScopedSecretMountArgsMountsRegularFileReadOnly(t *testing.T) {
 	if err := os.WriteFile(secretPath, []byte("secret"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	args, err := scopedSecretMountArgs(vaultHome, "main", []string{"grafana.yml"})
+	args, err := scopedSecretMountArgs(t.TempDir(), vaultHome, "main", []string{"grafana.yml"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(args) != 2 || args[0] != "--mount" || !strings.Contains(args[1], "source="+secretPath) || !strings.HasSuffix(args[1], ",readonly") {
 		t.Fatalf("scoped secret args = %v", args)
+	}
+}
+
+// writeTestSecret writes a regular secret file, making its directory.
+func writeTestSecret(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The single mount source of one secret file's args.
+func scopedSecretMountSource(t *testing.T, args []string, secretFile string) string {
+	t.Helper()
+	if len(args) != 2 || args[0] != "--mount" {
+		t.Fatalf("scoped secret args = %v", args)
+	}
+	source, _, ok := strings.Cut(strings.TrimPrefix(args[1], "type=bind,source="), ",")
+	if !ok || !strings.HasSuffix(args[1], ",target=/srv/warp/secrets/"+secretFile+",readonly") {
+		t.Fatalf("scoped secret args = %v", args)
+	}
+	return source
+}
+
+// A file in the scoped vault home is mounted in place of the vault home's
+// copy, so the copy every vault-mounting service sees can be removed.
+func TestScopedSecretMountArgsPrefersTheScopedVaultHome(t *testing.T) {
+	scopedVaultHome, vaultHome := t.TempDir(), t.TempDir()
+	scopedPath := filepath.Join(scopedVaultHome, "verify.yml")
+	writeTestSecret(t, scopedPath)
+	writeTestSecret(t, filepath.Join(vaultHome, "main", "verify.yml"))
+	writeTestSecret(t, filepath.Join(vaultHome, "verify.yml"))
+	args, err := scopedSecretMountArgs(scopedVaultHome, vaultHome, "main", []string{"verify.yml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source := scopedSecretMountSource(t, args, "verify.yml"); source != scopedPath {
+		t.Fatalf("source = %q, want the scoped copy %q", source, scopedPath)
+	}
+}
+
+// Inside the scoped vault home, the env's directory comes first, as in the
+// vault home.
+func TestScopedSecretMountArgsPrefersTheScopedEnvDirectory(t *testing.T) {
+	scopedVaultHome := t.TempDir()
+	envPath := filepath.Join(scopedVaultHome, "main", "client.yml")
+	writeTestSecret(t, envPath)
+	writeTestSecret(t, filepath.Join(scopedVaultHome, "client.yml"))
+	args, err := scopedSecretMountArgs(scopedVaultHome, t.TempDir(), "main", []string{"client.yml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source := scopedSecretMountSource(t, args, "client.yml"); source != envPath {
+		t.Fatalf("source = %q, want the env's scoped copy %q", source, envPath)
+	}
+}
+
+// A file the scoped vault home lacks, or a scoped home that does not exist
+// yet, falls back to the vault home, so units keep starting while a host has
+// no scoped copy.
+func TestScopedSecretMountArgsFallsBackToTheVaultHome(t *testing.T) {
+	scopedVaultHome, vaultHome := t.TempDir(), t.TempDir()
+	writeTestSecret(t, filepath.Join(scopedVaultHome, "client.yml"))
+	vaultPath := filepath.Join(vaultHome, "grafana.yml")
+	writeTestSecret(t, vaultPath)
+	for _, scoped := range []string{scopedVaultHome, filepath.Join(scopedVaultHome, "absent"), ""} {
+		args, err := scopedSecretMountArgs(scoped, vaultHome, "main", []string{"grafana.yml"})
+		if err != nil {
+			t.Fatalf("scoped home %q: %v", scoped, err)
+		}
+		if source := scopedSecretMountSource(t, args, "grafana.yml"); source != vaultPath {
+			t.Fatalf("scoped home %q: source = %q, want the vault copy %q", scoped, source, vaultPath)
+		}
+	}
+}
+
+// A symlink in the scoped vault home is refused, not passed over for the
+// vault home's copy.
+func TestScopedSecretMountArgsRejectsAScopedSymlink(t *testing.T) {
+	scopedVaultHome, vaultHome := t.TempDir(), t.TempDir()
+	writeTestSecret(t, filepath.Join(vaultHome, "verify.yml"))
+	if err := os.Symlink(filepath.Join(vaultHome, "verify.yml"), filepath.Join(scopedVaultHome, "verify.yml")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scopedSecretMountArgs(scopedVaultHome, vaultHome, "main", []string{"verify.yml"}); err == nil {
+		t.Fatal("expected a scoped vault symlink to fail")
+	}
+}
+
+// A file in neither home fails the unit's start rather than mounting nothing.
+func TestScopedSecretMountArgsRejectsAMissingFile(t *testing.T) {
+	if _, err := scopedSecretMountArgs(t.TempDir(), t.TempDir(), "main", []string{"verify.yml"}); err == nil {
+		t.Fatal("expected a missing scoped secret to fail")
 	}
 }
 

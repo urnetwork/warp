@@ -35,6 +35,14 @@ func cloudflareNeverProxied(name string) bool {
 // cloudflare record is one address (or one cname) per record, without
 // weights or health checks: the lb set becomes round robin, and a single
 // family alias becomes the target's addresses of that family.
+//
+// The HTTPS record of a dns ech_names name is owned like the route53 one: a
+// sync writes the one the derivation produces at a name it derives and
+// removes any other HTTPS record there, rewriting one in place when only its
+// value changes. A proxied name never carries one: cloudflare answers its
+// own HTTPS record for a proxied name, with its own ECH configs, and the
+// sync never changes a name's proxy flag, so the name is noted and keeps no
+// HTTPS record until it is set DNS only.
 type cloudflareProvider struct {
 	ctx     context.Context
 	client  *http.Client
@@ -147,17 +155,74 @@ func (self *cloudflareProvider) zoneId(domain string) (string, error) {
 
 // cloudflareRecord is one record, desired or observed.
 type cloudflareRecord struct {
-	Id      string `json:"id,omitempty"`
-	Type    string `json:"type"`
-	Name    string `json:"name"`
+	Id   string `json:"id,omitempty"`
+	Type string `json:"type"`
+	Name string `json:"name"`
+	// an HTTPS record's value in route53NormalizeHttpsValue's spelling
 	Content string `json:"content"`
 	Ttl     int    `json:"ttl"`
 	Proxied bool   `json:"proxied"`
 	Comment string `json:"comment,omitempty"`
+	// an HTTPS record's fields, which the api writes it from
+	Data *cloudflareHttpsData `json:"data,omitempty"`
+}
+
+// The fields of an HTTPS record in the v4 api: the priority, the target
+// ("." for the owner name) and the SvcParams in presentation form.
+type cloudflareHttpsData struct {
+	Priority int    `json:"priority"`
+	Target   string `json:"target"`
+	Value    string `json:"value"`
+}
+
+// The record type of the ECH configs' record (dns ech_names).
+const cloudflareTypeHttps = "HTTPS"
+
+// The HTTPS record that publishes configList at name: the route53 record's
+// value (route53HttpsEchValue), service mode at priority 1 for the owner
+// name with the ech parameter alone.
+func cloudflareHttpsEchRecord(name string, configList string, ttl int, comment string) *cloudflareRecord {
+	return &cloudflareRecord{
+		Type:    cloudflareTypeHttps,
+		Name:    name,
+		Content: route53HttpsEchValue(configList),
+		Ttl:     ttl,
+		Comment: comment,
+		Data:    &cloudflareHttpsData{Priority: 1, Target: ".", Value: fmt.Sprintf(`ech="%s"`, configList)},
+	}
+}
+
+// An observed HTTPS record's value in one spelling, as the desired one is:
+// from its fields when the api gives them, else from its content.
+func cloudflareObservedHttpsValue(record *cloudflareRecord) string {
+	if record.Data != nil && (record.Data.Target != "" || record.Data.Value != "") {
+		return route53NormalizeHttpsValue(strings.TrimSpace(fmt.Sprintf("%d %s %s", record.Data.Priority, record.Data.Target, record.Data.Value)))
+	}
+	return route53NormalizeHttpsValue(record.Content)
 }
 
 func (r *cloudflareRecord) key() string {
+	if r.Type == cloudflareTypeHttps {
+		// the ech list is base64, where case matters
+		return r.Type + "|" + r.Name + "|" + r.Content
+	}
 	return r.Type + "|" + r.Name + "|" + strings.ToLower(r.Content)
+}
+
+// The body that writes the record: an HTTPS record by its fields, which
+// cloudflare never proxies, any other by its content and proxy flag.
+func (r *cloudflareRecord) body() map[string]any {
+	body := map[string]any{"type": r.Type, "name": r.Name, "ttl": r.Ttl}
+	if r.Comment != "" {
+		body["comment"] = r.Comment
+	}
+	if r.Type == cloudflareTypeHttps && r.Data != nil {
+		body["data"] = r.Data
+		return body
+	}
+	body["content"] = r.Content
+	body["proxied"] = r.Proxied
+	return body
 }
 
 func (r *cloudflareRecord) String() string {
@@ -202,17 +267,38 @@ func cloudflareDesired(domain *dnsDomain, input dnsPlanInput) []*cloudflareRecor
 			}
 			addAddresses(name.Name, ipv4s, ipv6s)
 		case dnsAliasTo:
-			if name.HasIpv4 && name.HasIpv6 && !cloudflareNeverProxied(name.Name) {
+			if name.HasIpv4 && name.HasIpv6 && !cloudflareNeverProxied(name.Name) && !name.NeverProxied && name.Ech == "" {
 				records = append(records, &cloudflareRecord{Type: "CNAME", Name: name.Name, Content: name.Target, Ttl: ttl, Comment: comment})
 				continue
 			}
-			// a single family name cannot be a cname, and a never proxied
-			// name must not answer with a proxied target's addresses: carry
-			// the target's addresses of the name's families
+			// a single family name cannot be a cname, a never proxied name
+			// must not answer with a proxied target's addresses, and a name
+			// with an HTTPS record cannot be a cname, which no other record
+			// shares a name with: carry the target's addresses of the
+			// name's families
 			addAddresses(name.Name, name.Ipv4, name.Ipv6)
+		}
+		if name.Ech != "" {
+			records = append(records, cloudflareHttpsEchRecord(name.Name, name.Ech, ttl, comment))
 		}
 	}
 	return records
+}
+
+// The domain with no HTTPS record at the names given: the ech names that are
+// proxied in the zone, rendered as they would be without one.
+func dnsDomainWithoutEch(domain *dnsDomain, names map[string]bool) *dnsDomain {
+	without := *domain
+	without.Names = []*dnsName{}
+	for _, name := range domain.Names {
+		if names[name.Name] {
+			unpublished := *name
+			unpublished.Ech = ""
+			name = &unpublished
+		}
+		without.Names = append(without.Names, name)
+	}
+	return &without
 }
 
 func (self *cloudflareProvider) observed(zoneId string, managed map[string]bool) ([]*cloudflareRecord, error) {
@@ -230,6 +316,8 @@ func (self *cloudflareProvider) observed(zoneId string, managed map[string]bool)
 			record.Name = strings.ToLower(record.Name)
 			switch record.Type {
 			case "A", "AAAA", "CNAME":
+			case cloudflareTypeHttps:
+				record.Content = cloudflareObservedHttpsValue(record)
 			default:
 				continue
 			}
@@ -253,7 +341,17 @@ type cloudflareReconciliation struct {
 }
 
 func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput) (*cloudflareReconciliation, error) {
-	desired := cloudflareDesired(domain, input)
+	// with --names, only the records at those names
+	render := func(domain *dnsDomain) []*cloudflareRecord {
+		desired := []*cloudflareRecord{}
+		for _, record := range cloudflareDesired(domain, input) {
+			if input.selectsName(record.Name) {
+				desired = append(desired, record)
+			}
+		}
+		return desired
+	}
+	desired := render(domain)
 	zoneId, err := self.zoneId(domain.Domain)
 	if err != nil {
 		return nil, err
@@ -266,13 +364,23 @@ func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput)
 	// so a proxied one is found
 	read := maps.Clone(managed)
 	for _, name := range cloudflareNeverProxiedNames {
-		if dnsUnderDomain(name, domain.Domain) {
+		if dnsUnderDomain(name, domain.Domain) && input.selectsName(name) {
 			read[name] = true
 		}
 	}
 	observed, err := self.observed(zoneId, read)
 	if err != nil {
 		return nil, err
+	}
+	// the listed names, and the dns-only names the derivation produces
+	neverProxiedNames := map[string]bool{}
+	for _, name := range domain.Names {
+		if name.NeverProxied {
+			neverProxiedNames[name.Name] = true
+		}
+	}
+	neverProxied := func(name string) bool {
+		return cloudflareNeverProxied(name) || neverProxiedNames[name]
 	}
 	reconciliation := &cloudflareReconciliation{zoneId: zoneId}
 	observedByKey := map[string]*cloudflareRecord{}
@@ -284,35 +392,90 @@ func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput)
 		observedByKey[record.key()] = record
 		if record.Proxied {
 			proxiedNames[record.Type+"|"+record.Name] = true
-			if cloudflareNeverProxied(record.Name) {
+			if neverProxied(record.Name) {
 				domain.Notes = append(domain.Notes, fmt.Sprintf("%s: never proxied, but its %s record is proxied: the sync leaves the name unproxied", record.Name, record.Type))
 			}
 		}
 	}
+	// an ech name that is proxied, and stays so, carries no HTTPS record:
+	// cloudflare answers its own for a proxied name, with its own ECH
+	// configs, and a browser that read ours would offer our config to
+	// cloudflare's edge. It is rendered as it would be without one, so its
+	// address records, a cname among them, keep their proxy flag.
+	proxiedEchNames := map[string]bool{}
+	for _, name := range domain.Names {
+		if name.Ech == "" || !input.selectsName(name.Name) || neverProxied(name.Name) {
+			continue
+		}
+		for _, recordType := range []string{"A", "AAAA", "CNAME"} {
+			if proxiedNames[recordType+"|"+name.Name] {
+				proxiedEchNames[name.Name] = true
+			}
+		}
+		if proxiedEchNames[name.Name] {
+			domain.Notes = append(domain.Notes, fmt.Sprintf("%s: proxied, and cloudflare answers its own HTTPS record for a proxied name: no HTTPS record (dns ech_names); set it DNS only to publish one", name.Name))
+		}
+	}
+	if 0 < len(proxiedEchNames) {
+		desired = render(dnsDomainWithoutEch(domain, proxiedEchNames))
+	}
 	for _, record := range desired {
-		if proxiedNames[record.Type+"|"+record.Name] && !cloudflareNeverProxied(record.Name) {
+		if proxiedNames[record.Type+"|"+record.Name] && !neverProxied(record.Name) {
 			// a proxied record carries the automatic ttl
 			record.Proxied = true
 			record.Ttl = 1
 		}
 	}
+	// every address the zone holds in an address record: a record created
+	// with another publishes it for the first time
+	zoneAddresses := map[string]bool{}
+	for _, record := range observed {
+		if record.Type == "A" || record.Type == "AAAA" {
+			zoneAddresses[dnsCanonicalAddress(record.Content)] = true
+		}
+	}
 	desiredByKey := map[string]bool{}
 	for _, record := range desired {
 		desiredByKey[record.key()] = true
+	}
+	// the HTTPS records at a name that no desired record matches: one is
+	// rewritten in place when the name's desired HTTPS record differs, so the
+	// name is never without one, and the rest are deleted
+	staleHttps := map[string][]*cloudflareRecord{}
+	for _, record := range observed {
+		if record.Type == cloudflareTypeHttps && managed[record.Name] && !desiredByKey[record.key()] {
+			staleHttps[record.Name] = append(staleHttps[record.Name], record)
+		}
+	}
+	rewritten := map[*cloudflareRecord]bool{}
+	for _, record := range desired {
 		existing, ok := observedByKey[record.key()]
+		if !ok && record.Type == cloudflareTypeHttps && 0 < len(staleHttps[record.Name]) {
+			existing = staleHttps[record.Name][0]
+			staleHttps[record.Name] = staleHttps[record.Name][1:]
+			rewritten[existing] = true
+			record.Id = existing.Id
+			reconciliation.updates = append(reconciliation.updates, record)
+			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: cloudflareUpdateText(record, existing)})
+			continue
+		}
 		if !ok {
+			var publishes []string
+			if address := dnsCanonicalAddress(record.Content); (record.Type == "A" || record.Type == "AAAA") && !zoneAddresses[address] {
+				publishes = []string{address}
+			}
 			reconciliation.creates = append(reconciliation.creates, record)
-			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: record.String()})
+			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: record.String(), Publishes: publishes})
 			continue
 		}
 		if existing.Ttl != record.Ttl || existing.Proxied != record.Proxied || existing.Comment != record.Comment {
 			record.Id = existing.Id
 			reconciliation.updates = append(reconciliation.updates, record)
-			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: record.String() + " (was " + existing.String() + ")"})
+			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: cloudflareUpdateText(record, existing)})
 		}
 	}
 	for _, record := range observed {
-		if desiredByKey[record.key()] {
+		if desiredByKey[record.key()] || rewritten[record] {
 			continue
 		}
 		if !managed[record.Name] {
@@ -330,7 +493,7 @@ func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput)
 		reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "-", What: record.String()})
 	}
 	for _, name := range domain.Names {
-		if name.Kind == dnsLbSet {
+		if name.Kind == dnsLbSet && input.selectsName(name.Name) {
 			weighted := false
 			for _, member := range name.Members {
 				if member.Weight != name.Members[0].Weight {
@@ -346,6 +509,16 @@ func (self *cloudflareProvider) reconcile(domain *dnsDomain, input dnsPlanInput)
 		return reconciliation.changes[i].What < reconciliation.changes[j].What
 	})
 	return reconciliation, nil
+}
+
+// The plan line of an update: the record, and the one it replaces with its
+// comment when that changes, which the record lines leave out.
+func cloudflareUpdateText(record *cloudflareRecord, existing *cloudflareRecord) string {
+	was := existing.String()
+	if existing.Comment != record.Comment {
+		was += fmt.Sprintf(", comment %q", existing.Comment)
+	}
+	return record.String() + " (was " + was + ")"
 }
 
 func (self *cloudflareProvider) Plan(domain *dnsDomain, input dnsPlanInput) ([]dnsChange, error) {
@@ -368,13 +541,12 @@ func (self *cloudflareProvider) Apply(domain *dnsDomain, input dnsPlanInput) ([]
 		}
 	}
 	for _, record := range reconciliation.updates {
-		body := &cloudflareRecord{Type: record.Type, Name: record.Name, Content: record.Content, Ttl: record.Ttl, Proxied: record.Proxied, Comment: record.Comment}
-		if _, err := self.call(http.MethodPut, "/zones/"+reconciliation.zoneId+"/dns_records/"+record.Id, nil, body); err != nil {
+		if _, err := self.call(http.MethodPut, "/zones/"+reconciliation.zoneId+"/dns_records/"+record.Id, nil, record.body()); err != nil {
 			return nil, err
 		}
 	}
 	for _, record := range reconciliation.creates {
-		if _, err := self.call(http.MethodPost, "/zones/"+reconciliation.zoneId+"/dns_records", nil, record); err != nil {
+		if _, err := self.call(http.MethodPost, "/zones/"+reconciliation.zoneId+"/dns_records", nil, record.body()); err != nil {
 			return nil, err
 		}
 	}

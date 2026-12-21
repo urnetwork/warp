@@ -228,6 +228,8 @@ A new config version restarts every running service that mounts config, so it ta
 
 This is where you put sensistive files that should never be in a docker repo. These are usually stored in some encrypoted way and set up on the target host in some secure way.
 
+A service with the vault mounted (`mount: vault: yes`, the default) sees the whole vault home. Files that only some services may read go in the host's scoped vault home instead, `$WARP_HOME/vault-scoped` (`WARP_SCOPED_VAULT_HOME`, or `scopedVaultHome` in `warp.json`), which no unit mounts whole. A service gets one of them by listing it in its `secret_files`; each listed file is mounted read-only at `/srv/warp/secrets/<file>`, taken from `<scoped>/<env>/<file>`, `<scoped>/<file>`, `<vault>/<env>/<file>` or `<vault>/<file>`, the first that exists. A symlink at any of them is refused.
+
 
 ## Local routing
 
@@ -577,6 +579,25 @@ health checks. It deletes nothing and skips the cloudflare zones, whose round
 robin sets name no members. A note in each zone counts the changes it held
 back. It publishes a new edge while the zone's other pending changes wait for
 review.
+
+Before a `sync` changes anything, even a health check, it plans every domain.
+When the plan writes an lb address that its zone holds in no A or AAAA record
+yet (a new edge or interface), a preflight first checks every lb host (each
+host with an `lb.interfaces` entry) and refuses the sync unless each one holds
+a `/srv/warp/<env>/vault/services.yml` whose head version lists the address
+among its lb interfaces. The hosts' services read their own copy, not the
+controller's: the taskworker's dns watch takes its lb addresses as the answers
+it expects, and connect places clients on the edges it lists. So deliver the
+vault's `services.yml` to every edge first, then sync. The preflight reads only
+each host's checksum, owner and mode, with an ansible `stat` through
+`<WARP_HOME>/xops/<env>/ansible/inventory.yml`, never the file. It matches the
+checksum to the controller's `services.yml` or to a revision of the vault's
+history (`git cat-file --filters`), whose lb interfaces it reads locally. A
+host it cannot read, one with no file, and one whose file is no vault revision
+refuse too. The refusal names the hosts and prints the single-file delivery
+command for them (`--check` first). A run that publishes no new address, such
+as a weight change or a removal, reads no host. `plan` prints the same
+verdict without failing.
 
 `plan` prints every derived name and the changes each registrar would make;
 `sync` applies them. The primary domain `P` (`domain`) carries the whole

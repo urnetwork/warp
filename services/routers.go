@@ -28,6 +28,10 @@ var publicPortNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 var routerPublicKeyNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 var routerLoginNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]*$`)
 
+// routerPublicKeyOptionPattern is one bare authorized_keys option (restrict,
+// no-pty, no-X11-forwarding): no value, so no quote, which EdgeOS refuses.
+var routerPublicKeyOptionPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*$`)
+
 // RouterId returns the id "nm" of a router named <site>-<n>-<m>, e.g. 58 for
 // <site>-5-8 and 5a for <site>-5-a. The id is hex in the IPv6 hextets; only
 // an all-digit id names a management /24 (RouterLanIpv4).
@@ -268,6 +272,13 @@ func validateRouterCommon(name string, router *RouterConfig) error {
 			}
 			if publicKey == nil || publicKey.Type == "" || publicKey.Key == "" {
 				return fmt.Errorf("router %q login %q public key %q needs a type and a key", name, user, keyName)
+			}
+			if publicKey.Options != "" {
+				for _, option := range strings.Split(publicKey.Options, ",") {
+					if !routerPublicKeyOptionPattern.MatchString(option) {
+						return fmt.Errorf("router %q login %q public key %q options %q must be bare authorized_keys options separated by commas; EdgeOS refuses quotes, so no option can carry a value", name, user, keyName, publicKey.Options)
+					}
+				}
 			}
 		}
 	}

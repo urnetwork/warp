@@ -15,7 +15,7 @@ import (
 func TestSessionAuthRulesShape(t *testing.T) {
 	groups := loadProvisionedAlertGroups(t, "alerting/session-auth.yml")
 	group, ok := groups["session-auth"]
-	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" || len(group.Rules) != 3 {
+	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" || len(group.Rules) != 5 {
 		t.Fatalf("session-auth group = %+v", group)
 	}
 	for _, want := range []struct {
@@ -124,5 +124,69 @@ func TestSessionMintsUntaggedEvaluate(t *testing.T) {
 		{name: "2% of mints, but measured against inventory reads too", series: map[string]string{mints: counter(380, 15, 380), inventory: counter(100000, 15, 100000), untagged: counter(0, 5, 7.6)}, evalTime: "30m", fires: true},
 		{name: "every mint untagged below the floor of 0.1 a second", series: map[string]string{mints: counter(0.05, 15, 0.05), untagged: counter(0.05, 15, 0.05)}, evalTime: "30m"},
 		{name: "a 3-minute fallback", series: map[string]string{mints: counter(380, 15, 380), untagged: "0x22 3420x7"}, evalTime: "30m"},
+	})
+}
+
+// Owner 2026-12-15, "Merge B with 15 min" (server
+// session/revocation_unchecked_cap.go): once a credential's revocation checks
+// in a process have gone unanswered for fifteen minutes, each further
+// unanswered check answers 503 and counts in
+// urnetwork_session_check_unavailable_capped_total. SessionChecksCapped names
+// the service and host: a Redis master down that long, or one host's Redis
+// pool starved that long.
+func TestSessionChecksCappedShape(t *testing.T) {
+	groups := loadProvisionedAlertGroups(t, "alerting/session-auth.yml")
+	rule := provisionedAlertRuleByUID(t, groups["session-auth"], "session-checks-capped")
+	if rule.Title != "SessionChecksCapped" || rule.Labels["severity"] != "warn" || rule.For != "10m" {
+		t.Errorf("title, severity and for = %s %s %s", rule.Title, rule.Labels["severity"], rule.For)
+	}
+	// absent counters (before the emitting code runs) are not an outage
+	if rule.NoDataState != "OK" || rule.ExecErrState != "Error" {
+		t.Errorf("noDataState/execErrState = %s/%s", rule.NoDataState, rule.ExecErrState)
+	}
+	if len(rule.Data) != 2 || rule.Data[0].DatasourceUID != "warp-mimir" || len(rule.Data[1].Model.Conditions) != 1 {
+		t.Fatal("wants a mimir query and one threshold")
+	}
+	evaluator := rule.Data[1].Model.Conditions[0].Evaluator
+	if evaluator.Type != "gt" || len(evaluator.Params) != 1 || evaluator.Params[0] != 0.05 {
+		t.Errorf("threshold = %s %v, want gt 0.05", evaluator.Type, evaluator.Params)
+	}
+	expr := strings.TrimSpace(rule.Data[0].Model.Expr)
+	if expr != "sum by (env, service, host) (rate(urnetwork_session_check_unavailable_capped_total[5m]))" {
+		t.Errorf("expr = %s", expr)
+	}
+	summary := rule.Annotations["summary"]
+	for _, word := range []string{"{{ $labels.service }}", "{{ $labels.host }}", "{{ $values.A }}", "15 minutes", "RedisNodeDown", "AppRedisPoolTimeouts"} {
+		if !strings.Contains(summary, word) {
+			t.Errorf("the summary does not say %q: %s", word, summary)
+		}
+	}
+}
+
+// One host's connect at 1-minute samples, read at 30 minutes: capped 503s held
+// for 10 minutes over 0.05 a second fire for that host alone; a short burst, a
+// trickle and another host's quiet process do not.
+func TestSessionChecksCappedEvaluate(t *testing.T) {
+	groups := loadProvisionedAlertGroups(t, "alerting/session-auth.yml")
+	counter := func(perSecond float64, fromMinute int, thenPerSecond float64) string {
+		before := fmt.Sprintf("0+%gx%d", perSecond*60, fromMinute)
+		after := fmt.Sprintf("%g+%gx%d", perSecond*60*float64(fromMinute)+thenPerSecond*60, thenPerSecond*60, 30-fromMinute-1)
+		return before + " " + after
+	}
+	capped := func(host string, instance string) string {
+		return `urnetwork_session_check_unavailable_capped_total{env="main",service="connect",block="g1",host="` + host + `",instance="` + instance + `",path="lease",credential="client"}`
+	}
+	starved := capped("h1", "i1")
+	starvedToo := capped("h1", "i2")
+	quiet := capped("h2", "i3")
+	firing := map[string]string{"env": "main", "service": "connect", "host": "h1"}
+
+	evaluateAlertRuleWithPromtool(t, provisionedAlertRuleByUID(t, groups["session-auth"], "session-checks-capped"), "1m", firing, []promtoolAlertCase{
+		{name: "one host's pool starved past the cap since minute 5", series: map[string]string{starved: counter(0, 5, 2), quiet: counter(0, 15, 0)}, evalTime: "30m", fires: true},
+		{name: "two processes of one host, each under the floor, together over it", series: map[string]string{starved: counter(0, 5, 0.03), starvedToo: counter(0, 5, 0.03)}, evalTime: "30m", fires: true},
+		{name: "capped for 7 minutes only", series: map[string]string{starved: counter(0, 23, 2)}, evalTime: "30m"},
+		{name: "a burst of 360 in one minute", series: map[string]string{starved: "0x22 360x7"}, evalTime: "30m"},
+		{name: "a trickle of 0.02 a second", series: map[string]string{starved: counter(0.02, 15, 0.02)}, evalTime: "30m"},
+		{name: "no capped checks", series: map[string]string{starved: counter(0, 15, 0), quiet: counter(0, 15, 0)}, evalTime: "30m"},
 	})
 }

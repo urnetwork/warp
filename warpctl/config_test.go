@@ -46,6 +46,7 @@ func setTestWarpHome(t *testing.T, home string) {
 	t.Setenv("WARP_HOME", home)
 	t.Setenv("WARP_VERSION_HOME", home)
 	t.Setenv("WARP_VAULT_HOME", "")
+	t.Setenv("WARP_SCOPED_VAULT_HOME", "")
 	t.Setenv("WARP_CONFIG_HOME", "")
 	t.Setenv("WARP_SITE_HOME", "")
 }
@@ -54,6 +55,7 @@ func setTestWarpHome(t *testing.T, home string) {
 func TestSetTestWarpHomeIsolatesInheritedPaths(t *testing.T) {
 	inheritedHome := t.TempDir()
 	t.Setenv("WARP_VAULT_HOME", filepath.Join(inheritedHome, "vault"))
+	t.Setenv("WARP_SCOPED_VAULT_HOME", filepath.Join(inheritedHome, "vault-scoped"))
 	t.Setenv("WARP_CONFIG_HOME", filepath.Join(inheritedHome, "config"))
 	t.Setenv("WARP_SITE_HOME", filepath.Join(inheritedHome, "site"))
 	home := t.TempDir()
@@ -62,9 +64,10 @@ func TestSetTestWarpHomeIsolatesInheritedPaths(t *testing.T) {
 
 	settings := getWarpState().warpSettings
 	for name, got := range map[string]string{
-		"vault":  settings.RequireVaultHome(),
-		"config": settings.RequireConfigHome(),
-		"site":   settings.RequireSiteHome(),
+		"vault":        settings.RequireVaultHome(),
+		"vault-scoped": settings.RequireScopedVaultHome(),
+		"config":       settings.RequireConfigHome(),
+		"site":         settings.RequireSiteHome(),
 	} {
 		if want := filepath.Join(home, name); got != want {
 			t.Errorf("%s home = %q, want %q", name, got, want)
@@ -385,6 +388,99 @@ func TestNginxConfigCorsCarriesX402Headers(t *testing.T) {
 		if count == 0 {
 			t.Fatalf("generated config has no %s directive", directive.prefix)
 		}
+	}
+}
+
+// A browser client of an API POST that deduplicates (server
+// router/idempotency.go) sends the operation's key in X-UR-Idempotency-Key,
+// or in the IETF draft's Idempotency-Key, reads Idempotent-Replayed on a
+// replayed answer, and reads Retry-After on the 409 or 503 that asks it to
+// retry with the same key. None of these is CORS-safelisted, so every
+// generated CORS block must allow both request headers and expose both
+// response headers: without the allow list the browser refuses the keyed POST
+// at its preflight, and the request never leaves. Before this change the
+// lists named none of them.
+func TestNginxConfigCorsCarriesIdempotencyHeaders(t *testing.T) {
+	servicesYaml, err := testServicesFS.ReadFile("testdata/services.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env, _ := setupTestVaultWithTLS(t, servicesYaml)
+	nginxConfig, err := NewNginxConfig(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, directive := range []struct {
+		prefix   string
+		required []string
+	}{
+		{"add_header 'Access-Control-Allow-Headers' '", []string{"Idempotency-Key", "X-UR-Idempotency-Key"}},
+		{"add_header 'Access-Control-Expose-Headers' '", []string{"Idempotent-Replayed", "Retry-After"}},
+	} {
+		count := 0
+		for blockName, config := range nginxConfig.Generate() {
+			for _, line := range strings.Split(config, "\n") {
+				i := strings.Index(line, directive.prefix)
+				if i < 0 {
+					continue
+				}
+				count += 1
+				headers := line[i+len(directive.prefix):]
+				headers = headers[:strings.Index(headers, "'")]
+				for _, required := range directive.required {
+					if !slices.Contains(strings.Split(headers, ","), required) {
+						t.Errorf("block %s: %s%s' does not name %s", blockName, directive.prefix, headers, required)
+					}
+				}
+			}
+		}
+		if count == 0 {
+			t.Fatalf("generated config has no %s directive", directive.prefix)
+		}
+	}
+}
+
+// An mcp 401 names where to authorize in WWW-Authenticate (rfc 9728 5.1), and
+// a browser client of an allowed origin reads the challenge to start the flow.
+// WWW-Authenticate is not CORS-safelisted, so a browser hid it from the client
+// until every generated CORS block exposed it: the client saw the 401 and
+// nothing to act on. Before this change the expose list did not name it.
+func TestNginxConfigCorsExposesWwwAuthenticate(t *testing.T) {
+	servicesYaml, err := testServicesFS.ReadFile("testdata/services.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env, _ := setupTestVaultWithTLS(t, servicesYaml)
+	nginxConfig, err := NewNginxConfig(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exposeHeadersDirective := "add_header 'Access-Control-Expose-Headers' '"
+	exposeHeadersCount := 0
+	for blockName, config := range nginxConfig.Generate() {
+		for _, line := range strings.Split(config, "\n") {
+			i := strings.Index(line, exposeHeadersDirective)
+			if i < 0 {
+				continue
+			}
+			exposeHeadersCount += 1
+			headers := line[i+len(exposeHeadersDirective):]
+			headers = headers[:strings.Index(headers, "'")]
+			if !slices.Contains(strings.Split(headers, ","), "WWW-Authenticate") {
+				t.Errorf("block %s exposes CORS headers %q without WWW-Authenticate", blockName, headers)
+			}
+			// the directive applies to every status, the 401 included
+			if !strings.HasSuffix(strings.TrimSpace(line), "' always;") {
+				t.Errorf("block %s: %q is not sent on every status", blockName, strings.TrimSpace(line))
+			}
+		}
+	}
+	if exposeHeadersCount == 0 {
+		t.Fatal("generated config has no CORS expose-headers directive")
 	}
 }
 
@@ -890,7 +986,9 @@ func nginxConfigValidationBinary(t *testing.T) string {
 
 // Rewrites a generated lb config to load outside the lb image: certificates
 // from the test vault, local mime types and upstreams, and none of what needs
-// root, the image's files or the network.
+// root, the image's files or the network. Its listens stay on the production
+// ports, some of which only root may bind on Linux: checkNginxConfig and
+// loopbackNginxListens move them.
 func localNginxConfig(config string, vaultDir string) string {
 	config = strings.ReplaceAll(config, "/srv/warp/vault/", vaultDir+"/")
 
@@ -954,20 +1052,8 @@ func TestNginxConfigValidation(t *testing.T) {
 
 	for block, config := range blockConfigs {
 		config = localNginxConfig(config, vaultDir)
-
-		tmpDir := t.TempDir()
-		confPath := filepath.Join(tmpDir, "nginx.conf")
-		err := os.WriteFile(confPath, []byte(config), 0644)
-		assert.Equal(t, err, nil)
-
-		for _, dir := range []string{"logs", "run"} {
-			os.MkdirAll(filepath.Join(tmpDir, dir), 0755)
-		}
-
-		cmd := exec.Command(nginxBinary, "-t", "-c", confPath, "-p", tmpDir, "-e", filepath.Join(tmpDir, "error.log"))
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Errorf("nginx config validation failed for block %s:\n%s\n\nConfig written to: %s", block, string(output), confPath)
+		if output, confPath, err := checkNginxConfig(t, nginxBinary, config); err != nil {
+			t.Errorf("nginx config validation failed for block %s:\n%s\n\nConfig written to: %s", block, output, confPath)
 		}
 	}
 }

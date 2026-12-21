@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/urnetwork/warp"
+	"github.com/urnetwork/warp/nginxlog"
 )
 
 // this value is set via the linker, e.g.
@@ -21,7 +22,7 @@ func main() {
 	configPath := fmt.Sprintf("/srv/warp/nginx.conf/%s.conf", block)
 	convertedConfigPath := fmt.Sprintf("/srv/warp/nginx.conf/%s_host.conf", block)
 
-	err, exitCode := warp.NginxWithDefaults(configPath, convertedConfigPath)
+	err, exitCode := warp.NginxWithDefaults(configPath, convertedConfigPath, nginxlog.New)
 	if err != nil {
 		panic(err)
 	}

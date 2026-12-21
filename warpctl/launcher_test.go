@@ -116,13 +116,41 @@ func runLocalLauncher(
 }
 
 // Prevents a checkout from turning the tracked launcher into a non-runnable file.
+// The repository ships it executable: git records it as 100755, and a checkout
+// makes that executable for the file's owner, and for group and other only as
+// far as the checkout's umask allows (a private umask, 077, checks it out
+// 0700). So the working file must be executable for its owner, which running
+// ./warpctl/run.sh needs, and where the source is a git work tree, git must
+// record it as 100755.
 func TestLocalLauncherIsExecutable(t *testing.T) {
 	info, err := os.Stat("run.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm()&0o111 != 0o111 {
-		t.Fatalf("run.sh mode = %04o, want executable for user, group, and other", info.Mode().Perm())
+	if info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("run.sh mode = %04o, want executable for its owner", info.Mode().Perm())
+	}
+
+	// a source tree without git, such as an archive, has only the working file
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Logf("no git to read the recorded mode of run.sh: %v", err)
+		return
+	}
+	output, err := exec.Command("git", "rev-parse", "--is-inside-work-tree").Output()
+	if err != nil || strings.TrimSpace(string(output)) != "true" {
+		t.Logf("not in a git work tree, so run.sh has no recorded mode: %v", err)
+		return
+	}
+	output, err = exec.Command("git", "ls-files", "--stage", "--", "run.sh").Output()
+	if err != nil {
+		t.Fatalf("read the recorded mode of run.sh: %v", err)
+	}
+	fields := strings.Fields(string(output))
+	if len(fields) == 0 {
+		t.Fatal("git does not track run.sh")
+	}
+	if fields[0] != "100755" {
+		t.Fatalf("git records run.sh as %s, want 100755", fields[0])
 	}
 }
 

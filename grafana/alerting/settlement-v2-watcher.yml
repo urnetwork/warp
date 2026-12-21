@@ -89,3 +89,48 @@ groups:
         annotations:
           summary: "Planetoid has completed no successful settlement v2 watcher run for over three hours, or its success timestamp is missing."
         isPaused: false
+
+      # The incident 2026-11-05 chain alarms on Planetoid scan the governance
+      # timelock after each watcher run. A call it schedules runs 72 h later,
+      # and those hours are the time to cancel it, so each one pages by name
+      # (xops SN-MAINNET-SETTLEMENT-V2-WATCHER.md, "Chain alarms"). The gauge
+      # holds while the alarm is pending and falls to 0 once an operator
+      # removes it. Missing data is quiet: the age rules above report a
+      # stopped watcher, and a recorder older than the gauge.
+      - uid: sn-settlement-v2-timelock-call-scheduled
+        title: SettlementV2TimelockCallScheduled
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max(sn_settlement_v2_chain_alarm_timelock_calls_scheduled{env="main",host="planetoid",job="node"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement-v2-watcher, severity: page}
+        annotations:
+          summary: "The governance timelock scheduled a call, which anyone can execute 72 h after its block. Read the pending chain alarm on Planetoid and check the call against a reviewed change; if it is not one, cancel it from the governance Safe before it is ready."
+        isPaused: false

@@ -42,7 +42,7 @@ const warpPortsLast = 20000
 func TestGrafanaAlertmanagersClusterAcrossTheRingHosts(t *testing.T) {
 	hostSettings, ringHosts := alertmanagerTestHostSettings()
 	section := renderUnifiedAlertingSection("test", "192.0.2.11", 6496, hostSettings, ringHosts)
-	ini := parseIni(t, renderGrafanaIni(testGrafanaHttpPort, "test-grafana.example", "[database]\ntype = sqlite3", "", section, "password", ""))
+	ini := parseIni(t, renderGrafanaIni(testGrafanaHttpPort, "test-grafana.example", "[database]\ntype = sqlite3", "", section, "password", "", ""))
 
 	alerting := ini["unified_alerting"]
 	wantPeers := "192.0.2.10:6495,192.0.2.11:6495,192.0.2.12:6495"
@@ -81,7 +81,7 @@ func TestAlertmanagerGossipListenerIsNeverAWarpPort(t *testing.T) {
 	}
 	for _, listenPort := range alertmanagerGossipListenPorts {
 		section := renderUnifiedAlertingSection("test", "192.0.2.11", listenPort, hostSettings, ringHosts)
-		ini := parseIni(t, renderGrafanaIni(testGrafanaHttpPort, "test-grafana.example", "[database]\ntype = sqlite3", "", section, "password", ""))
+		ini := parseIni(t, renderGrafanaIni(testGrafanaHttpPort, "test-grafana.example", "[database]\ntype = sqlite3", "", section, "password", "", ""))
 		haListenAddress := ini["unified_alerting"]["ha_listen_address"]
 
 		listenHost, listenPortValue, err := net.SplitHostPort(haListenAddress)
@@ -112,7 +112,7 @@ func TestAlertmanagerGossipListenerIsNeverAWarpPort(t *testing.T) {
 
 // The front, not grafana, is the http server's only intended caller.
 func TestGrafanaHttpServerBindsLoopback(t *testing.T) {
-	ini := parseIni(t, renderGrafanaIni(testGrafanaHttpPort, "test-grafana.example", "[database]\ntype = sqlite3", "", "", "password", ""))
+	ini := parseIni(t, renderGrafanaIni(testGrafanaHttpPort, "test-grafana.example", "[database]\ntype = sqlite3", "", "", "password", "", ""))
 	if httpAddr := ini["server"]["http_addr"]; httpAddr != childListenAddress {
 		t.Errorf("http_addr = %q, want loopback", httpAddr)
 	}
@@ -205,7 +205,7 @@ func TestPickAlertmanagerGossipListenPortFailsWhenNoneIsFree(t *testing.T) {
 func TestAlertmanagerClusterBracketsIpv6RouteAddresses(t *testing.T) {
 	hostSettings := &HostSettings{Routes: map[string]string{"edge-a": "2001:db8::10", "edge-b": "2001:db8::11"}}
 	section := renderUnifiedAlertingSection("test", "2001:db8::11", 6496, hostSettings, []string{"edge-a", "edge-b"})
-	ini := parseIni(t, renderGrafanaIni(testGrafanaHttpPort, "test-grafana.example", "[database]\ntype = sqlite3", "", section, "password", ""))
+	ini := parseIni(t, renderGrafanaIni(testGrafanaHttpPort, "test-grafana.example", "[database]\ntype = sqlite3", "", section, "password", "", ""))
 
 	for key, want := range map[string]string{
 		"ha_listen_address":    "[2001:db8::11]:6496",

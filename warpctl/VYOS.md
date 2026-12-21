@@ -133,7 +133,7 @@ Common to every class:
 | `management_ipv4` | the address on the management vpn that `run-routers.sh` and planetoid use | IPv4, unique; required unless planned |
 | `unms` | the UISP connection string, or `pending` for a router not attached yet | required |
 | `edgeos_release`, `edgeos_config_version` | the `config.boot` footer markers | required |
-| `login` | `system login user` entries: `encrypted_password`, `level` (`admin` default, or `operator`), `public_keys` (name to `type`+`key`) | at least one admin, and an admin with a public key, because ssh password authentication is off |
+| `login` | `system login user` entries: `encrypted_password`, `level` (`admin` default, or `operator`), `public_keys` (name to `type`+`key`, and optional `options`: bare authorized_keys options such as `restrict`, comma separated) | at least one admin, and an admin with a public key, because ssh password authentication is off. EdgeOS refuses a quote in any value, so `options` can't carry `command="..."` or `from="..."`, and an `operator` login has no shell (nologin) and can't `show configuration`: a key that only reads the configuration is an admin key with `restrict` |
 | `name_servers` | resolvers (default `1.1.1.1`, `9.9.9.9`, `2606:4700:4700::1111`); the IPv6 ones are also advertised to hosts | parse as addresses |
 | `management_vpn_config_file` | the openvpn profile of `vtun1` (default `/config/by-pre.ovpn`) | |
 | `conntrack_table_size`, `conntrack_hash_size` | `system conntrack`; unset keeps the platform default | 0..50000000, hash ≤ table |
@@ -338,7 +338,7 @@ system {
     crash-handler { send-crash-report false }
     gateway-address <ipv4 gateway>
     host-name <router>
-    login { user <name> { authentication { encrypted-password <hash>; public-keys <key name> { key, type } } level admin|operator } }
+    login { user <name> { authentication { encrypted-password <hash>; public-keys <key name> { key, options, type } } level admin|operator } }
     name-server <each resolver>
     ntp { server 0..3.ubnt.pool.ntp.org }
     offload { ipv4 { forwarding enable|disable } ipv6 { forwarding enable|disable } }

@@ -493,6 +493,28 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 	if err != nil {
 		return nil, err
 	}
+	// every address the zone holds in an address record, stale ones too: an
+	// upsert that writes another publishes it for the first time
+	zoneAddresses := map[string]bool{}
+	for _, rrset := range observedAndStale {
+		if rrset.AliasTarget == "" && (rrset.Type == "A" || rrset.Type == "AAAA") {
+			for _, value := range rrset.Values {
+				zoneAddresses[dnsCanonicalAddress(value)] = true
+			}
+		}
+	}
+	publishes := func(rrset *route53Rrset) []string {
+		if rrset.AliasTarget != "" || (rrset.Type != "A" && rrset.Type != "AAAA") {
+			return nil
+		}
+		addresses := []string{}
+		for _, value := range rrset.Values {
+			if address := dnsCanonicalAddress(value); !zoneAddresses[address] {
+				addresses = append(addresses, address)
+			}
+		}
+		return addresses
+	}
 	observed := []*route53Rrset{}
 	for _, rrset := range observedAndStale {
 		if stale(rrset.Name) {
@@ -530,6 +552,46 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		if check.Reusable {
 			existingChecks[check.Config.key()] = check
 		}
+	}
+	// with --skip-host, the host's addresses, from the sets the derivation
+	// names for it: a set that holds one of them, or references a health
+	// check of one (a legacy member named for its router, whose alias
+	// carries no address), is the host's too, and so is the check
+	skippedAddresses := map[string]bool{}
+	if input.SkipHost != "" {
+		for _, rrset := range desired {
+			if !dnsHostNamesRoute53(input.SkipHost, rrset) {
+				continue
+			}
+			if rrset.AliasTarget == "" && (rrset.Type == "A" || rrset.Type == "AAAA") {
+				for _, value := range rrset.Values {
+					skippedAddresses[value] = true
+				}
+			}
+			if rrset.HealthCheck != nil {
+				skippedAddresses[rrset.HealthCheck.Address] = true
+			}
+		}
+	}
+	checkAddresses := map[string]string{}
+	for _, check := range checks {
+		checkAddresses[check.Id] = check.Config.Address
+	}
+	skips := func(rrset *route53Rrset) bool {
+		if input.SkipHost == "" {
+			return false
+		}
+		if dnsHostNamesRoute53(input.SkipHost, rrset) {
+			return true
+		}
+		if rrset.AliasTarget == "" && (rrset.Type == "A" || rrset.Type == "AAAA") {
+			for _, value := range rrset.Values {
+				if skippedAddresses[value] {
+					return true
+				}
+			}
+		}
+		return rrset.HealthCheckId != "" && skippedAddresses[checkAddresses[rrset.HealthCheckId]]
 	}
 
 	// with --country, the country's answer: the A sets at the names it
@@ -604,7 +666,7 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		if input.OnlyCountry != "" {
 			return rrset.Type == "A" && countryNames[rrset.Name]
 		}
-		return input.selectsRoute53(rrset)
+		return input.selectsRoute53(rrset) && !skips(rrset)
 	}
 
 	reconciliation := &route53Reconciliation{zoneId: zoneId, reuseChecks: map[string]string{}}
@@ -660,9 +722,9 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 		}
 		reconciliation.upserts = append(reconciliation.upserts, rrset)
 		if ok {
-			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: rrset.String() + " (was " + existing.String() + ")"})
+			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "~", What: rrset.String() + " (was " + existing.String() + ")", Publishes: publishes(rrset)})
 		} else {
-			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: rrset.String()})
+			reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "+", What: rrset.String(), Publishes: publishes(rrset)})
 		}
 		if splitNames[rrset.Name] {
 			if ok {
@@ -693,6 +755,10 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 			held++
 			continue
 		}
+		if skips(rrset) {
+			held++
+			continue
+		}
 		reconciliation.deletes = append(reconciliation.deletes, rrset)
 		reconciliation.changes = append(reconciliation.changes, dnsChange{Op: "-", What: rrset.String()})
 		if splitNames[rrset.Name] {
@@ -711,7 +777,9 @@ func (self *route53Provider) reconcile(domain *dnsDomain, input dnsPlanInput) (*
 	}
 	for _, check := range checks {
 		if check.Ours && !(check.Reusable && neededChecks[check.Config.key()]) {
-			if input.scope() != "" {
+			// --host and --country delete no check; --skip-host keeps the
+			// host's own
+			if input.OnlyHost != "" || input.OnlyCountry != "" || skippedAddresses[check.Config.Address] {
 				held++
 				continue
 			}

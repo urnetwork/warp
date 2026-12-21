@@ -1,0 +1,412 @@
+# modern provider evidence rules: every find-providers2 lookup answers only
+# modern providers since 2026-12-09, for every client (server FP2-MODERN.md,
+# d2665177b), and every location list lists only modern supply since
+# 2026-12-10. So when the evidence a provider is modern by stops being
+# written, lookups lose their providers. file provisioned into grafana unified
+# alerting (written to <runDir>/provisioning/alerting by main.go at container
+# start).
+#
+# the writer is the url probe: it measures each provider's post-quantum again
+# about every 4 hours (server model ProviderUrlProbePostQuantumSettings
+# .RefreshAge), and the url ingest records each conclusive turn in
+# provider_modern_evidence. the capability probe that wrote it before, with
+# its 72-hour refresh, was retired (server capprobe/README.md). a provider is
+# modern while both hold:
+#   - its newest post-quantum outcome in the last 8 hours is positive, while
+#     the export's post-quantum marker is set, as the export logs it in main
+#     (12-10). the marker stays set while post-quantum outcomes keep being
+#     stored, so turns that keep coming back unmeasured or negative empty
+#     every lookup within about 8 hours: ModernShareDropped and
+#     ModernShareCollapsed;
+#   - its evidence is younger than 7 days. once no post-quantum outcome has
+#     been stored for 30 minutes the next export clears the marker, and the
+#     evidence alone decides, so a stopped probe empties every lookup about 7
+#     days later.
+# ModernEvidencePositivesDropped warns within about an hour of the
+# positives falling under a fifth of their usual rate, ModernEvidenceStalled
+# holds a stop past one 4-hour refresh period, ModernEvidenceAging warns
+# when under 0.8 of the evidence is younger than a day, and
+# ModernEvidenceAgingCritical pages at half, about a day into a stop and six
+# days ahead of the 7-day limit. ModernShareDropped, ModernShareCollapsed and
+# FreshEvidenceDropped watch the supply itself.
+#
+# every rule reads series the taskworker already exports: the url probe's
+# urnetwork_url_probe_e2e_outcomes_total{pq} (server taskworker/work
+# provider_url_probe_post_quantum.go), and the stats gauges of controller
+# stats_collector.go and stats_provider_capabilities.go, which every
+# taskworker publishes alike, so they take the largest copy (max), never the
+# sum. the url probe runs in main alone, so each rule names env main: another
+# env's taskworkers would read as stalled. each threshold names the Mimir
+# levels it was calibrated on: 2026-11-14 to 2026-12-10 in 10-minute steps.
+# modern_evidence_alerts_test.go replays their shapes.
+#
+# the group evaluates every 5 minutes, as egress-probe.yml's do: every rule
+# reads a window of an hour or more or holds for 10 minutes or more. a
+# missing series is not these rules' to report (noDataState OK): with no
+# taskworker exporting, other rules see the outage.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: modern-evidence
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # the rate of the url probe's positive post-quantum outcomes over the
+      # last hour against its median over the day before the last hour: about
+      # 3.6 a second on 12-10 (322k a day), 2.5 to 7 since 11-14. under a fifth
+      # of the median only in the outages: 11-29 12:40-13:50Z (the network
+      # stall) and 17:00-18:20Z, 12-02 07:00-11:20Z and 12:30-14:10Z (the
+      # probe measured no post-quantum while its turns ran), and 20-minute
+      # spells on 12-02 18:30Z (the dns break) and 23:20Z (the lan outage).
+      # an hour's mean falls under a fifth about 45 minutes after a stop, so
+      # a stop warns about an hour in. after half a day at zero the median is
+      # zero and the rule resolves: ModernEvidenceStalled holds the stop.
+      - uid: modern-evidence-positives-dropped
+        title: ModernEvidencePositivesDropped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (rate(urnetwork_url_probe_e2e_outcomes_total{job="taskworker",env="main",pq="positive"}[1h]))
+                / quantile_over_time(0.5, (sum by (env) (rate(urnetwork_url_probe_e2e_outcomes_total{job="taskworker",env="main",pq="positive"}[10m])))[1d:10m] offset 1h)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.2], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: modern-evidence, severity: warn}
+        annotations:
+          summary: "The url probe in {{ $labels.env }} measured provider post-quantum positives at under a fifth of its usual rate over the last hour (ratio {{ $values.A }}): modern evidence is not being refreshed, and every lookup answers only modern providers."
+          description: "Look at urnetwork_url_probe_e2e_outcomes_total by pq: negative means providers stopped sealing, unmeasured means the probe's sessions did not finish, and no outcomes at all means the probe's post-quantum turns stopped (see EgressProbeTurnsStalled for the turns themselves). With the marker held, every lookup loses its providers within about 8 hours of the last positive."
+        isPaused: false
+
+      # positive post-quantum outcomes of the url probe over the last 4
+      # hours, the provider's refresh period: with none, no provider's
+      # evidence was refreshed through a whole period, and with the marker
+      # set the providers measured at the start of the stall leave the
+      # 8-hour window from now on. it holds a stop that
+      # ModernEvidencePositivesDropped no longer sees. the longest runs
+      # without one while the series were written: 12-02 06:10-11:10Z, 5
+      # hours, when the probe ran 60 turns a second and measured no
+      # post-quantum (this warns at about 10:15Z), and two platform outages of
+      # 1 hour 50 minutes (11-29 12:00Z, 12-02 23:40Z) that stay under.
+      - uid: modern-evidence-stalled
+        title: ModernEvidenceStalled
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (increase(urnetwork_url_probe_e2e_outcomes_total{job="taskworker",env="main",pq="positive"}[4h]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: modern-evidence, severity: warn}
+        annotations:
+          summary: "The url probe in {{ $labels.env }} has measured no provider post-quantum positive for 4 hours ({{ $values.A }} positives): no provider's modern evidence was refreshed through a whole refresh period, and every lookup answers only modern providers."
+          description: "Look first at the probe's post-quantum outcomes (urnetwork_url_probe_e2e_outcomes_total by pq) and its turns (EgressProbeTurnsStalled). Outcomes that keep coming back unmeasured or negative hold the post-quantum marker, and every lookup is empty about 8 hours after the stall began (ModernShareCollapsed); with none at all the marker clears, and the evidence lasts 7 days (ModernEvidenceAgingCritical pages about a day in)."
+        isPaused: false
+
+      # of the connected public providers with modern evidence, fresh or
+      # stale, the share measured in the last day (the census of
+      # stats_provider_capabilities.go): 0.94 on 12-10, 69.5k of 73.8k, of
+      # which 53.2k were measured in the last 4 hours and 14.9k 4 to 8 hours
+      # before. a stopped writer empties the day from about 16 hours on: the
+      # share passes 0.8 about 18 hours in, and 0.5 about 21, six days before
+      # the bulk of the evidence goes stale and every lookup with it. it
+      # reads the stored evidence, so it also sees an ingest that stopped
+      # recording while the probe still measures. 0.75-0.99 since 11-14; under
+      # 0.8 for an hour or more only while the probe's positives ran low:
+      # 12-01 17:30-23:30Z, 12-05 20:40-21:40Z and 23:10Z-12-06 02:20Z, 12-06
+      # 09:30-12:40Z (the lowest, 0.754) and 12-07 07:00-08:30Z. stale
+      # evidence stays in the denominator, so a census whose evidence all went
+      # stale reads 0, not no data.
+      - uid: modern-evidence-aging
+        title: ModernEvidenceAging
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env) (urnetwork_stats_provider_capability_evidence_age{job="taskworker",env="main",age="1d"})
+                / sum by (env) (max by (env, age) (urnetwork_stats_provider_capability_evidence_age{job="taskworker",env="main",age=~"1d|3d|7d|stale"}))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.8], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: modern-evidence, severity: warn}
+        annotations:
+          summary: "In {{ $labels.env }} only {{ $values.A }} of the providers with modern evidence were measured in the last day: the evidence is not being refreshed as it should, and every lookup answers only modern providers."
+          description: "Look at the url probe's post-quantum outcomes (ModernEvidencePositivesDropped, urnetwork_url_probe_e2e_outcomes_total by pq), then the url ingest's refusals in the taskworker log ([egress]modern evidence ... was refused). ModernEvidenceAgingCritical pages at half."
+        isPaused: false
+
+      # the same share under half: about 21 hours into a stopped writer, six
+      # days before its 7-day limit. never under 0.75 since 11-14.
+      - uid: modern-evidence-aging-critical
+        title: ModernEvidenceAgingCritical
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env) (urnetwork_stats_provider_capability_evidence_age{job="taskworker",env="main",age="1d"})
+                / sum by (env) (max by (env, age) (urnetwork_stats_provider_capability_evidence_age{job="taskworker",env="main",age=~"1d|3d|7d|stale"}))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.5], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: modern-evidence, severity: page}
+        annotations:
+          summary: "In {{ $labels.env }} only {{ $values.A }} of the providers with modern evidence were measured in the last day: the evidence is aging toward its 7-day limit, after which every lookup, which answers only modern providers, is empty."
+          description: "Find why no evidence is written: the url probe's post-quantum outcomes (ModernEvidenceStalled, urnetwork_url_probe_e2e_outcomes_total), then the url ingest's refusals in the taskworker log ([egress]modern evidence ... was refused). urnetwork_stats_provider_capability_evidence_age shows how much of the evidence is 3 and 7 days old: that part goes stale first."
+        isPaused: false
+
+      # the online bucket's modern share: its providers whose newest
+      # post-quantum outcome in the 8-hour window is positive, what every
+      # lookup draws from while the marker is set (online holds the quality
+      # and speed members too), over the last 30 minutes against its median
+      # over the day before the last hour. 0.68-0.99 from 11-14 to 12-02 and
+      # since 12-07, usually above 0.9. in the egress probe's dns break, 12-02
+      # to 12-06, it fell to 0.15-0.30 (about 13k of 83k online providers),
+      # and its 30-minute mean stood under 0.7 of the day's median at 12-02
+      # 14:30Z, 18:50-23:40Z, 12-03 09:00-15:10Z and 12-05 13:50Z-12-06
+      # 01:50Z. outside the break it stayed above 0.77 of the median (11-24
+      # 18:50Z; 0.80 in 11-18's dip). after a day at a lower level the median
+      # follows it and the rule resolves: ModernShareCollapsed holds a share
+      # under half.
+      - uid: modern-share-dropped
+        title: ModernShareDropped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                avg_over_time((max by (env) (urnetwork_stats_provider_post_quantum{job="taskworker",env="main",bucket="online",signal="positive"})
+                / sum by (env) (max by (env, signal) (urnetwork_stats_provider_post_quantum{job="taskworker",env="main",bucket="online"})))[30m:5m])
+                / quantile_over_time(0.5, (max by (env) (urnetwork_stats_provider_post_quantum{job="taskworker",env="main",bucket="online",signal="positive"})
+                / sum by (env) (max by (env, signal) (urnetwork_stats_provider_post_quantum{job="taskworker",env="main",bucket="online"})))[1d:10m] offset 1h)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.7], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: modern-evidence, severity: warn}
+        annotations:
+          summary: "The modern share of the online providers in {{ $labels.env }} fell under 0.7 of its median of the day before (ratio {{ $values.A }}): every lookup answers only modern providers, so lookups lost that share of their supply."
+          description: "Look first at the url probe's post-quantum outcomes (urnetwork_url_probe_e2e_outcomes_total by pq: negative means providers stopped sealing, unmeasured means the probe's sessions did not finish) and its pass rate (EgressProbePassRateDropped), then urnetwork_stats_provider_post_quantum by signal for the online bucket."
+        isPaused: false
+
+      # the same share, under half for 30 minutes: half the providers every
+      # lookup could draw from are gone. since 11-14 under 0.5 only from 12-02
+      # 19:50Z to 12-06 19:00Z (the dns break above); the lowest outside it
+      # 0.68, on 11-29 22:20Z after the network stall. turns that come back
+      # unmeasured while the marker is held reach it about 6 hours after the
+      # last positive, and an empty answer at 8; negative ones sooner.
+      - uid: modern-share-collapsed
+        title: ModernShareCollapsed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env) (urnetwork_stats_provider_post_quantum{job="taskworker",env="main",bucket="online",signal="positive"})
+                / sum by (env) (max by (env, signal) (urnetwork_stats_provider_post_quantum{job="taskworker",env="main",bucket="online"}))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.5], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: modern-evidence, severity: page}
+        annotations:
+          summary: "Only {{ $values.A }} of the online providers in {{ $labels.env }} are modern: every lookup answers only modern providers, so more than half of their supply is gone."
+          description: "Look first at the url probe's post-quantum outcomes (urnetwork_url_probe_e2e_outcomes_total by pq) and its pass rate (EgressProbePassRateDropped). A share still falling empties every answer within hours; reverting the modern rule (server FP2-MODERN.md) is the undo."
+        isPaused: false
+
+      # the share of the connected public providers with fresh evidence,
+      # younger than 7 days (the census's 1d, 3d and 7d ages over every age,
+      # none included), over the last 30 minutes against its median over the
+      # day before the last hour: a provider without fresh evidence is never
+      # modern, whatever its outcomes. the count follows the fleet (from 12-04
+      # to 12-06 it fell to 0.55 of its median as the fleet shrank, which
+      # ProviderPoolCollapsed reports), so the rule reads the share. 0.61-0.95
+      # since 11-14, usually 0.9; its 30-minute mean stayed above 0.70 of the
+      # median, the lowest at 12-04 23:20Z, when the census held about 25k
+      # more providers without evidence for an hour. evidence going stale, or
+      # a change that stops it counting as fresh, falls further.
+      - uid: fresh-evidence-dropped
+        title: FreshEvidenceDropped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                avg_over_time((sum by (env) (max by (env, age) (urnetwork_stats_provider_capability_evidence_age{job="taskworker",env="main",age=~"1d|3d|7d"}))
+                / sum by (env) (max by (env, age) (urnetwork_stats_provider_capability_evidence_age{job="taskworker",env="main"})))[30m:5m])
+                / quantile_over_time(0.5, (sum by (env) (max by (env, age) (urnetwork_stats_provider_capability_evidence_age{job="taskworker",env="main",age=~"1d|3d|7d"}))
+                / sum by (env) (max by (env, age) (urnetwork_stats_provider_capability_evidence_age{job="taskworker",env="main"})))[1d:10m] offset 1h)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.6], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: modern-evidence, severity: warn}
+        annotations:
+          summary: "The share of the providers in {{ $labels.env }} with fresh modern evidence fell under 0.6 of its median of the day before (ratio {{ $values.A }}): a provider without fresh evidence is not modern, and every lookup answers only modern providers."
+          description: "Look at urnetwork_stats_provider_capability_evidence_age by age: a rise in stale is evidence aging out (ModernEvidenceAging, ModernEvidenceStalled), a rise in none is providers the probe has never measured. Then the url probe's post-quantum outcomes (urnetwork_url_probe_e2e_outcomes_total)."
+        isPaused: false

@@ -293,12 +293,24 @@ groups:
           summary: "The SN25 validator missed a native epoch. It records its own gap edge, restarts once and resumes, unless it refuses the edge and holds for a person (its hold line names why)."
         isPaused: false
 
-      # Each steering read replays the whole retained intent history, so passes
-      # slow as it grows. health.py counts only the running process's returns,
-      # so from each start until its first return the gauge is absent rather
-      # than a pass that grows through the startup, which warned 11 minutes
-      # into every start (11-16 from 01:37 to 01:57Z). SnValidatorSteeringStuck
-      # covers a startup that never returns.
+      # A pass at a native epoch's boundary re-seals its settlement epoch's
+      # attempt cut and reads it back, so boundary passes lengthen through each
+      # 7-day settlement epoch: 950 to 1,341 s late in one (12-17 and 12-18),
+      # about 200 s at the next one's start, and 170 to 245 s more every eighth
+      # native epoch. At the full attempt rate one runs about 51 minutes (xops
+      # group_vars/validator.yml), within the 60-minute budget its
+      # --steering-operation-timeout gives it. Other passes take 30 to 50 s,
+      # rarely up to 104. Until 12-20 this warned over 45 s for 10 minutes, so
+      # every boundary pass over about 9.5 minutes warned, at nearly every
+      # native epoch on 12-17 and 12-18. It warns now when a pass outgrows the
+      # longest seen by 12-20 (1,414 s), before 30 minutes without a success,
+      # when SnValidatorSteeringStuck pages a loop that keeps returning. Read
+      # waits are not slow passes; SnValidatorSteeringFailing counts them.
+      # health.py counts only the running process's returns, so from each start
+      # until its first return the gauge is absent rather than a pass that
+      # grows through the startup, which warned 11 minutes into every start
+      # (11-16 from 01:37 to 01:57Z). SnValidatorSteeringStuck covers a startup
+      # that never returns.
       - uid: sn-validator-steering-slow
         title: SnValidatorSteeringSlow
         condition: B
@@ -324,17 +336,17 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [45], type: gt}
+                - evaluator: {params: [1500], type: gt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
                   type: query
         noDataState: OK
         execErrState: Error
-        for: 10m
+        for: 1m
         labels: {service: sn-validator, severity: warn}
         annotations:
-          summary: "SN25 validator steering passes take over 45 seconds; each read attempt has 60."
+          summary: "An SN25 validator steering pass has run over 25 minutes. Boundary passes lengthen through each 7-day settlement epoch, and a pass has a 60-minute budget (--steering-operation-timeout). SnValidatorSteeringStuck pages after 30 minutes without a success, or for a pass past that budget."
         isPaused: false
 
       # Read waits retry; hard errors count toward the ten-in-a-row panic.
@@ -395,6 +407,21 @@ groups:
       # never succeed. It pages, because only a person can restart or bridge,
       # and an epoch lasts 72 minutes. A restart does not resolve it; the next
       # success does.
+      #
+      # A pass returns nothing until it ends, and a native epoch's boundary
+      # pass lengthens through each 7-day settlement epoch (1,341 s on 12-18;
+      # about 51 minutes at the full attempt rate) within the 60-minute
+      # --steering-operation-timeout. Its boundary's first attempt returns a
+      # read wait a minute after the last success, so counted from that success
+      # alone a healthy pass over about 31 minutes paged. So an operation of
+      # the running process that has not returned for 10 minutes and began
+      # within 30 minutes of the last success counts from its start plus 30
+      # minutes: it pages only once it runs past its 60-minute budget. Read
+      # waits, holds and hard errors return within a read's 300 s timeout or
+      # far sooner, so they page at 30 minutes as before, and the budget's own
+      # timeout returns a pass as an error, which pages too. The validator
+      # publishes no progress within a pass (its heartbeat is the publisher's,
+      # every 30 s), so a hung pass looks like a long one until its budget ends.
       - uid: sn-validator-steering-stuck
         title: SnValidatorSteeringStuck
         condition: B
@@ -404,7 +431,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'time() - min(max((urnetwork_sn_validator_steering_last_success_timestamp_seconds{env="main",host="snow"} > (urnetwork_sn_validator_process_start_timestamp_seconds{env="main",host="snow"} + 900)) or (urnetwork_sn_validator_process_start_timestamp_seconds{env="main",host="snow"} + 900)) or label_replace(max(urnetwork_sn_validator_steering_last_success_timestamp_seconds{env="main",host="snow"}) + 900, "cap", "last_success", "", ""))'
+              expr: 'time() - max(min(max((urnetwork_sn_validator_steering_last_success_timestamp_seconds{env="main",host="snow"} > (urnetwork_sn_validator_process_start_timestamp_seconds{env="main",host="snow"} + 900)) or (urnetwork_sn_validator_process_start_timestamp_seconds{env="main",host="snow"} + 900)) or label_replace(max(urnetwork_sn_validator_steering_last_success_timestamp_seconds{env="main",host="snow"}) + 900, "cap", "last_success", "", "")) or label_replace(max(((urnetwork_sn_validator_steering_observed_timestamp_seconds{env="main",host="snow"} > urnetwork_sn_validator_process_start_timestamp_seconds{env="main",host="snow"}) <= (urnetwork_sn_validator_steering_last_success_timestamp_seconds{env="main",host="snow"} + 1800)) < (time() - 600)) + 1800, "allowance", "running_operation", "", ""))'
               instant: true
               range: false
               intervalMs: 1000
@@ -430,7 +457,7 @@ groups:
         for: 2m
         labels: {service: sn-validator, severity: page}
         annotations:
-          summary: "The SN25 validator's steering has not succeeded for 30 minutes (45 if it started since): a stuck read, a native gap hold, a stalled operation or a crash loop, such as a runtime it has not reviewed panicking it after each start. Read its journal; a restart clears a stuck read, and this resolves at the next success."
+          summary: "The SN25 validator's steering has not succeeded for 30 minutes (45 if it started since), or a pass has run past its 60-minute budget: a stuck read, a native gap hold, a stalled operation or a crash loop, such as a runtime it has not reviewed panicking it after each start. Read its journal; a restart clears a stuck read, and this resolves at the next success."
         isPaused: false
 
       # The automatic native gap edge records itself, then restarts the
@@ -474,17 +501,24 @@ groups:
           summary: "The SN25 validator missed a native epoch and recorded its own gap edge, then restarted once to resume. Find out why it missed the epoch."
         isPaused: false
 
-      # UID 1's weight age is the younger of two commit ages (runtime 490
+      # UID 1's weight age. The validator reads it from chain itself every
+      # minute from its process start, through the hour-long startup after a
+      # restart (sn, 12-12; a failed read, a stalled finalized head or a
+      # reading over five minutes old publishes none), and that reading wins.
+      # Without it the age is the younger of two commit ages (runtime 490
       # moves LastUpdate at the commit). The fallback logs its chain read only
       # while its timer runs, so the other is the time since the validator's
       # newest finalized commit block first appeared, at 12 seconds a block.
       # Reading the fallback alone, its stopped timer paged on missing data
       # from 11-11 06:03Z for three days while the validator committed every
-      # epoch. The fallback submits at 760 and reads every 10 minutes, so its
+      # epoch. On 12-11 its last reading, 7, held for 30 minutes after its
+      # timer stopped for the 21:50Z deploy while the age climbed through the
+      # startup. The fallback submits at 760 and reads every 10 minutes, so its
       # reading peaks near 810 before its own commit lands; 860 is one more
       # reading. A fallback commit shows only in that reading, which ends 30
-      # minutes after its timer stops. Missing data means no fallback reading
-      # in 30 minutes and no finalized commit in four hours.
+      # minutes after its timer stops. Missing data means no reading of the
+      # validator's own, no fallback reading in 30 minutes and no finalized
+      # commit in four hours.
       - uid: sn-validator-weights-stale
         title: SnValidatorWeightsStale
         condition: B
@@ -494,7 +528,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'min(label_replace(max(urnetwork_sn_validator_weights_age_blocks{env="main",host="snow"}), "source", "fallback", "", "") or label_replace((time() - min(min_over_time(timestamp(urnetwork_sn_validator_intent_finalized_block{env="main",host="snow"} >= scalar(max(max_over_time(urnetwork_sn_validator_intent_finalized_block{env="main",host="snow"}[4h] @ end()))))[4h:1m]))) / 12, "source", "validator", "", ""))'
+              expr: 'max(urnetwork_sn_validator_own_weights_age_blocks{env="main",host="snow"}) or min(label_replace(max(urnetwork_sn_validator_weights_age_blocks{env="main",host="snow"}), "source", "fallback", "", "") or label_replace((time() - min(min_over_time(timestamp(urnetwork_sn_validator_intent_finalized_block{env="main",host="snow"} >= scalar(max(max_over_time(urnetwork_sn_validator_intent_finalized_block{env="main",host="snow"}[4h] @ end()))))[4h:1m]))) / 12, "source", "validator", "", ""))'
               instant: true
               range: false
               intervalMs: 1000
@@ -520,7 +554,53 @@ groups:
         for: 5m
         labels: {service: sn-validator, severity: page}
         annotations:
-          summary: "Neither the validator nor the weight fallback shows a commit of UID 1's SN25 weights in the last 860 blocks."
+          summary: "UID 1's SN25 weights are over 860 blocks old, by the validator's own chain read or, without one, because neither the validator nor the weight fallback shows a commit in the last 860 blocks."
+        isPaused: false
+
+      # A restarted validator replays and verifies history for up to an hour
+      # before it steers, and commits nothing in that time; for a deploy the
+      # weight fallback's timer is stopped too (12-11 21:50Z: 196 blocks old
+      # and climbing at 22:20Z). The fallback commits at 760 only while its
+      # timer runs, so this warns from 600, with time to decide, while the
+      # validator is still starting. A steering validator's commits are the
+      # epoch rules'. A validator before sn's 12-12 startup metrics publishes
+      # neither gauge, and this resolves.
+      - uid: sn-validator-starting-weights-aging
+        title: SnValidatorStartingWeightsAging
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max(urnetwork_sn_validator_own_weights_age_blocks{env="main",host="snow"} and on() (urnetwork_sn_validator_phase{env="main",host="snow"} == 0))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [600], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: sn-validator, severity: warn}
+        annotations:
+          summary: "The SN25 validator is still starting and UID 1's weights are over 600 blocks old. Nothing commits them until it steers; the weight fallback commits at 760 only while its timer runs."
         isPaused: false
 
       # The replay scratch grows tens of GB a day until the cleanup fix ships.

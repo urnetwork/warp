@@ -51,9 +51,11 @@ package main
 //
 // The edge tests and the client agent are linux files, which a darwin build of
 // this package never compiles, so a change or a merge that breaks them shows
-// only in a linux build. Check them without Docker with:
+// only in a linux build. The syscall package differs by architecture too (it
+// has SO_REUSEPORT on arm64 and not on amd64), so check both without Docker:
 //
-//	GOOS=linux GOFLAGS=-trimpath go vet .
+//	GOOS=linux GOARCH=amd64 GOFLAGS=-trimpath go vet .
+//	GOOS=linux GOARCH=arm64 GOFLAGS=-trimpath go vet .
 
 import (
 	"bufio"
@@ -233,6 +235,10 @@ type lbAltNetnsHarness struct {
 	settings *lbAltNetnsSettings
 	// what every container and network of this run is named after
 	namePrefix string
+	// the host's docker, which the harness is opted into driving: found on
+	// the PATH the test binary started with, ahead of the command guard
+	// (command_guard_test.go)
+	dockerPath string
 	image      string
 	binaryPath string
 	// the docker network of each interface spec, in spec order
@@ -253,11 +259,17 @@ func TestLbAltNetns(t *testing.T) {
 		t:            t,
 		settings:     defaultLbAltNetnsSettings(),
 		namePrefix:   fmt.Sprintf("warpctl-lbalt-netns-%08x", rand.Uint32()),
+		dockerPath:   "",
 		image:        "",
 		binaryPath:   "",
 		networkNames: []string{},
 		clientName:   "",
 	}
+	dockerPath, err := lookPathIn("docker", commandGuardHostPath)
+	if err != nil {
+		t.Skipf("Docker is not usable: %s", err)
+	}
+	harness.dockerPath = dockerPath
 	goArch := harness.dockerGoArch()
 	harness.buildBinary(goArch)
 	harness.ensureImage()
@@ -288,7 +300,7 @@ func (self *lbAltNetnsHarness) command(timeout time.Duration, dir string, env []
 
 // Runs docker within the docker command bound.
 func (self *lbAltNetnsHarness) docker(args ...string) (string, error) {
-	return self.command(self.settings.dockerCommandTimeout, "", nil, "docker", args...)
+	return self.command(self.settings.dockerCommandTimeout, "", nil, self.dockerPath, args...)
 }
 
 // The Go architecture of Docker's Linux VM. Skips the test when Docker is not
@@ -345,7 +357,7 @@ func (self *lbAltNetnsHarness) ensureImage() {
 	if _, err := self.docker("image", "inspect", self.image); err == nil {
 		return
 	}
-	if out, err := self.command(self.settings.buildTimeout, "", nil, "docker", "build", "--pull=false", "-t", self.image, lbAltNetnsImageContext); err != nil {
+	if out, err := self.command(self.settings.buildTimeout, "", nil, self.dockerPath, "build", "--pull=false", "-t", self.image, lbAltNetnsImageContext); err != nil {
 		self.t.Fatalf("build the harness image: %s\n%s", err, out)
 	}
 }
@@ -426,7 +438,7 @@ func (self *lbAltNetnsHarness) startClient() {
 	ctx, cancel := context.WithCancel(context.Background())
 	agent := exec.CommandContext(
 		ctx,
-		"docker", "exec", "-i",
+		self.dockerPath, "exec", "-i",
 		"-e", lbAltNetnsRoleEnvName+"="+lbAltNetnsClientRole,
 		self.clientName,
 		lbAltNetnsBinaryPath,
@@ -538,7 +550,7 @@ func (self *lbAltNetnsHarness) runEdgeTest(index int, edgeTestName string) {
 		self.settings.edgeTestTimeout+self.settings.dockerCommandTimeout,
 		"",
 		nil,
-		"docker", "exec",
+		self.dockerPath, "exec",
 		"-e", lbAltNetnsRoleEnvName+"="+lbAltNetnsEdgeRole,
 		edgeName,
 		lbAltNetnsBinaryPath,

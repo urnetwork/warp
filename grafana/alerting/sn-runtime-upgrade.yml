@@ -1,0 +1,126 @@
+# Finney runtime upgrade early warning, on the gauges sn-runtime-upgrade-watch
+# publishes from snow (sn runtimeupgrade, cli/runtime-upgrade-watch; installed
+# by xops main/ansible/playbook-validator-health.yml beside the validator's
+# health gauges). Fluent Bit ships them with env=main and host=snow.
+#
+# The SN25 validator and the api's upload lane admit a runtime only by its
+# reviewed tuple, so an unreviewed runtime holds steering until a release
+# ships (12-10/11: 17.5 h). Finney enacted 501 and 502 22 and 40 minutes after
+# their first on-chain approval, 506 95 minutes and 507 30 minutes after it,
+# so the page has to come from the proposal, not the enactment. The watch
+# counts a set System.AuthorizedUpgrade, a scheduled upgrade call, a recent
+# multisig operation of the sudo key or its delegates that carries one (or is
+# hash-only on the SudoUncheckedSetCode deployment multisig), and a preimage
+# holding one. A failed pass keeps the last pass's counts, so the stale rule
+# covers a watch that stops reading.
+#
+# Every sn-validator page, this one included, goes to the settlement page
+# receiver (Slack with a channel mention, and the page email, repeated hourly)
+# through the validator page route that bringyourctl grafana
+# reconcile-alerting writes (server grafana/alert_routing.go; owner
+# 2026-12-16). On 2026-12-15 this page fired before 506 and 507 into the
+# default receiver, unmentioned, and reached no one who acts before either
+# enactment.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: sn-runtime-upgrade
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # An upgrade is proposed, authorized or scheduled on chain, one alert per
+      # pending signal (A keeps the signal label). C, the pending spec version,
+      # only feeds the summary: the watch publishes it only when a pending call
+      # carries code (not for a hash-only approval), and C falls back to 0
+      # then, so it always has data and never turns the rule to NoData.
+      # Missing data in A is the stale rule's case.
+      - uid: sn-runtime-upgrade-pending
+        title: SnRuntimeUpgradePending
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (signal) (urnetwork_sn_runtime_upgrade_pending{env="main",host="snow"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+          - refId: C
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max(urnetwork_sn_runtime_upgrade_pending_spec_version{env="main",host="snow"}) or vector(0)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-validator, severity: page}
+        annotations:
+          summary: "A Finney runtime upgrade is pending on chain (signal {{ $labels.signal }}; pending spec {{ if gt $values.C.Value 0.0 }}{{ $values.C }}{{ else }}not known yet, as for a hash-only multisig approval{{ end }}). The SN25 validator and the api upload lane hold on any runtime they have not admitted. Start the runtime admission now: enactment can come within minutes of the first approval."
+          description: "Runbook: xops main/ansible/SN-MAINNET-VALIDATOR.md, Runtime upgrade watch, and the validator runtime allowlist steps. 1. Review: find the upstream subtensor release whose deployment.json names this runtime and review its release tag, never a branch head (rebuild the tag with srtool and match the pending code, then diff its metadata and runtime APIs against the admitted spec). 2. Ship the sn fix that admits the reviewed tuple, then its release/validator and release/api builds. 3. Deploy the validator and the api hotfix on the owner's go. The signal, the operation, the code hash and the spec: journalctl -u sn-runtime-upgrade-watch on snow."
+        isPaused: false
+
+      # The watch, its unit, Fluent Bit or the push to Mimir stopped, or every
+      # endpoint failed or lagged for 15 minutes. Missing data alerts too.
+      - uid: sn-runtime-upgrade-watch-stale
+        title: SnRuntimeUpgradeWatchStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - max(urnetwork_sn_runtime_upgrade_last_success_timestamp_seconds{env="main",host="snow"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [900], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: Alerting
+        execErrState: Error
+        for: 5m
+        labels: {service: sn-validator, severity: warn}
+        annotations:
+          summary: "Snow's runtime upgrade watch has not completed a pass in over 15 minutes, so a pending Finney runtime upgrade would not page. Read journalctl -u sn-runtime-upgrade-watch on snow."
+        isPaused: false
