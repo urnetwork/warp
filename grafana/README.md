@@ -57,20 +57,20 @@ services --push /metrics/job/...--> 127.0.0.1:<local_port> --> go front --> loca
   by `load-defaults`) writes them through Grafana's provisioning API: the
   `urnetwork-default` contact point, a Slack integration whose webhook is
   vault `monitor.yml` `alerts.slack_webhook_url`, is the default receiver for
-  every alert no child route matches. The canonical competition warn/page child
-  route uses that same existing main receiver; support@ur.xyz remains the
-  competition incident owner in rule labels and operational records, not a
-  separately provisioned email transport. Unrelated/manual routes and existing
-  contact points, including any historical email contact, remain untouched.
+  every alert no child route matches. The sim-latency competition ended on
+  2026-12-21 and its rules were removed (`alerting/competition-retired.yml`
+  deletes them from Grafana's database, which keeps a file-provisioned rule
+  whose file goes away); reconciliation drops its old canonical
+  `service=sim-latency` warn/page child route and adds none.
+  Unrelated/manual routes and existing contact points, including any
+  historical email contact, remain untouched.
   With an empty webhook it leaves the default receiver alone and warns when
   that receiver has no integrations. `bringyourctl grafana test-alert` sends a
   test notification through Grafana's stored Slack integration. An email
   contact point delivers only while grafana.ini has an `[smtp]` section (see
   "Email transport" below); without one it accepts alerts and sends nothing.
-  Reconciliation refuses an unconfigured native main integration rather than
-  creating a dead email destination. Configured routing is not
-  notification-delivery proof; any real test notification requires its own
-  explicit operator approval.
+  Configured routing is not notification-delivery proof; any real test
+  notification requires its own explicit operator approval.
 - **Alertmanager high availability**: the Grafanas of the ring hosts cluster
   their alertmanagers (grafana.ini `[unified_alerting]` `ha_*`, rendered by
   `renderUnifiedAlertingSection`), so a notification goes out once instead
