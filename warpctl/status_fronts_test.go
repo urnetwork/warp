@@ -47,7 +47,7 @@ func TestStatusSamplingPreservesControlHostWhenDialingFront(t *testing.T) {
 	defer server.Close()
 
 	statusURL := strings.Replace(server.URL, "127.0.0.1", "main-lb.invalid", 1) + "/control/by/b/grafana/g1/status"
-	status := sampleStatusVersions(3, []string{statusURL}, "127.0.0.1")
+	status := sampleStatusVersions("", 3, []string{statusURL}, "127.0.0.1")
 	if len(status.errors) != 0 || len(status.versions) != 1 {
 		t.Fatalf("versions = %v, errors = %v", status.versions, status.errors)
 	}

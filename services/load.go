@@ -138,6 +138,10 @@ func LoadServicesConfigFrom(vaultDir string, env string) (*ServicesConfig, error
 		return nil, fmt.Errorf("services config %s: %w", servicesConfigPath, err)
 	}
 
+	if err := validateLbStatusTokens(&servicesConfig); err != nil {
+		return nil, fmt.Errorf("services config %s: %w", servicesConfigPath, err)
+	}
+
 	requestBodySettings := DefaultRequestBodySettings()
 	lbAltVersions := lbAltDeclaringVersions(&servicesConfig)
 	for versionIndex, version := range servicesConfig.Versions {
@@ -1113,4 +1117,35 @@ func LoadGrafanaConfigFrom(configDir string, vaultDir string, env string) (*Graf
 // Resolves both ordinary config and vault roots from the environment.
 func LoadGrafanaConfig(env string) (*GrafanaConfig, error) {
 	return LoadGrafanaConfigFrom(configHomeRoot(), vaultHomeRoot(), env)
+}
+
+// The bounds of an lb status token. The lower one keeps a token that is only
+// compared as a hash far from guessable; both fit a header line and an nginx
+// map key.
+const (
+	minLbStatusTokenBytes = 32
+	maxLbStatusTokenBytes = 96
+)
+
+// Checks the operator status tokens: each of letters, digits, '-' and '_',
+// which any header and nginx map key holds as written, within the bounds, and
+// listed once, compared without case, as nginx's map compares. A refusal
+// names the entry and never the token.
+func validateLbStatusTokens(servicesConfig *ServicesConfig) error {
+	tokenIndexes := map[string]int{}
+	for i, token := range servicesConfig.LbStatusTokens {
+		if len(token) < minLbStatusTokenBytes || maxLbStatusTokenBytes < len(token) {
+			return fmt.Errorf("lb_status_tokens[%d] must be %d to %d characters", i, minLbStatusTokenBytes, maxLbStatusTokenBytes)
+		}
+		for _, r := range token {
+			if !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '-' || r == '_') {
+				return fmt.Errorf("lb_status_tokens[%d] may hold only letters, digits, '-' and '_'", i)
+			}
+		}
+		if firstIndex, ok := tokenIndexes[strings.ToLower(token)]; ok {
+			return fmt.Errorf("lb_status_tokens[%d] duplicates lb_status_tokens[%d]", i, firstIndex)
+		}
+		tokenIndexes[strings.ToLower(token)] = i
+	}
+	return nil
 }

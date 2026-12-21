@@ -77,6 +77,9 @@ const (
 	lbAltRouteMaxLabelBytes = 63
 )
 
+// A sha256 as the route file writes it.
+var lbAltRouteSha256Regexp = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 // One lb interface of the host as the worker sees it when it starts a connect
 // generation: its name, whether lb_alt is effective on it (informational for
 // connect), and its docker network's bridge addresses. An empty address means
@@ -548,6 +551,9 @@ func renderLbAltRouteTable(inputs *lbAltRouteInputs) (*LbAltRouteTable, error) {
 		Lb: LbAltRouteLb{
 			Names:         lbNames,
 			RoutePrefixes: lbAltSortedUnique(nginxConfig.getLbRoutePrefixes()),
+			// hashes, never the tokens: the file is world-readable at its
+			// mount in the container
+			StatusTokenSha256: servicesConfig.LbStatusTokenSha256s(),
 		},
 		NoAccessLog: lbAltSortedUnique(noAccessLog),
 		Interfaces:  routeInterfaces,
@@ -768,6 +774,14 @@ func validateLbAltRouteTable(table *LbAltRouteTable) error {
 		}
 	}
 	if err := checkPrefixes("lb.route_prefixes", table.Lb.RoutePrefixes); err != nil {
+		return err
+	}
+	for i, tokenSha256 := range table.Lb.StatusTokenSha256 {
+		if !lbAltRouteSha256Regexp.MatchString(tokenSha256) {
+			return fieldErrorf(fmt.Sprintf("lb.status_token_sha256[%d]", i), "must be 64 lowercase hex digits")
+		}
+	}
+	if err := checkUnique("lb.status_token_sha256", table.Lb.StatusTokenSha256); err != nil {
 		return err
 	}
 	for i, name := range table.NoAccessLog {
