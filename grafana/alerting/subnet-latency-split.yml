@@ -1,0 +1,148 @@
+# Stop rules of the latency split test (server model/subnet_latency_split_ab.go,
+# model/subnet_latency_split_ab_metrics.go), file provisioned into grafana
+# unified alerting (written to <runDir>/provisioning/alerting by main.go at
+# container start).
+#
+# Until a date in the server code, the reliability drain stores each subnet's
+# reliability by the latency split for the subnets whose keyed hash has its
+# first bit set (treated) and keeps 1/k for the rest (control). After each score
+# export, at most once per 10 minutes, one taskworker compares the arms of the
+# newest drained block as stored and exports, from the process holding the
+# newest computation (urnetwork_subnet_latency_shadow_measured_timestamp_seconds):
+#   - urnetwork_subnet_latency_split_arm_url_success_ratio{arm}: the
+#     reliability-weighted URL probe success ratio over the last hour;
+#   - urnetwork_subnet_latency_split_arm_latency_ms{arm, signal}: the
+#     reliability-weighted latency by signal;
+#   - urnetwork_subnet_latency_split_arm_over_capacity_providers{arm} and
+#     urnetwork_subnet_latency_split_arm_providers{arm}: the providers whose
+#     block load passed their measured throughput, and all providers.
+#
+# Each rule compares the treated arm with the control and warns after 2 hours:
+# success 5 points lower, url_tcp latency higher, or 2 points more providers
+# over capacity. The answer to each is the stop rule: revert the server merge.
+# Without the metrics (before the test, or after the switch date when there is
+# no control) the rules stay quiet.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: subnet-latency-split
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      - uid: subnet-latency-split-success
+        title: SubnetLatencySplitSuccessDrop
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(max by (env) (urnetwork_subnet_latency_split_arm_url_success_ratio{service="taskworker",arm="control"} and on (env, service, block, host, instance) topk by (env) (1, urnetwork_subnet_latency_shadow_measured_timestamp_seconds{service="taskworker"})) - max by (env) (urnetwork_subnet_latency_split_arm_url_success_ratio{service="taskworker",arm="treated"} and on (env, service, block, host, instance) topk by (env) (1, urnetwork_subnet_latency_shadow_measured_timestamp_seconds{service="taskworker"}))) * 100'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 2h
+        labels: {service: subnet-latency-split, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the treated half of the latency split test has a URL success ratio {{ $values.A }} points below the control half for 2 hours. Stop rule: revert the server merge that applies the split (a taskworker roll); blocks drained since keep their stored shares until they age out of the reliability windows. The taskworker dashboard's latency split A/B row compares the arms."
+        isPaused: false
+
+      - uid: subnet-latency-split-latency
+        title: SubnetLatencySplitLatencyRise
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env) (urnetwork_subnet_latency_split_arm_latency_ms{service="taskworker",arm="treated",signal="url_tcp"} and on (env, service, block, host, instance) topk by (env) (1, urnetwork_subnet_latency_shadow_measured_timestamp_seconds{service="taskworker"})) - max by (env) (urnetwork_subnet_latency_split_arm_latency_ms{service="taskworker",arm="control",signal="url_tcp"} and on (env, service, block, host, instance) topk by (env) (1, urnetwork_subnet_latency_shadow_measured_timestamp_seconds{service="taskworker"}))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 2h
+        labels: {service: subnet-latency-split, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the treated half of the latency split test has a reliability-weighted URL tcp latency {{ $values.A }} ms above the control half for 2 hours, the opposite of what the split is for. Stop rule: revert the server merge that applies the split (a taskworker roll). The taskworker dashboard's latency split A/B row compares the arms."
+        isPaused: false
+
+      - uid: subnet-latency-split-capacity
+        title: SubnetLatencySplitOverCapacity
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(max by (env) (urnetwork_subnet_latency_split_arm_over_capacity_providers{service="taskworker",arm="treated"} and on (env, service, block, host, instance) topk by (env) (1, urnetwork_subnet_latency_shadow_measured_timestamp_seconds{service="taskworker"})) / max by (env) (urnetwork_subnet_latency_split_arm_providers{service="taskworker",arm="treated"} and on (env, service, block, host, instance) topk by (env) (1, urnetwork_subnet_latency_shadow_measured_timestamp_seconds{service="taskworker"})) - max by (env) (urnetwork_subnet_latency_split_arm_over_capacity_providers{service="taskworker",arm="control"} and on (env, service, block, host, instance) topk by (env) (1, urnetwork_subnet_latency_shadow_measured_timestamp_seconds{service="taskworker"})) / max by (env) (urnetwork_subnet_latency_split_arm_providers{service="taskworker",arm="control"} and on (env, service, block, host, instance) topk by (env) (1, urnetwork_subnet_latency_shadow_measured_timestamp_seconds{service="taskworker"}))) * 100'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 2h
+        labels: {service: subnet-latency-split, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: {{ $values.A }} points more of the treated half's providers than the control half's carry more than their measured throughput, for 2 hours: the latency split concentrates load past what devices have shown they carry. Stop rule: revert the server merge that applies the split (a taskworker roll). The taskworker dashboard's latency split A/B row compares the arms."
+        isPaused: false
