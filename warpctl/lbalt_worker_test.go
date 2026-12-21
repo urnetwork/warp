@@ -789,6 +789,13 @@ func TestLbAltWorkerRecoversASplitTwoSlotPool(t *testing.T) {
 		}
 		return run(cmd)
 	}
+	// A drain a failed check leaves running ends before the fixture commands
+	// are restored, so it runs no real docker command.
+	t.Cleanup(func() {
+		if f.worker.orphanDrain != nil {
+			<-f.worker.orphanDrain
+		}
+	})
 	f.readinessErr = errors.New("fixture predecessor unready")
 	if err := f.worker.deployContainerOverlap(true, nil); !errors.Is(err, f.readinessErr) || f.worker.orphanDrain != nil || len(f.chainsCalls) != 0 {
 		t.Fatalf("unready pool owner returned %v, events %v", err, f.events)
@@ -801,8 +808,10 @@ func TestLbAltWorkerRecoversASplitTwoSlotPool(t *testing.T) {
 	if err := f.worker.deployContainerOverlap(true, nil); err == nil || f.worker.orphanDrain == nil {
 		t.Fatalf("full pool recovery returned %v, events %v", err, f.events)
 	}
-	if err := <-f.worker.orphanDrain; err != nil {
-		t.Fatal(err)
+	drainErr := <-f.worker.orphanDrain
+	f.worker.orphanDrain = nil
+	if drainErr != nil {
+		t.Fatal(drainErr)
 	}
 	poll := f.readinessCalls[len(f.readinessCalls)-1]
 	if poll.generation != generation || poll.revision != revision || poll.statusUrl != "http://127.0.0.1:17011/status" || len(poll.expected) != len(expectedSockets) {
@@ -820,7 +829,6 @@ func TestLbAltWorkerRecoversASplitTwoSlotPool(t *testing.T) {
 		t.Fatalf("replacement could not use the recovered slot: %v", ports)
 	}
 	// A stopped candidate can also leave a public rule holding its port.
-	f.worker.orphanDrain = nil
 	f.setRunningContainers(predecessor)
 	ipv6Target = 17012
 	if err := f.worker.deployContainerOverlap(true, nil); err == nil || f.worker.orphanDrain != nil || ipv6Target != 17011 || len(stoppedIds) != 1 {
@@ -1522,6 +1530,16 @@ func TestLbAltWorkerRetiresNginxOnlyAfterTheSplitIsInPlace(t *testing.T) {
 	// the routing reconcile is not due in this test
 	worker.nextRoutingTableReconcile = time.Now().Add(time.Hour)
 	reconcile := worker.routingOnlyReconcile()
+	// A retirement still running when the test ends, as after a failed check,
+	// is released and joined before the commands above are restored, so it
+	// runs neither a later test's fixtures nor a real docker stop.
+	release := sync.OnceFunc(func() { close(releaseStop) })
+	t.Cleanup(func() {
+		release()
+		if worker.orphanDrain != nil {
+			<-worker.orphanDrain
+		}
+	})
 
 	reconcile()
 	if want := []string{"split failed"}; !slices.Equal(recorded(), want) {
@@ -1530,13 +1548,18 @@ func TestLbAltWorkerRetiresNginxOnlyAfterTheSplitIsInPlace(t *testing.T) {
 
 	splitErr = nil
 	reconcile()
-	if want := []string{"split failed", "split", "list test-lb-edge-a.example-eth1- {{.ID}}"}; !slices.Equal(recorded(), want) {
-		t.Fatalf("events %v, want %v", recorded(), want)
-	}
+	// the retirement runs on a goroutine of its own, and records until it
+	// holds in its stop
 	select {
 	case <-stopping:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the listed nginx was not stopped")
+	}
+	if want := []string{
+		"split failed", "split", "list test-lb-edge-a.example-eth1- {{.ID}}",
+		"update", "docker container stop -t 3600 " + nginxContainerId,
+	}; !slices.Equal(recorded(), want) {
+		t.Fatalf("events %v, want %v", recorded(), want)
 	}
 	reconcile()
 	if want := []string{
@@ -1547,13 +1570,13 @@ func TestLbAltWorkerRetiresNginxOnlyAfterTheSplitIsInPlace(t *testing.T) {
 		t.Fatalf("events while nginx drains %v, want %v", recorded(), want)
 	}
 
-	close(releaseStop)
+	release()
 	// join the retirement, and hand its result back for the worker to observe
 	retirementErr := <-worker.orphanDrain
+	worker.orphanDrain <- retirementErr
 	if retirementErr != nil {
 		t.Fatalf("retirement error = %v", retirementErr)
 	}
-	worker.orphanDrain <- retirementErr
 	reconcile()
 	if want := []string{
 		"split failed", "split", "list test-lb-edge-a.example-eth1- {{.ID}}",

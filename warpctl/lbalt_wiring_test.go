@@ -632,6 +632,13 @@ esac
 		interfaceIp:     "2001:db8:f1::1",
 		interfaceSubnet: "2001:db8:f1::/64",
 	}
+	// A retirement a failed check leaves running ends before the fixture
+	// commands are restored, so it runs no real docker command.
+	t.Cleanup(func() {
+		if worker.orphanDrain != nil {
+			<-worker.orphanDrain
+		}
+	})
 	splitNames, err := newLbAltChainNames("test", "eth1")
 	if err != nil {
 		t.Fatal(err)
@@ -682,8 +689,10 @@ esac
 	if worker.orphanDrain == nil {
 		t.Fatal("no nginx retirement is running")
 	}
-	if err := <-worker.orphanDrain; err != nil {
-		t.Fatalf("nginx retirement: %v", err)
+	retirementErr := <-worker.orphanDrain
+	worker.orphanDrain = nil
+	if retirementErr != nil {
+		t.Fatalf("nginx retirement: %v", retirementErr)
 	}
 
 	if count := listings(); count != 1 {
