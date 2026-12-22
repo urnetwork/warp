@@ -38,7 +38,7 @@ func TestStLedgerV2RulesShape(t *testing.T) {
 		{"st-ledger-v2-usage-read-from-start", "StLedgerV2UsageReadFromStart", "page", "0s", 0,
 			[]string{"sum by (problem) (increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{", `problem=~"missing|refused"`, "[1h]))"},
 			[]string{"{{ $labels.problem }}", "v2_usage_read_from_start", "commit window"}},
-		{"st-ledger-v2-usage-checkpoint-store-unreadable", "StLedgerV2UsageCheckpointStoreUnreadable", "page", "0s", 2.5,
+		{"st-ledger-v2-checkpoint-store-unreadable", "StLedgerV2UsageCheckpointStoreUnreadable", "page", "0s", 2.5,
 			[]string{"sum(increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{", `problem="store_unreadable"`, "[15m]))"},
 			[]string{"{{ $values.A }}", "usage checkpoints could not be read"}},
 	} {
@@ -229,7 +229,7 @@ func TestStLedgerV2UsageCheckpointProblemsEvaluate(t *testing.T) {
 		{name: "one passed over, and the store away", series: join(counter("taskworker", "t1", "passed_over", 65), counter("taskworker", "t1", "store_unreadable", 60, 62, 64)), evalTime: "70m"},
 		{name: "another service counts one", series: counter("api", "a1", "missing", 60), evalTime: "70m"},
 	})
-	away := provisionedAlertRuleByUID(t, groups["st-ledger-v2"], "st-ledger-v2-usage-checkpoint-store-unreadable")
+	away := provisionedAlertRuleByUID(t, groups["st-ledger-v2"], "st-ledger-v2-checkpoint-store-unreadable")
 	evaluateAlertRuleWithPromtool(t, away, "1m", map[string]string{}, []promtoolAlertCase{
 		{name: "never", series: counter("taskworker", "t1", "store_unreadable"), evalTime: "70m"},
 		{name: "twice in 15 minutes", series: counter("taskworker", "t1", "store_unreadable", 60, 65), evalTime: "70m"},

@@ -256,7 +256,7 @@ groups:
           summary: 'A settlement v2 epoch is read from its start again: its stored usage checkpoints are {{ $labels.problem }} (missing: none is stored any more; refused: none can be used). The read can outlast the epoch''s commit window, and then its root is missed. The taskworker log names the epoch ("v2_usage_read_from_start"). Find what removed or changed them before anything else is changed: the ledger object store, its retention, the platform endpoints, the measurement networks, the amendments file or the earning cutoff.'
         isPaused: false
 
-      - uid: st-ledger-v2-usage-checkpoint-store-unreadable
+      - uid: st-ledger-v2-checkpoint-store-unreadable
         title: StLedgerV2UsageCheckpointStoreUnreadable
         condition: B
         data:
