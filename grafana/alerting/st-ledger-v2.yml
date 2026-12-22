@@ -41,9 +41,10 @@
 # checkpoint", "ran past its"); a missed window is paid by the next root
 # (VERSION2-FINAL.md §6.4). StLedgerV2UsageReadFromStart pages at once, for an
 # hour, when an epoch that should have checkpoints is read from its start: that
-# read is extrapolated to 2.4 to 4.2 hours, most or all of the window of 1,200
-# blocks, so it has to be noticed before the epoch ends. Measured on Main on
-# 2026-12-22, during a base backup: 12 minutes of closes in 18 to 27 s.
+# read can take longer than the window of 1,200 blocks, so it has to be noticed
+# before the epoch ends. Measured on Main on 2026-12-22, during a base backup: 12
+# minutes of closes in 18 to 27 s, one whole hour in 100 s; 169 such hours are
+# 2.4 to 4.7 hours.
 # StLedgerV2UsageCheckpointStoreUnreadable pages once three reads in 15 minutes
 # could not read the checkpoints' store: no epoch is read until it answers. All
 # quiet on missing data: before a taskworker with these metrics runs, the series
