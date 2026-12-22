@@ -1,0 +1,487 @@
+# The one-tap Top 200 claim's rules, on what the server exports
+# (controller/sn_fleet_auto_metrics.go): the two keys that pay, the relay that sends, the
+# pass that chooses devices, and the networks whose spot is empty.
+#
+# One worker at a time runs each pass and keeps the values of its last one, so a rule on a
+# gauge reads the worker with the newest pass. No data is not an alert here: before the
+# taskworker with these series is deployed they do not exist, and a taskworker that is
+# down has its own alerts.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: sn-fleet-auto
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # Payments left is what the key holds over the minimum it needs to count as
+      # funded, in the price of its next transaction, all three exported by the relay:
+      # a copy here would go stale when gas, the burn or the minimum moves. One network
+      # needs up to one binding per chosen device, so 25 is a few networks' worth.
+      - uid: sn-fleet-auto-low-balance
+        title: SnFleetAutoLowBalance
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'clamp_min(max by (key) (urnetwork_sn_fleet_auto_relay_balance_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) - on () group_left () max(urnetwork_sn_fleet_auto_relay_min_balance_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))), 0) / on (key) max by (key) (urnetwork_sn_fleet_auto_relay_payment_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""}))))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [25], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "The {{ $labels.key }} key of the Top 200 claim can pay {{ $values.A }} more transactions before it stops. binding pays the gas of each device's binding, top_up pays registration costs. Top it up: when it's empty, people who paid for a spot wait, and the spot stays empty for a week once its epoch starts."
+        isPaused: false
+
+      # Someone is waiting for this key now, and nothing is sent until it's funded.
+      - uid: sn-fleet-auto-key-empty
+        title: SnFleetAutoKeyEmpty
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (key) (urnetwork_sn_fleet_auto_relay_waiting{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) and on (key) (max by (key) (urnetwork_sn_fleet_auto_relay_balance_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) < on () group_left () max(urnetwork_sn_fleet_auto_relay_min_balance_tao{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-fleet-auto, severity: page}
+        annotations:
+          summary: "The {{ $labels.key }} key of the Top 200 claim is under its minimum and {{ $values.A }} transactions wait for it. Nothing is sent until it's funded, and a binding that misses its epoch leaves a spot someone paid for empty for a week."
+        isPaused: false
+
+      # A pass is about every two minutes and a transaction is final in about one. Since
+      # when is the row's own: queued, queued again, or sent and not settled.
+      - uid: sn-fleet-auto-relay-stuck
+        title: SnFleetAutoRelayStuck
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (key) (urnetwork_sn_fleet_auto_relay_oldest_waiting_seconds{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""}))))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3600], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "A transaction of the Top 200 claim has waited {{ $values.A }} seconds on the {{ $labels.key }} key, and the later ones of that key wait behind it. The sn board chain dashboard shows the balance and the oldest one; the taskworker log says why ([sn]fleet relay)."
+        isPaused: false
+
+      # One refused binding is normal: the coordinator's mirror was a little behind, and
+      # it's tried again an hour later.
+      - uid: sn-fleet-auto-relay-failing
+        title: SnFleetAutoRelayFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum by (kind) (increase(urnetwork_sn_fleet_auto_relay_settled_total{env="main",service="taskworker",instance!="",status="failed"}[1h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "{{ $values.A }} {{ $labels.kind }} transactions of the Top 200 claim failed in the last hour. For bind the coordinator refused them, for top_up the transfer reverted or was no longer due. The taskworker log and sn_fleet_auto_relay.error say why."
+        isPaused: false
+
+      # The relay and the pass over the claims are only due while the claim is open. A
+      # worker exports 0 until its first pass, so after a roll this waits its 30 minutes.
+      - uid: sn-fleet-auto-relay-no-pass
+        title: SnFleetAutoRelayNoPass
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(time() - max(urnetwork_sn_fleet_auto_relay_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})) and on () (max(urnetwork_sn_fleet_auto_open{env="main",service="taskworker",instance!=""}) == 1)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3600], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "No taskworker has started a relay pass of the Top 200 claim for over an hour. Bindings, top-ups and leaves wait."
+        isPaused: false
+
+      - uid: sn-fleet-auto-claims-no-pass
+        title: SnFleetAutoClaimsNoPass
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(time() - max(urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})) and on () (max(urnetwork_sn_fleet_auto_open{env="main",service="taskworker",instance!=""}) == 1)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3600], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "No taskworker has gone over the claiming networks of the Top 200 claim for over an hour. No device is chosen and no binding is queued."
+        isPaused: false
+
+      - uid: sn-fleet-auto-claims-failing
+        title: SnFleetAutoClaimsFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_sn_fleet_auto_step_errors_total{env="main",service="taskworker",instance!=""}[1h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "The pass over the claiming networks failed {{ $values.A }} times for a network in the last hour. It's tried every five minutes, so one network that always fails counts 12. The taskworker log names it ([sn]fleet auto)."
+        isPaused: false
+
+      # Not the refusals that are the network's own: no device, not needed, had one.
+      - uid: sn-fleet-auto-top-up-refused
+        title: SnFleetAutoTopUpRefused
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum by (result) (increase(urnetwork_sn_fleet_auto_top_up_requests_total{env="main",service="api",instance!="",result=~"unavailable|chain|burn_high"}[1h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "{{ $values.A }} registration top-ups of the Top 200 claim were refused in the last hour: {{ $labels.result }}. unavailable is an unfunded key or gas over the limit, chain a failed read, burn_high a registration burn over the ceiling. People see the claim wait or pay it themselves."
+        isPaused: false
+
+      # The queue never makes one, so any at all is a bug or a row something else wrote.
+      - uid: sn-fleet-auto-over-limit
+        title: SnFleetAutoOverLimit
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_sn_fleet_auto_relay_over_limit_total{env="main",service="taskworker",instance!=""}[1h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-fleet-auto, severity: page}
+        annotations:
+          summary: "The relay of the Top 200 claim refused a transaction that carries more value than its key may send, or pays something other than the transfer precompile. Nothing was sent. The queue never makes one, so look at who wrote the row in sn_fleet_auto_relay before anything else."
+        isPaused: false
+
+      # The hotkey held its UID in time for this epoch, and no device is bound to it.
+      - uid: sn-fleet-auto-spot-empty
+        title: SnFleetAutoSpotEmpty
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max(urnetwork_sn_fleet_auto_networks_without_device{env="main",service="taskworker",instance!="",registered="yes"} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""}))))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "{{ $values.A }} networks registered for a Top 200 spot in time for this epoch and have no bound device, so what they paid for is empty. Their devices left, refused, or weren't bound before the epoch: sn_fleet_auto_member says which."
+        isPaused: false
+
+      # Someone who authorizes and then stops is normal, most of them is not. That's what
+      # it looks like when registering, or seeing who registered, is broken for everyone.
+      - uid: sn-fleet-auto-not-registered
+        title: SnFleetAutoNotRegistered
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(max(urnetwork_sn_fleet_auto_networks_without_device{env="main",service="taskworker",instance!="",registered="no"} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) / max(urnetwork_sn_fleet_auto_authorized_networks{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""}))))) and on () (max(urnetwork_sn_fleet_auto_authorized_networks{env="main",service="taskworker",instance!=""} and on (env, service, block, host, instance) (urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""} == scalar(max(urnetwork_sn_fleet_auto_step_last_pass_timestamp_seconds{env="main",service="taskworker",instance!=""})))) >= 10)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 6h
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "Of the networks that authorized a hotkey for the Top 200, a share of {{ $values.A }} hold no UID after a whole epoch. Either the app can't register, or the census doesn't see who did (urnetwork_sn_fleet_auto_hotkey_read_errors_total)."
+        isPaused: false
+
+      # The census is about every 72 minutes, so three in six hours is most of them.
+      - uid: sn-fleet-auto-hotkeys-unread
+        title: SnFleetAutoHotkeysUnread
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_sn_fleet_auto_hotkey_read_errors_total{env="main",service="taskworker",instance!=""}[6h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-fleet-auto, severity: warn}
+        annotations:
+          summary: "{{ $values.A }} metagraph censuses in six hours couldn't read the UIDs of the hotkeys authorized for the Top 200. A hotkey that just registered isn't seen, so its devices aren't chosen. The one-tap errors panel shows the reason; storage_shape is a runtime upgrade to review."
+        isPaused: false
