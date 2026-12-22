@@ -182,6 +182,39 @@ func TestStatusSamplesKeepTheOperatorTokenToTheFront(t *testing.T) {
 	}
 }
 
+// A deploy's poll sends the first token the services config lists. A poll over
+// plain http has none to send and opens no services config: a host or a test
+// without a vault still polls.
+func TestStatusPollsLoadTheOperatorTokenForHttpsOnly(t *testing.T) {
+	requests := &lbStatusTestRequests{}
+	answer := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.add(r)
+		fmt.Fprint(w, `{"version":"1.2.3","status":"ok"}`)
+	})
+	front := httptest.NewTLSServer(answer)
+	defer front.Close()
+	plain := httptest.NewServer(answer)
+	defer plain.Close()
+	trustLbStatusTestServer(t, front)
+
+	env := setupTestVault(t, lbStatusTestServicesYaml(t, lbStatusTestTokensYaml))
+	if err := pollStatusUntil(env, "svc-a", 1, []string{front.URL + "/front"}, "1.2.3", 0); err != nil {
+		t.Fatal(err)
+	}
+	if served := requests.of("/front"); len(served) != 1 || !slices.Equal(served[0], []string{lbStatusTestTokenOne}) {
+		t.Fatalf("the poll of the front made %d requests, or carried other than the first token", len(served))
+	}
+
+	t.Setenv("WARP_HOME", t.TempDir())
+	t.Setenv("WARP_VAULT_HOME", t.TempDir())
+	if err := pollStatusUntil(env, "svc-a", 1, []string{plain.URL + "/plain"}, "1.2.3", 0); err != nil {
+		t.Fatal(err)
+	}
+	if served := requests.of("/plain"); len(served) != 1 || len(served[0]) != 0 {
+		t.Fatalf("a plain http poll was sent %d times, or carried the token", len(served))
+	}
+}
+
 // Every location of the generated config under the hidden prefix's `/by/`
 // opens with the token check, whatever its shape, and none is served on port
 // 80. The config, which is built into the lb image, holds no token.
