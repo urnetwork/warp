@@ -20,6 +20,11 @@
 #   urnetwork_st_ledger_v2_usage_checkpoint_lag_seconds{epoch_state} and
 #     urnetwork_st_ledger_v2_usage_checkpoint_sample_timestamp_seconds: how far
 #     the usage precompute is behind what it may read, by its newest run.
+#   urnetwork_st_ledger_v2_usage_checkpoint_problems_total{problem}: what the
+#     usage reads found wrong with their stored checkpoints (server
+#     model/st_epoch_usage_checkpoint.go): missing and refused read the epoch
+#     from its start, store_unreadable reads nothing and tries again,
+#     passed_over resumes from an older checkpoint.
 #
 # StLedgerV2CommitWindowAtRisk pages once the newest sync turn finds a window
 # open for 45 minutes with no root. The precompute leaves a build only the
@@ -34,8 +39,15 @@
 # newest precompute is more than 12 hours behind for an hour: the next window's
 # build would read that much. Remedy: the taskworker log ("[st]v2", "usage
 # checkpoint", "ran past its"); a missed window is paid by the next root
-# (VERSION2-FINAL.md §6.4). All quiet on missing data: before a taskworker with
-# these metrics runs, the series are absent.
+# (VERSION2-FINAL.md §6.4). StLedgerV2UsageReadFromStart pages at once, for an
+# hour, when an epoch that should have checkpoints is read from its start: that
+# read is extrapolated to 2.4 to 4.2 hours, most or all of the window of 1,200
+# blocks, so it has to be noticed before the epoch ends. Measured on Main on
+# 2026-12-22, during a base backup: 12 minutes of closes in 18 to 27 s.
+# StLedgerV2UsageCheckpointStoreUnreadable pages once three reads in 15 minutes
+# could not read the checkpoints' store: no epoch is read until it answers. All
+# quiet on missing data: before a taskworker with these metrics runs, the series
+# are absent.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -203,4 +215,80 @@ groups:
         labels: {service: sn-settlement-v2, severity: warn}
         annotations:
           summary: 'The settlement v2 usage precompute of the running epoch is {{ $values.A }} s behind what it may read: the next commit window''s build would read that much usage. The taskworker log shows its runs ("usage checkpoint through", "usage_precompute").'
+        isPaused: false
+
+      - uid: st-ledger-v2-usage-read-from-start
+        title: StLedgerV2UsageReadFromStart
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum by (problem) (increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{env="main",service="taskworker",problem=~"missing|refused"}[1h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement-v2, severity: page}
+        annotations:
+          summary: 'A settlement v2 epoch is read from its start again: its stored usage checkpoints are {{ $labels.problem }} (missing: none is stored any more; refused: none can be used). The read can outlast the epoch''s commit window, and then its root is missed. The taskworker log names the epoch ("v2_usage_read_from_start"). Find what removed or changed them before anything else is changed: the ledger object store, its retention, the platform endpoints, the measurement networks, the amendments file or the earning cutoff.'
+        isPaused: false
+
+      - uid: st-ledger-v2-usage-checkpoint-store-unreadable
+        title: StLedgerV2UsageCheckpointStoreUnreadable
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{env="main",service="taskworker",problem="store_unreadable"}[15m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement-v2, severity: page}
+        annotations:
+          summary: 'The ledger object store could not be read {{ $values.A }} times in 15 minutes, so no epoch''s usage is read ahead and a root''s build does not start. The checkpoints are most likely intact, and the reads go on by themselves once the store answers. The taskworker log has the error ("usage checkpoints could not be read").'
         isPaused: false

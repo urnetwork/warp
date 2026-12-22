@@ -8,12 +8,13 @@ import (
 
 // The settlement v2 commit window rules (2026-11-30, after epoch 7's root
 // missed its window on 2026-11-27) read only taskworker series on main, page
-// on a window at risk, an epoch step timeout or a missed window, warn on a
+// on a window at risk, an epoch step timeout, a missed window, an epoch read
+// from its start again or a checkpoint store that cannot be read, warn on a
 // lagging usage precompute, and are quiet on missing data.
 func TestStLedgerV2RulesShape(t *testing.T) {
 	groups := loadProvisionedAlertGroups(t, "alerting/st-ledger-v2.yml")
 	group, ok := groups["st-ledger-v2"]
-	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" || len(group.Rules) != 4 {
+	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" || len(group.Rules) != 6 {
 		t.Fatalf("st-ledger-v2 group = %+v", group)
 	}
 	for _, c := range []struct {
@@ -34,6 +35,12 @@ func TestStLedgerV2RulesShape(t *testing.T) {
 		{"st-ledger-v2-usage-precompute-behind", "StLedgerV2UsagePrecomputeBehind", "warn", "1h", 43200,
 			[]string{"urnetwork_st_ledger_v2_usage_checkpoint_lag_seconds{", `epoch_state="running"`, "and on (env, service, block, host, instance, epoch_state)", "topk(1, urnetwork_st_ledger_v2_usage_checkpoint_sample_timestamp_seconds{"},
 			[]string{"{{ $values.A }}", "usage checkpoint through"}},
+		{"st-ledger-v2-usage-read-from-start", "StLedgerV2UsageReadFromStart", "page", "0s", 0,
+			[]string{"sum by (problem) (increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{", `problem=~"missing|refused"`, "[1h]))"},
+			[]string{"{{ $labels.problem }}", "v2_usage_read_from_start", "commit window"}},
+		{"st-ledger-v2-usage-checkpoint-store-unreadable", "StLedgerV2UsageCheckpointStoreUnreadable", "page", "0s", 2.5,
+			[]string{"sum(increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{", `problem="store_unreadable"`, "[15m]))"},
+			[]string{"{{ $values.A }}", "usage checkpoints could not be read"}},
 	} {
 		rule := provisionedAlertRuleByUID(t, group, c.uid)
 		if rule.Title != c.title || rule.Labels["service"] != "sn-settlement-v2" || rule.Labels["severity"] != c.severity {
@@ -184,5 +191,51 @@ func TestStLedgerV2UsagePrecomputeBehindEvaluate(t *testing.T) {
 			run("t1", "running", "46800x110", 1000),
 			run("t2", "running", "3600x110", 5000),
 		), evalTime: "100m"},
+	})
+}
+
+// The checkpoint rules on synthetic counters, evaluated at 70 minutes. An epoch
+// read from its start pages for an hour and names why; a checkpoint passed over
+// pages no one. A store that cannot be read pages at the third failure in 15
+// minutes, over every taskworker, and is quiet for one or two.
+func TestStLedgerV2UsageCheckpointProblemsEvaluate(t *testing.T) {
+	groups := loadProvisionedAlertGroups(t, "alerting/st-ledger-v2.yml")
+	// one process's count of a problem: 0, then one more at each minute given
+	counter := func(service string, instance string, problem string, at ...int) map[string]string {
+		values, from := "", 0
+		for count, minute := range append(at, 81) {
+			values += fmt.Sprintf("%dx%d ", count, minute-from-1)
+			from = minute
+		}
+		return map[string]string{`urnetwork_st_ledger_v2_usage_checkpoint_problems_total{` + stLedgerV2AlertLabels(service, instance, fmt.Sprintf(`,problem="%s"`, problem)) + `}`: values}
+	}
+	join := func(maps ...map[string]string) map[string]string {
+		out := map[string]string{}
+		for _, m := range maps {
+			for k, v := range m {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	fromStart := provisionedAlertRuleByUID(t, groups["st-ledger-v2"], "st-ledger-v2-usage-read-from-start")
+	evaluateAlertRuleWithPromtool(t, fromStart, "1m", map[string]string{}, []promtoolAlertCase{
+		{name: "no problem", series: join(counter("taskworker", "t1", "missing"), counter("taskworker", "t1", "refused")), evalTime: "70m"},
+		{name: "none stored 20 minutes ago", series: join(counter("taskworker", "t1", "missing", 50), counter("taskworker", "t1", "refused")), evalTime: "70m",
+			alerts: []map[string]string{{"problem": "missing"}}},
+		{name: "none usable 20 minutes ago", series: join(counter("taskworker", "t1", "missing"), counter("taskworker", "t2", "refused", 50)), evalTime: "70m",
+			alerts: []map[string]string{{"problem": "refused"}}},
+		{name: "65 minutes ago", series: counter("taskworker", "t1", "missing", 5), evalTime: "70m"},
+		{name: "one passed over, and the store away", series: join(counter("taskworker", "t1", "passed_over", 65), counter("taskworker", "t1", "store_unreadable", 60, 62, 64)), evalTime: "70m"},
+		{name: "another service counts one", series: counter("api", "a1", "missing", 60), evalTime: "70m"},
+	})
+	away := provisionedAlertRuleByUID(t, groups["st-ledger-v2"], "st-ledger-v2-usage-checkpoint-store-unreadable")
+	evaluateAlertRuleWithPromtool(t, away, "1m", map[string]string{}, []promtoolAlertCase{
+		{name: "never", series: counter("taskworker", "t1", "store_unreadable"), evalTime: "70m"},
+		{name: "twice in 15 minutes", series: counter("taskworker", "t1", "store_unreadable", 60, 65), evalTime: "70m"},
+		{name: "three times in 15 minutes", series: counter("taskworker", "t1", "store_unreadable", 60, 62, 64), evalTime: "70m", fires: true},
+		{name: "three times over two taskworkers", series: join(counter("taskworker", "t1", "store_unreadable", 60, 64), counter("taskworker", "t2", "store_unreadable", 62)), evalTime: "70m", fires: true},
+		{name: "three times in an hour", series: counter("taskworker", "t1", "store_unreadable", 10, 30, 60), evalTime: "70m"},
+		{name: "three read from the start", series: counter("taskworker", "t1", "missing", 60, 62, 64), evalTime: "70m"},
 	})
 }
