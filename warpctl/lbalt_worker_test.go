@@ -1756,7 +1756,7 @@ func TestLbAltFrontSamplesAreLeftOutOfLbVersionPolls(t *testing.T) {
 	}))
 	t.Cleanup(front.Close)
 
-	statusVersions := sampleStatusVersions(2, []string{nginx.URL, front.URL})
+	statusVersions := sampleStatusVersions("", 2, []string{nginx.URL, front.URL})
 	if want := map[semver.Version]int{*semver.New("2.0.0"): 2}; !reflect.DeepEqual(statusVersions.versions, want) {
 		t.Fatalf("sampled versions %v, want %v", statusVersions.versions, want)
 	}

@@ -9,6 +9,8 @@
 package services
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -31,6 +33,13 @@ type ServicesConfig struct {
 	ExposeAliases    []string          `yaml:"expose_aliases,omitempty"`
 	HiddenPrefixes   []string          `yaml:"hidden_prefixes,omitempty"`
 	LbHiddenPrefixes []string          `yaml:"lb_hidden_prefixes,omitempty"`
+	// Secret: the operator status tokens of the lb's hidden `/by/` routes.
+	// With any set, the lb fronts answer those routes only to a request that
+	// carries one over TLS, so the hidden prefix alone opens nothing. The
+	// fronts take every listed token; warpctl and the monitor send the first.
+	// To replace one, put the new token first and keep the old one listed
+	// until every front has started with both.
+	LbStatusTokens []string `yaml:"lb_status_tokens,omitempty"`
 	// The document-level limits the lb blocks alias. Parsed so a service that
 	// runs without an lb in front of it can apply the same limits itself.
 	DefaultRateLimit *RateLimit `yaml:"default_rate_limit,omitempty"`
@@ -532,6 +541,26 @@ func (self *ServicesConfig) GetLbHiddenPrefix() string {
 		return prefixes[0]
 	}
 	return ""
+}
+
+// The operator status token warpctl's status polls send, or "" for none.
+func (self *ServicesConfig) GetLbStatusToken() string {
+	if len(self.LbStatusTokens) == 0 {
+		return ""
+	}
+	return self.LbStatusTokens[0]
+}
+
+// The lowercase hex sha256 of each operator status token, sorted: what a
+// front is given in place of the tokens. Empty without tokens.
+func (self *ServicesConfig) LbStatusTokenSha256s() []string {
+	tokenSha256s := []string{}
+	for _, token := range self.LbStatusTokens {
+		tokenHash := sha256.Sum256([]byte(token))
+		tokenSha256s = append(tokenSha256s, hex.EncodeToString(tokenHash[:]))
+	}
+	slices.Sort(tokenSha256s)
+	return tokenSha256s
 }
 
 func (self *ServicesConfig) GetLbHiddenPrefixes() []string {

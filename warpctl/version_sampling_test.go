@@ -248,7 +248,7 @@ func TestVersionSamplingPreservesHttpRateLimitFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	statusVersions := sampleStatusVersions(1, []string{server.URL})
+	statusVersions := sampleStatusVersions("", 1, []string{server.URL})
 	if requestCount != 1 {
 		t.Fatalf("rate-limited sample issued %d requests, want 1", requestCount)
 	}
@@ -282,7 +282,7 @@ func TestVersionSamplingRetainsVersionFromErrorStatusPayload(t *testing.T) {
 	}))
 	defer server.Close()
 
-	statusVersions := sampleStatusVersions(1, []string{server.URL})
+	statusVersions := sampleStatusVersions("", 1, []string{server.URL})
 	versionCount := 0
 	for _, count := range statusVersions.versions {
 		versionCount += count

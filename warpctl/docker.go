@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"regexp"
+	"slices"
 	"sort"
 	// "context"
 	"bytes"
@@ -575,7 +577,7 @@ func pollStatusUntil(
 	}
 	startTime := time.Now()
 	for {
-		statusVersions := sampleStatusVersions(sampleCount, statusUrls, fronts...)
+		statusVersions := sampleStatusVersions(statusToken(env, statusUrls), sampleCount, statusUrls, fronts...)
 
 		serviceCount := 0
 		serviceVersions := []semver.Version{}
@@ -659,7 +661,7 @@ func pollStatus(
 	configVersionPercents = map[semver.Version]float32{}
 	errorMessageCounts = map[string]int{}
 
-	statusVersions := sampleStatusVersions(sampleCount, statusUrls, statusFrontAddresses(env, service)...)
+	statusVersions := sampleStatusVersions(statusToken(env, statusUrls), sampleCount, statusUrls, statusFrontAddresses(env, service)...)
 
 	serviceCount := 0
 	serviceVersions := []semver.Version{}
@@ -777,7 +779,37 @@ func placedStatusFrontAddresses(version *services.ServicesConfigVersion, service
 	return addresses
 }
 
-func sampleStatusVersions(sampleCount int, statusUrls []string, fronts ...string) *StatusVersions {
+// The request header of the operator status token, without which an lb front
+// that lists tokens answers its hidden `/by/` routes as unknown paths (server
+// nginx/route_http_operator.go).
+const lbStatusTokenHeader = "X-UR-Status-Token"
+
+// The operator status token the env's services config has warpctl send with the
+// samples of statusUrls, or "" for none. The token goes over https only
+// (sampleStatusVersions), so without an https url there is none to send, and
+// the services config, which holds secrets, is not opened.
+func statusToken(env string, statusUrls []string) string {
+	if !slices.ContainsFunc(statusUrls, statusUrlCarriesToken) {
+		return ""
+	}
+	return getServicesConfig(env).GetLbStatusToken()
+}
+
+// Whether a sample of statusUrl may carry the operator status token: over plain
+// http anyone on the path would read it.
+func statusUrlCarriesToken(statusUrl string) bool {
+	return strings.HasPrefix(statusUrl, "https://")
+}
+
+// The trust of the status samples' TLS connections. Nil verifies against the
+// system roots; a test sets the roots of its own front.
+var sampleStatusTlsConfig *tls.Config
+
+// Samples each status url from new connections. Each request carries token,
+// when it isn't empty, over https only: on plain http anyone on the path would
+// read it. No redirect is followed, since a status route never answers with
+// one and the header would go along to wherever it led.
+func sampleStatusVersions(token string, sampleCount int, statusUrls []string, fronts ...string) *StatusVersions {
 	resultsMutex := sync.Mutex{}
 	versions := map[semver.Version]int{}
 	configVersions := map[semver.Version]int{}
@@ -842,25 +874,27 @@ func sampleStatusVersions(sampleCount int, statusUrls []string, fronts ...string
 		httpClient := &http.Client{
 			Transport: &http.Transport{
 				DialContext:           dial,
+				TLSClientConfig:       sampleStatusTlsConfig.Clone(),
 				TLSHandshakeTimeout:   5 * time.Second,
 				ResponseHeaderTimeout: 5 * time.Second,
 				ExpectContinueTimeout: 1 * time.Second,
 				DisableKeepAlives:     true,
 				MaxIdleConnsPerHost:   -1,
 			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 
-		if front != "" {
-			httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			}
-		}
 		sampleOne := func() *WarpStatusResponse {
 			statusRequest, err := http.NewRequest("GET", statusUrl, nil)
 			if err != nil {
 				return &WarpStatusResponse{
 					Status: "error could not create request",
 				}
+			}
+			if token != "" && statusUrlCarriesToken(statusUrl) {
+				statusRequest.Header.Set(lbStatusTokenHeader, token)
 			}
 
 			var remoteAddr net.Addr
