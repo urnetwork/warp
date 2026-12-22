@@ -36,7 +36,7 @@ func TestStLedgerV2RulesShape(t *testing.T) {
 			[]string{"urnetwork_st_ledger_v2_usage_checkpoint_lag_seconds{", `epoch_state="running"`, "and on (env, service, block, host, instance, epoch_state)", "topk(1, urnetwork_st_ledger_v2_usage_checkpoint_sample_timestamp_seconds{"},
 			[]string{"{{ $values.A }}", "usage checkpoint through"}},
 		{"st-ledger-v2-usage-read-from-start", "StLedgerV2UsageReadFromStart", "page", "0s", 0,
-			[]string{"sum by (problem) (increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{", `problem=~"missing|refused"`, "[1h]))"},
+			[]string{"sum by (problem) (increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{", `problem=~"missing|refused"`, "[1h])) > 0 or max by (problem) (max_over_time(urnetwork_st_ledger_v2_usage_checkpoint_problem_timestamp_seconds{", "> time() - 3600"},
 			[]string{"{{ $labels.problem }}", "v2_usage_read_from_start", "commit window"}},
 		{"st-ledger-v2-usage-checkpoint-store-unreadable", "StLedgerV2UsageCheckpointStoreUnreadable", "page", "0s", 2.5,
 			[]string{"sum(increase(urnetwork_st_ledger_v2_usage_checkpoint_problems_total{", `problem="store_unreadable"`, "[15m]))"},
@@ -196,8 +196,10 @@ func TestStLedgerV2UsagePrecomputeBehindEvaluate(t *testing.T) {
 
 // The checkpoint rules on synthetic counters, evaluated at 70 minutes. An epoch
 // read from its start pages for an hour and names why; a checkpoint passed over
-// pages no one. A store that cannot be read pages at the third failure in 15
-// minutes, over every taskworker, and is quiet for one or two.
+// pages no one. One counted before its process's first scrape, which is no
+// increase of the count, pages by its date. A store that cannot be read pages
+// at the third failure in 15 minutes, over every taskworker, and is quiet for
+// one or two.
 func TestStLedgerV2UsageCheckpointProblemsEvaluate(t *testing.T) {
 	groups := loadProvisionedAlertGroups(t, "alerting/st-ledger-v2.yml")
 	// one process's count of a problem: 0, then one more at each minute given
@@ -218,6 +220,15 @@ func TestStLedgerV2UsageCheckpointProblemsEvaluate(t *testing.T) {
 		}
 		return out
 	}
+	// a process whose first scrape, at minute from, already holds one problem,
+	// met a minute before it, and whose last scrape is at minute to
+	started := func(instance string, problem string, from int, to int) map[string]string {
+		labels := "{" + stLedgerV2AlertLabels("taskworker", instance, fmt.Sprintf(`,problem="%s"`, problem)) + "}"
+		return map[string]string{
+			"urnetwork_st_ledger_v2_usage_checkpoint_problems_total" + labels:            fmt.Sprintf("_x%d 1x%d", from-1, to-from),
+			"urnetwork_st_ledger_v2_usage_checkpoint_problem_timestamp_seconds" + labels: fmt.Sprintf("_x%d %dx%d", from-1, 60*(from-1), to-from),
+		}
+	}
 	fromStart := provisionedAlertRuleByUID(t, groups["st-ledger-v2"], "st-ledger-v2-usage-read-from-start")
 	evaluateAlertRuleWithPromtool(t, fromStart, "1m", map[string]string{}, []promtoolAlertCase{
 		{name: "no problem", series: join(counter("taskworker", "t1", "missing"), counter("taskworker", "t1", "refused")), evalTime: "70m"},
@@ -228,6 +239,12 @@ func TestStLedgerV2UsageCheckpointProblemsEvaluate(t *testing.T) {
 		{name: "65 minutes ago", series: counter("taskworker", "t1", "missing", 5), evalTime: "70m"},
 		{name: "one passed over, and the store away", series: join(counter("taskworker", "t1", "passed_over", 65), counter("taskworker", "t1", "store_unreadable", 60, 62, 64)), evalTime: "70m"},
 		{name: "another service counts one", series: counter("api", "a1", "missing", 60), evalTime: "70m"},
+		{name: "one before the first scrape", series: started("t3", "refused", 50, 80), evalTime: "70m",
+			alerts: []map[string]string{{"problem": "refused"}}},
+		{name: "one before the first scrape of a process that has ended", series: started("t3", "refused", 50, 55), evalTime: "70m",
+			alerts: []map[string]string{{"problem": "refused"}}},
+		{name: "one before the first scrape 65 minutes ago", series: started("t3", "refused", 6, 80), evalTime: "70m"},
+		{name: "one passed over before the first scrape", series: started("t3", "passed_over", 50, 80), evalTime: "70m"},
 	})
 	away := provisionedAlertRuleByUID(t, groups["st-ledger-v2"], "st-ledger-v2-usage-checkpoint-store-unreadable")
 	evaluateAlertRuleWithPromtool(t, away, "1m", map[string]string{}, []promtoolAlertCase{
