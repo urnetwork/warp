@@ -44,10 +44,10 @@ groups:
       # days is judged. 10 days is the longest wait the schedule leaves before a run,
       # Sunday to Thursday's 4, plus the 5.8 days a full copy that reads for
       # its whole 30-hour bound takes at the 11-10 run's rates (README.md
-      # beside bringyour-pg-backup.sh): the most any documented bound allows
-      # short of systemd's 7-day stop. The query is empty only when excused,
-      # so no data is OK; a missing last success still counts from when the
-      # first dump was due.
+      # beside bringyour-pg-backup.sh). A run may take longer than that (the
+      # run rule below has systemd's bound); past 10 days the age pages all the
+      # same. The query is empty only when excused, so no data is OK; a missing
+      # last success still counts from when the first dump was due.
       - uid: db-archive-pg-stale
         title: DbArchivePostgresStale
         condition: B
@@ -94,8 +94,8 @@ groups:
       # failed copies, except while a PostgreSQL run holds the archive lock:
       # then each copy skips by design (result="skipped") and waits for the
       # next day. A run lasts 40 to 75 hours, one that copies the primary in
-      # full up to about 130, systemd stops any at 7 days, and runs can
-      # follow each other, so only 1 to 3 copies a week succeed. The age
+      # full about 95 to 200, systemd stops any at the bound the run rule below
+      # names, and runs can follow each other, so few copies succeed. The age
       # passed 2 days through the runs of 11-05 to 11-07 and of 11-10 to
       # 11-15 (owner, 2026-11-16: skips are by design). So the age is not
       # judged while the newest copy skipped and the PostgreSQL archive was
@@ -238,29 +238,33 @@ groups:
       # on Thursday 2026-11-19, after 18.7). The 11-10 full copy's run took
       # 104.5 hours (19.9 of copy, 50.3 of replay, 29.3 of dump, 5.1 of pack)
       # for a database of about 10.3 TB, and each step grows with the
-      # database: Thursday's is estimated at about 97 hours, and a full
-      # copy's run may now take 110 to 128, past the 120 hours this rule
-      # paged at from 2026-11-15. Each step bounds itself (the copy at 30
-      # hours, the restore at its WAL's bound, at most 5 days) and systemd
-      # stops the run at TimeoutStartSec=7d, when its trap, or else its
-      # ExecStopPost, records the end.
-      # 168 hours in progress (owner, 2026-11-16; 120 from 11-15, 30 before)
-      # is that bound: a run whose stop has not recorded its end within the
-      # rule's 5 minutes, a run kept past 7 days by a longer bound, or a state
-      # no run will clear. Read the run's journal before anything else; while
-      # its replay or its dump moves (the restore logs its progress every 5
-      # minutes), let it finish. Stopping it by hand throws that work away:
-      # the complete copy waits in base/next for the next run to restore all
-      # over again. A Redis copy stops at 6 hours, so for it this can only be
-      # such a state.
+      # database: the 12-04 full copy's took 198. Each step bounds itself (the
+      # copy at 48 hours, the restore at its WAL's bound, at most 14 days) and
+      # systemd stops the run at the unit's TimeoutStartSec, when its trap, or
+      # else its ExecStopPost, records the end.
+      # 21 days in progress (2026-12-23; 168 hours from 2026-11-16, 120 from
+      # 11-15, 30 before) is that bound: TimeoutStartSec=21d in xops
+      # main/ansible/host_files/by-us-fmt-5-edge-6/db-archive/bringyour-pg-backup.service.
+      # Nothing here reads the unit, so a change there changes this rule's
+      # window, count, title and words too: the 168 hours outlived the unit's
+      # 7 days, and paged the 12-04 run, a healthy one, from its 8th day on.
+      # What the rule finds is a run whose stop has not recorded its end within
+      # the rule's 5 minutes, or a state no run will clear. Read the run's
+      # journal before anything else; while its replay or its dump moves (the
+      # restore logs its progress every 5 minutes), let it finish. Stopping it
+      # by hand throws that work away: the complete copy waits in base/next for
+      # the next run to restore all over again. A Redis copy stops at 6 hours,
+      # so for it this can only be such a state, which
+      # DbArchiveRedisHeartbeatStale warns of within 30 hours.
       # The archive's series are joined before the window, so a relabelled
       # series (job db-archive became node) that begins during a run is not
-      # read as a run 168 hours long, and an archive whose series report less
-      # than 144 of the 168 hours is not judged. The uid keeps the old 30h:
+      # read as a run 21 days long, and an archive whose series report less
+      # than 18 of the 21 days is not judged. Two runs less than 10 minutes
+      # apart, the window's step, read as one. The uid keeps the old 30h:
       # Grafana keeps a file-provisioned rule whose uid leaves the file, so a
       # new uid would leave the old rule running beside this one.
       - uid: db-archive-run-over-30h
-        title: DbArchiveRunOver168h
+        title: DbArchiveRunOver21d
         condition: B
         data:
           - refId: A
@@ -269,8 +273,8 @@ groups:
             model:
               editorMode: code
               expr: >-
-                min_over_time(max by (archive) (urnetwork_backup_onsite_in_progress{env="main",host="by-us-fmt-5-edge-6"})[168h:5m])
-                and count_over_time(max by (archive) (urnetwork_backup_onsite_in_progress{env="main",host="by-us-fmt-5-edge-6"})[168h:5m]) > 1728
+                min_over_time(max by (archive) (urnetwork_backup_onsite_in_progress{env="main",host="by-us-fmt-5-edge-6"})[504h:10m])
+                and count_over_time(max by (archive) (urnetwork_backup_onsite_in_progress{env="main",host="by-us-fmt-5-edge-6"})[504h:10m]) > 2592
               instant: true
               range: false
               intervalMs: 1000
@@ -296,7 +300,7 @@ groups:
         for: 5m
         labels: {service: db-archive, severity: page}
         annotations:
-          summary: 'A {{ $labels.archive }} archive run on by-us-fmt-5-edge-6 has been in progress for over 168 hours. An incremental pg run takes 40 to 75 hours; one that copies the primary in full (every 28 days, and the first after a PostgreSQL minor release) takes about 95 to 130, and systemd stops any run at 7 days (168 hours), so this run has outlived that stop or its state is one no run will clear. Read its journal first: a run whose replay or dump still moves is healthy, and stopping it throws that work away.'
+          summary: 'A {{ $labels.archive }} archive run on by-us-fmt-5-edge-6 has been in progress for over 21 days. An incremental pg run takes 40 to 75 hours; one that copies the primary in full (every 28 days, and the first after a PostgreSQL minor release) takes about 95 to 200; a slow replay alone may take 14 days, and systemd stops any run at 21 days, so this run has outlived that stop or its state is one no run will clear. Read its journal first: a run whose replay or dump still moves is healthy, and stopping it throws that work away.'
         isPaused: false
 
       # A full copy refused for want of room (xops bringyour-pg-backup.sh,
@@ -397,7 +401,12 @@ groups:
       # The runway to the floor. A dump stages about twice its 1.3 TB for
       # hours and gives half of it back, so the trend is taken from each
       # hour's highest free space over the day before (no dump dips), over a
-      # week: at that rate, the floor within 14 days warns.
+      # week: at that rate, the floor within 14 days warns. A run's copy of the
+      # primary takes days and stays until the run publishes, so while one is in
+      # progress the week's line runs through that one step and says nothing of
+      # the rate (it warned through the runs of 11-19, 12-04 and 12-21): the
+      # rule is silent then, and DbArchiveRunRoomShort below judges the room
+      # instead (2026-12-23). A missing in-progress series silences nothing.
       - uid: db-archive-runway-short
         title: DbArchiveRunwayShort
         condition: B
@@ -407,7 +416,9 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: 'predict_linear(max_over_time(node_filesystem_avail_bytes{env="main",host="by-us-fmt-5-edge-6",mountpoint="/mnt/archive"}[1d])[7d:1h], 14 * 86400)'
+              expr: >-
+                predict_linear(max_over_time(node_filesystem_avail_bytes{env="main",host="by-us-fmt-5-edge-6",mountpoint="/mnt/archive"}[1d])[7d:1h], 14 * 86400)
+                unless on() (max(urnetwork_backup_onsite_in_progress{env="main",host="by-us-fmt-5-edge-6",archive="pg"}) == 1)
               instant: true
               range: false
               intervalMs: 1000
@@ -436,7 +447,53 @@ groups:
           summary: 'At the past week''s rate, by-us-fmt-5-edge-6 /mnt/archive reaches its 3 TB floor within 14 days (predicted {{ $values.A }} bytes free then).'
         isPaused: false
 
-      # the two rules above only see a pool that reports; the pool not
+      # The room a run in progress has left. Its replay and its dump write the
+      # pool, and at the floor the run stops, publishes nothing and has to
+      # start its restore over. 5.2 TB is the floor plus twice a dump, what a
+      # run keeps back beside its copy before it starts one (copy_room in xops
+      # bringyour-pg-backup.sh). No series says which step the run is in, so a
+      # run near the end of its dump may warn and still finish.
+      - uid: db-archive-run-room-short
+        title: DbArchiveRunRoomShort
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max(node_filesystem_avail_bytes{env="main",host="by-us-fmt-5-edge-6",mountpoint="/mnt/archive"})
+                and on() (max(urnetwork_backup_onsite_in_progress{env="main",host="by-us-fmt-5-edge-6",archive="pg"}) == 1)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [5200000000000], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: db-archive, severity: warn, archive: pg}
+        annotations:
+          summary: 'by-us-fmt-5-edge-6 /mnt/archive has {{ $values.A }} bytes free while a PostgreSQL run is in progress, under 5.2 TB: the 3 TB floor plus room for its dump and the packed copy. At the floor the run stops, publishes nothing and has to start its restore over. Read the bringyour-pg-backup.service journal for the step it is in.'
+        isPaused: false
+
+      # the three rules above only see a pool that reports; the pool not
       # mounted, or its host's shipper down, would hide it
       - uid: db-archive-telemetry-missing
         title: DbArchiveTelemetryMissing
