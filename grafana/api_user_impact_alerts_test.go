@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -133,12 +134,13 @@ func TestApiUserImpactRulesShape(t *testing.T) {
 			title:     "ConnectClientsDropped",
 			service:   "connect",
 			severity:  "page",
-			forPeriod: "1m",
+			forPeriod: "90s",
 			threshold: 0.1,
 			exprParts: []string{
-				`max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"})`,
-				`- sum by (env) (max by (env, host, block, window, ip, protocol) (urnetwork_proxy_window_clients{job="proxy"})))`,
-				`[5m:30s]`,
+				`sum by (env) (last_over_time(urnetwork_connect_connected_clients{job="connect"}[45s]))`,
+				`or sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"})))`,
+				`- sum by (env) (last_over_time(urnetwork_proxy_window_clients{job="proxy"}[30s])))`,
+				`- sum by (env) (last_over_time(urnetwork_proxy_window_clients{job="proxy"}[2m])))[90s:30s])[8m:30s])`,
 			},
 		},
 		{
@@ -451,7 +453,7 @@ func connectWaveThree() []connectProcess {
 
 // User sessions across connect on synthetic histories, beside the hosted
 // proxy's 150,000 window clients, level. A fall of more than a tenth of the
-// users' sessions from their 5-minute high, held for a minute, pages: wave
+// users' sessions from their 8-minute high, held for 90 seconds, pages: wave
 // 1's slow fall of 13% and wave 2's cut. Wave 3, with the total back within
 // a minute, and the router change's 9% over 8 minutes stay quiet, as do the
 // fleet's own movements: a block rolled with its old and new containers both
@@ -483,6 +485,16 @@ func TestConnectClientsDroppedAlertEvaluates(t *testing.T) {
 			connectProcess{host: host, block: "g2", instance: host + "-new", clients: impactJoin(impactHold(0, 41), impactHold(20000, 19))},
 		)
 	}
+	// where a block has two processes, the proxy's sessions are on a process
+	// of their own: spread over the blocks (connectFleetWithProxySeries) they
+	// would be on the old and the new process of a block both, sessions connect
+	// never held
+	beside := func(count int, processes ...connectProcess) map[string]string {
+		series := connectFleetSeries(count, processes...)
+		series[`urnetwork_connect_connected_clients{env="main",service="connect",block="g1",host="host-e",instance="proxy-sessions",job="connect"}`] = impactGauge(proxy(count))
+		maps.Copy(series, proxyWindowClientSeries(proxyBlocks(proxy(count))...))
+		return series
+	}
 	// every process stops reporting at 20 minutes, as in a grafana roll
 	silent := connectBlocks(everyHost, impactHold(20000, 40))
 	for i := range silent {
@@ -491,11 +503,11 @@ func TestConnectClientsDroppedAlertEvaluates(t *testing.T) {
 	evaluateAlertRuleWithPromtool(t, apiUserImpactRule(t, "connect-clients-dropped"), "30s", map[string]string{"env": "main"}, []promtoolAlertCase{
 		{name: "level", series: connectFleetWithProxySeries(60, proxy(60)), evalTime: "29m"},
 		{name: "wave 1", series: connectFleetWithProxySeries(60, proxy(60), waveOne...), evalTime: "25m", fires: true},
-		{name: "wave 2", series: connectFleetWithProxySeries(60, proxy(60), connectWaveTwo()...), evalTime: "21m", fires: true},
+		{name: "wave 2", series: connectFleetWithProxySeries(60, proxy(60), connectWaveTwo()...), evalTime: "21m30s", fires: true},
 		{name: "wave 3 at its 30-second dip", series: connectFleetWithProxySeries(60, proxy(60), connectWaveThree()...), evalTime: "20m"},
 		{name: "the router change", series: connectFleetWithProxySeries(60, proxy(60), routerChange...), evalTime: "28m30s"},
-		{name: "a block rolled", series: connectFleetWithProxySeries(61, proxy(61), roll...), evalTime: "25m"},
-		{name: "a process exiting on every host", series: connectFleetWithProxySeries(60, proxy(60), exits...), evalTime: "26m"},
+		{name: "a block rolled", series: beside(61, roll...), evalTimes: impactEvalTimes(61)},
+		{name: "a process exiting on every host", series: beside(60, exits...), evalTimes: impactEvalTimes(60)},
 		{name: "every series missing", series: connectFleetWithProxySeries(40, proxy(40), silent...), evalTime: "29m"},
 	})
 }
@@ -585,8 +597,191 @@ func TestConnectClientsDroppedLeavesOutHostedProxy(t *testing.T) {
 		{name: "the proxy wave of 2026-12-16 07:58-08:22Z", series: morning, evalTimes: impactEvalTimes(49)},
 		{name: "the proxy wave of 2026-12-16 21:26-21:52Z", series: tonight, evalTimes: impactEvalTimes(53)},
 		{name: "every proxy process replaced at once", series: replaced, evalTimes: impactEvalTimes(60)},
-		{name: "users fall 15% under the proxy's level", series: connectFleetWithProxySeries(60, impactHold(150000, 60), usersFall...), evalTime: "21m", fires: true},
+		{name: "users fall 15% under the proxy's level", series: connectFleetWithProxySeries(60, impactHold(150000, 60), usersFall...), evalTime: "21m30s", fires: true},
 		{name: "users fall 15% while the proxy grows", series: connectFleetWithProxySeries(60, proxyGrows, usersFallSlowly...), evalTime: "25m", fires: true},
+	})
+}
+
+// One block of the hosted proxy through a roll, a sample every 15 seconds in
+// percent of the users' sessions: the old process's window clients until its last sample, and its
+// replacement's.
+type proxyRollBlock struct {
+	old []float64
+	new []float64
+}
+
+// A fleet at 15-second samples, as the processes report: connect's connected
+// clients, shared by 12 blocks, the window clients of the proxy processes
+// that stay, and the proxy blocks that roll, all in percent of the users'
+// sessions, here a thousand of them each.
+func proxyRollSeries(connected []float64, kept []float64, blocks []proxyRollBlock) map[string]string {
+	perBlock := impactThousands(connected...)
+	for i := range perBlock {
+		perBlock[i] /= 12
+	}
+	series := connectFleetSeries(len(connected), connectBlocks([]string{"host-a", "host-b", "host-c", "host-d"}, perBlock)...)
+	processes := []proxyProcess{{host: "proxy-a", block: "kept", instance: "kept", clients: impactThousands(kept...)}}
+	for i, block := range blocks {
+		name := fmt.Sprintf("g%d", i+1)
+		processes = append(processes,
+			proxyProcess{host: "proxy-a", block: name, instance: name + "-old", clients: impactThousands(block.old...), missing: len(connected) - len(block.old)},
+			proxyProcess{host: "proxy-a", block: name, instance: name + "-new", clients: impactThousands(block.new...)},
+		)
+	}
+	maps.Copy(series, proxyWindowClientSeries(processes...))
+	return series
+}
+
+// The first proxy wave of 2026-12-23, 09:14-09:27Z, read from Mimir at
+// 15-second samples and scaled to users' sessions of 100: a third of the
+// proxy's processes roll, here in four blocks by when the old ones stop, from
+// 09:20:02 to 09:21:09. The users' sessions stay level. The rule paged from
+// 09:22Z: until the old processes stop, connect counts the sessions of both
+// and a block counted by its larger process loses the smaller one's, so the
+// users read up to 115; then connect loses the old sessions at once, while the
+// old processes' last values stay in queries.
+//
+// Users falling 15% for good as the old processes stop, and a minute after
+// they have, still page, at the fourth evaluation after the fall, and so do
+// those falling in the third minute after.
+func TestConnectClientsDroppedLeavesOutProxyRoll(t *testing.T) {
+	connected := []float64{286.2, 286.8, 286.6, 286.6, 286.7, 286.9, 286.8, 286.7, 286.9, 288.1, 288.5, 287.5, 287.3, 286.9, 286.2, 285.8, 285.8, 262.9, 287.8, 290.9, 294.5, 296.4, 297.6, 299, 299.8, 293.7, 281.4, 275.2, 268.1, 262.1, 260.8, 264.3, 266.6, 267.8, 270.5, 270.9, 271.8, 272.2, 271.8, 270.9, 269.7, 268.5, 268.1, 267.2, 268.3, 269.1, 268.8, 269.7, 270.1, 270.5, 271.5, 271.2, 271.2}
+	kept := []float64{129.9, 130.3, 130.5, 130.4, 130.3, 130.3, 130.3, 130.8, 131.3, 131.4, 131.3, 131.5, 130.9, 130.6, 130.1, 129.8, 129.7, 120.3, 129.9, 130.7, 131.7, 132.2, 132.7, 132.7, 132.7, 132.3, 131.9, 131.7, 131.5, 131.4, 131.1, 130.6, 130, 129.6, 129.5, 129.5, 129.8, 130.3, 130.7, 130.8, 130.3, 130, 129.6, 129.4, 129.3, 129.4, 129.1, 129, 128.7, 128.2, 127.8, 127.1, 126.8}
+	blocks := []proxyRollBlock{
+		{
+			old: []float64{15.8, 15.8, 15.8, 15.8, 15.8, 15.8, 15.8, 15.9, 15.8, 15.8, 15.9, 15.9, 15.8, 15.8, 15.8, 15.7, 15.7, 15.7, 15.6, 15.4, 15.2, 15, 14.8, 14.5, 14.3, 7.3, 5.7},
+			new: []float64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2, 1.3, 2.1, 2.8, 3.6, 4, 4.3, 4.8, 5.2, 5.8, 6.7, 7.3, 8.2, 9.2, 10.1, 10.6, 11.4, 12.1, 12.3, 12.1, 11.9, 11.8, 11.5, 11.3, 11.2, 10.9, 10.8, 11.1, 11.2, 11.4, 11.7, 12, 12.2, 12.5, 12.7, 12.8, 13.1},
+		},
+		{
+			old: []float64{14.5, 14.5, 14.5, 14.5, 14.5, 14.6, 14.6, 14.6, 14.7, 14.7, 14.8, 14.8, 14.7, 14.8, 14.8, 14.8, 14.8, 14.8, 14.8, 14.6, 14.4, 14.3, 14, 13.8, 13.6, 11.3, 11.1, 2.8},
+			new: []float64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 1.7, 2.6, 3.1, 3.5, 3.8, 4.2, 4.6, 4.8, 5.7, 6.7, 7.5, 8.4, 9.2, 9.8, 10.4, 11.2, 11.3, 11.2, 11, 10.8, 10.6, 10.4, 10.2, 9.9, 9.8, 9.9, 10.2, 10.3, 10.5, 10.8, 11, 11.2, 11.4, 11.7},
+		},
+		{
+			old: []float64{16.6, 16.7, 16.7, 16.7, 16.7, 16.8, 16.8, 16.8, 16.8, 16.8, 16.8, 16.8, 16.7, 16.6, 16.5, 16.3, 16.3, 16.2, 16.4, 16.4, 16.3, 16.1, 15.9, 15.7, 15.4, 15.1, 14.8, 13.3, 8.3, 3.4},
+			new: []float64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.1, 0.8, 1.6, 2.2, 2.9, 3.5, 3.9, 4.3, 4.8, 5.1, 6, 7, 8.1, 9, 10, 10.8, 11.6, 12.2, 12.5, 12.6, 12.5, 12.2, 11.9, 11.8, 11.5, 11.3, 11.3, 11.5, 11.8, 11.9, 12.2, 12.4, 12.7, 12.9, 13.1},
+		},
+		{
+			old: []float64{9, 9.1, 9.1, 9.1, 9.1, 9, 9.1, 9, 9, 9, 9, 9, 9, 8.9, 8.8, 8.8, 8.8, 5.8, 8.8, 8.8, 8.9, 8.8, 8.8, 8.6, 8.5, 8.3, 8.2, 8.1, 7.9, 6.8},
+			new: []float64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.1, 0.7, 1.1, 1.4, 1.7, 1.9, 2.1, 2.3, 2.6, 2.8, 3.5, 4, 4.6, 5.1, 5.5, 5.9, 6.3, 6.6, 6.5, 6.4, 6.3, 6.2, 6.1, 6.1, 6.1, 6.1, 6.2, 6.2, 6.4, 6.5, 6.6, 6.7, 6.8},
+		},
+	}
+	// 15% of the users gone from sample i on
+	usersFall := func(from int) []float64 {
+		fallen := slices.Clone(connected)
+		for i := from; i < len(fallen); i++ {
+			fallen[i] -= 15
+		}
+		return fallen
+	}
+	evaluateAlertRuleWithPromtool(t, apiUserImpactRule(t, "connect-clients-dropped"), "30s", map[string]string{"env": "main"}, []promtoolAlertCase{
+		{name: "the proxy wave of 2026-12-23 09:14-09:27Z", series: proxyRollSeries(connected, kept, blocks), evalTimes: impactEvalTimes(27), seriesInterval: "15s"},
+		{name: "users fall 15% as the old processes stop", series: proxyRollSeries(usersFall(26), kept, blocks), evalTime: "8m", fires: true, seriesInterval: "15s"},
+		{name: "users fall 15% a minute after", series: proxyRollSeries(usersFall(33), kept, blocks), evalTime: "10m", fires: true, seriesInterval: "15s"},
+		{name: "users fall 15% in the third minute after", series: proxyRollSeries(usersFall(40), kept, blocks), evalTime: "12m", fires: true, seriesInterval: "15s"},
+	})
+}
+
+// Connect's own roll at 15-second samples, beside the proxy's level 150,000
+// window clients. Every block's old process drains for 10 minutes while its
+// new one fills: together they hold the block's clients, and the larger of
+// them alone reads half of them at the middle (from 2026-12-21 03:10Z the
+// rule paged for eight such waves). The old processes then exit with 3,000
+// clients each, which the new ones have 15 seconds later while the old
+// values still count: 15% of the users twice for 45 seconds, a high no user
+// ever made (2026-11-29 21:06Z and 21:44Z). And a proxy process that holds
+// half of the window clients reports nothing for 3 minutes, which reads as
+// that many more users until it reports again; a connect host that reports
+// nothing for as long, or for 5 minutes, reads as fewer.
+// All stay quiet.
+func TestConnectClientsDroppedLeavesOutConnectRoll(t *testing.T) {
+	roll := []connectProcess{}
+	for _, host := range []string{"host-a", "host-b", "host-c", "host-d"} {
+		for _, block := range []string{"g1", "g2", "g3"} {
+			roll = append(roll,
+				connectProcess{host: host, block: block, instance: host + "-" + block + "-old", clients: impactJoin(impactHold(20000, 40), impactRamp(20000, 3000, 41)), missing: 39},
+				connectProcess{host: host, block: block, instance: host + "-" + block + "-new", clients: impactJoin(impactHold(0, 40), impactRamp(0, 17000, 41), impactHold(20000, 39))},
+			)
+		}
+	}
+	// the proxy's sessions are spread over the 12 blocks' steady processes
+	pause := connectFleetSeriesCarrying(120, connectProxyShare(impactHold(150000, 120)))
+	maps.Copy(pause, proxyWindowClientSeries(proxyProcess{host: "proxy-a", block: "g1", instance: "a", clients: impactHold(75000, 120)}))
+	silent := make([]string, 120)
+	for i := range silent {
+		silent[i] = "75000"
+		if 60 <= i && i < 72 {
+			silent[i] = "_"
+		}
+	}
+	pause[`urnetwork_proxy_window_clients{env="main",service="proxy",block="g1",host="proxy-b",instance="b",job="proxy",window="quality",ip="ipv4",protocol="dualproto"}`] = promtoolValues(silent)
+	// host-a's three blocks, a quarter of connect's sessions, miss samples
+	hostSilent := func(samples int) map[string]string {
+		series := connectFleetWithProxySeries(120, impactHold(150000, 120))
+		for name := range series {
+			if strings.Contains(name, "connected_clients") && strings.Contains(name, `host="host-a"`) {
+				values := strings.Fields(strings.Repeat("32500 ", 120))
+				for i := 60; i < 60+samples; i++ {
+					values[i] = "_"
+				}
+				series[name] = promtoolValues(values)
+			}
+		}
+		return series
+	}
+	level := connectFleetSeries(120, roll...)
+	level[`urnetwork_connect_connected_clients{env="main",service="connect",block="g1",host="host-e",instance="proxy-sessions",job="connect"}`] = impactGauge(impactHold(150000, 120))
+	maps.Copy(level, proxyWindowClientSeries(proxyBlocks(impactHold(150000, 120))...))
+	evaluateAlertRuleWithPromtool(t, apiUserImpactRule(t, "connect-clients-dropped"), "30s", map[string]string{"env": "main"}, []promtoolAlertCase{
+		{name: "every connect block rolls", series: level, evalTimes: impactEvalTimes(60), seriesInterval: "15s"},
+		{name: "a connect host reports nothing for 3 minutes", series: hostSilent(12), evalTimes: impactEvalTimes(60), seriesInterval: "15s"},
+		{name: "a connect host reports nothing for 5 minutes", series: hostSilent(19), evalTimes: impactEvalTimes(60), seriesInterval: "15s"},
+		{name: "half of the proxy's processes report nothing for 3 minutes", series: pause, evalTimes: impactEvalTimes(60), seriesInterval: "15s"},
+	})
+}
+
+// Users lost together with their processes, at 15-second samples: a stopped
+// process's last value stays in queries for 5 minutes, so the fall shows only
+// after them, and the high must still know the level from before. One of
+// connect's four hosts stops with a quarter of the users, who stay away; and
+// every block of connect is replaced at once, by processes that three quarters
+// of the users come back to. The proxy's sessions are on a host of their own
+// and stay level. Both page within 7 minutes of the loss, whether the last
+// report fell on an evaluation or between two.
+func TestConnectClientsDroppedPagesForUsersLostWithTheirProcesses(t *testing.T) {
+	fleet := func(processes ...connectProcess) map[string]string {
+		series := connectFleetSeries(120, processes...)
+		series[`urnetwork_connect_connected_clients{env="main",service="connect",block="g1",host="host-e",instance="proxy-sessions",job="connect"}`] = impactGauge(impactHold(100000, 120))
+		maps.Copy(series, proxyWindowClientSeries(proxyBlocks(impactHold(100000, 120))...))
+		return series
+	}
+	hosts := []string{"host-a", "host-b", "host-c", "host-d"}
+	// the last reports are samples 0 to last-1
+	hostStops := func(last int) map[string]string {
+		processes := []connectProcess{}
+		for _, process := range connectBlocks(hosts, impactHold(10000, 120)) {
+			if process.host == "host-a" {
+				process.clients, process.missing = impactHold(10000, last), 120-last
+			}
+			processes = append(processes, process)
+		}
+		return fleet(processes...)
+	}
+	allReplaced := func(last int) map[string]string {
+		processes := []connectProcess{}
+		for _, process := range connectBlocks(hosts, impactHold(10000, last)) {
+			before := process
+			before.instance, before.missing = process.instance+"-old", 120-last
+			after := process
+			after.instance, after.clients = process.instance+"-new", impactJoin(impactHold(0, last), impactRamp(2500, 7500, 3), impactHold(7500, 117-last))
+			processes = append(processes, before, after)
+		}
+		return fleet(processes...)
+	}
+	evaluateAlertRuleWithPromtool(t, apiUserImpactRule(t, "connect-clients-dropped"), "30s", map[string]string{"env": "main"}, []promtoolAlertCase{
+		{name: "a host stops for good, last report on an evaluation", series: hostStops(61), evalTime: "22m", fires: true, seriesInterval: "15s"},
+		{name: "a host stops for good, last report between evaluations", series: hostStops(62), evalTime: "22m", fires: true, seriesInterval: "15s"},
+		{name: "all processes replaced, a quarter of the users gone, last report on an evaluation", series: allReplaced(61), evalTime: "22m", fires: true, seriesInterval: "15s"},
+		{name: "all processes replaced, a quarter of the users gone, last report between evaluations", series: allReplaced(62), evalTime: "22m", fires: true, seriesInterval: "15s"},
 	})
 }
 
