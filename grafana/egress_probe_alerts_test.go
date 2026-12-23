@@ -239,6 +239,19 @@ func TestEgressProbeRulesShape(t *testing.T) {
 					`[3d:15m]) >= 50)`,
 				},
 			},
+			{
+				uid: "exits-failing-in-many-countries", title: "ExitsFailingInManyCountries", service: "provider-pool", severity: "warn",
+				forPeriod: "20m", comparison: "gt", threshold: 2,
+				exprParts: []string{
+					`count by (env) (`,
+					// degraded exits still work; only dead ones do not
+					`sum by (env, country) (increase(urnetwork_egress_probe_health_results_total{state!="dead"}[30m]))`,
+					// a country with checks and none that worked is at 0, not missing
+					`or 0 * sum by (env, country) (increase(urnetwork_egress_probe_health_results_total[30m]))`,
+					// each country against itself, small countries not judged
+					`< 0.4 *`, `[24h:30m]) >= 300)`,
+				},
+			},
 		},
 	}
 	for groupName, wantRules := range wantGroups {
@@ -691,6 +704,166 @@ func TestCountryExitsCollapsedEvaluate(t *testing.T) {
 		{name: "none left for 2 hours", series: countries(egressStretch{94, 400}, egressStretch{2, 0}), evalTime: "96h", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "country": "xa"}, cases)
+}
+
+// One country's check results as one taskworker counts them, a sample a
+// minute as a scrape takes them: working of them every `minutes` minutes, a
+// quarter degraded and the rest healthy, and dead, each spread evenly. nil
+// leaves a state without a series, as before its first result.
+func egressHealthResultSeries(country string, instance string, minutes int, working []int, dead []int) map[string]string {
+	series := map[string]string{}
+	add := func(state string, counts []int, share func(count int) int) {
+		if len(counts) == 0 {
+			return
+		}
+		total := 0
+		parts := []string{}
+		for _, count := range counts {
+			step := strconv.FormatFloat(float64(share(count))/float64(minutes), 'f', -1, 64)
+			parts = append(parts, fmt.Sprintf("%d+%sx%d", total, step, minutes-1))
+			total += share(count)
+		}
+		parts = append(parts, strconv.Itoa(total))
+		series[`urnetwork_egress_probe_health_results_total{env="main",job="taskworker",instance="`+instance+`",country="`+country+`",state="`+state+`"}`] = strings.Join(parts, " ")
+	}
+	add("healthy", working, func(count int) int { return count - count/4 })
+	add("degraded", working, func(count int) int { return count / 4 })
+	add("dead", dead, func(count int) int { return count })
+	return series
+}
+
+// The rule over four made-up days, evaluated every 5 minutes once there is a
+// day to compare with: eight countries of different sizes, each with a daily
+// swing of 30 % at its own hours and 10 % of noise. On the third day exits
+// begin to fail in four countries, one country 5 minutes after the other, and
+// recover 5 hours later. The rule fires from an hour after the first until they
+// recover, and is quiet at every other time: also while two countries are down
+// for 2 hours the day before, and all eight for 10 minutes the day after.
+func TestExitsFailingInManyCountriesOverDays(t *testing.T) {
+	rule := egressProbeRule(t, "provider-pool", "exits-failing-in-many-countries")
+	const samplesPerHour = 12
+	const hours = 96
+	within := func(k int, fromMinute int, toMinute int) bool {
+		return fromMinute <= 5*k && 5*k < toMinute
+	}
+	series := map[string]string{}
+	for i, perHalfHour := range []float64{2400, 2000, 1600, 1200, 1000, 800, 600, 200} {
+		working := make([]int, hours*samplesPerHour)
+		dead := make([]int, len(working))
+		for k := range working {
+			swing := 1 + 0.3*math.Sin(2*math.Pi*(float64(k)/(24*samplesPerHour)+float64(i)/8))
+			noise := 1 + 0.01*float64((37*k+11*i)%21-10)
+			count := perHalfHour / 6 * swing * noise
+			if i < 4 && within(k, 60*60+5*i, 65*60) || i < 2 && within(k, 36*60, 38*60) || within(k, 84*60, 84*60+10) {
+				count *= 0.1
+			}
+			working[k] = int(math.Round(count))
+			dead[k] = 50
+		}
+		for name, values := range egressHealthResultSeries(fmt.Sprintf("x%c", 'a'+i), "192.0.2.11", 5, working, dead) {
+			series[name] = values
+		}
+	}
+	every5Minutes := func(fromHour int, toHour int) []string {
+		evalTimes := []string{}
+		for minute := 60 * fromHour; minute <= 60*toHour; minute += 5 {
+			evalTimes = append(evalTimes, fmt.Sprintf("%dm", minute))
+		}
+		return evalTimes
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main"}, []promtoolAlertCase{
+		{name: "before the exits begin to fail", series: series, seriesInterval: "1m", evalTimes: every5Minutes(24, 60)},
+		{name: "from an hour after until they recover", series: series, seriesInterval: "1m", evalTimes: every5Minutes(61, 65), fires: true},
+		{name: "after they recovered", series: series, seriesInterval: "1m", evalTimes: every5Minutes(66, hours)},
+	})
+}
+
+// The rule's edges on 30 hours of five countries at 1,000 working results per
+// half hour and three at 240, under the floor. Three countries down to 0.3, or
+// with nothing but dead results since the taskworkers restarted, warn. One or
+// two countries (CountryExitsCollapsed's), a fall to 0.5, a fall over in 15
+// minutes, small countries, checks that stopped altogether, and a fall the
+// median has followed after half a day are quiet.
+func TestExitsFailingInManyCountriesEvaluate(t *testing.T) {
+	rule := egressProbeRule(t, "provider-pool", "exits-failing-in-many-countries")
+	const sampleCount = 30 * 12
+	level := func(perHalfHour int, share float64, fallMinutes int, backMinutes int) []int {
+		samples := make([]int, sampleCount)
+		for k := range samples {
+			count := float64(perHalfHour) / 6
+			if left := 5 * (sampleCount - k); left <= fallMinutes && backMinutes < left {
+				count *= share
+			}
+			samples[k] = int(math.Round(count))
+		}
+		return samples
+	}
+	dead := level(300, 1, 0, 0)
+	history := func(big func(i int) []int, small []int) map[string]string {
+		series := map[string]string{}
+		for i := range 5 {
+			for name, values := range egressHealthResultSeries(fmt.Sprintf("x%c", 'a'+i), "192.0.2.11", 5, big(i), dead) {
+				series[name] = values
+			}
+		}
+		for i := range 3 {
+			for name, values := range egressHealthResultSeries(fmt.Sprintf("y%c", 'a'+i), "192.0.2.11", 5, small, dead) {
+				series[name] = values
+			}
+		}
+		return series
+	}
+	// the first `count` of the big countries fall to share for the last minutes
+	falling := func(count int, share float64, fallMinutes int, backMinutes int) map[string]string {
+		return history(func(i int) []int {
+			if i < count {
+				return level(1000, share, fallMinutes, backMinutes)
+			}
+			return level(1000, 1, 0, 0)
+		}, level(240, 1, 0, 0))
+	}
+	// the taskworkers restart an hour before the end: the old process's series
+	// end, and in the first `count` countries the new one counts dead results
+	// only, or, stopped, no country has a result of any kind
+	restarted := func(count int, stopped bool) map[string]string {
+		series := map[string]string{}
+		const before = sampleCount - 12
+		for i := range 5 {
+			country := fmt.Sprintf("x%c", 'a'+i)
+			for name, values := range egressHealthResultSeries(country, "192.0.2.11", 5, level(1000, 1, 0, 0)[:before], dead[:before]) {
+				series[name] = values
+			}
+			if stopped {
+				continue
+			}
+			working := level(1000, 1, 0, 0)[before:]
+			if i < count {
+				working = nil
+			}
+			for name, values := range egressHealthResultSeries(country, "192.0.2.12", 5, working, dead[before:]) {
+				series[name] = fmt.Sprintf("_x%d %s", 5*before, values)
+			}
+		}
+		return series
+	}
+	cases := []promtoolAlertCase{
+		{name: "every country at its level", series: falling(0, 1, 0, 0), evalTime: "30h"},
+		{name: "one country without working exits", series: falling(1, 0, 120, 0), evalTime: "30h"},
+		{name: "two countries without working exits", series: falling(2, 0, 120, 0), evalTime: "30h"},
+		{name: "all five down to half", series: falling(5, 0.5, 120, 0), evalTime: "30h"},
+		{name: "all five down for 15 minutes", series: falling(5, 0, 45, 30), evalTime: "30h", evalTimes: []string{"1770m", "1775m", "1780m", "1785m", "1790m", "1795m"}},
+		{name: "three small countries down", series: history(func(int) []int { return level(1000, 1, 0, 0) }, level(240, 0, 120, 0)), evalTime: "30h"},
+		{name: "a restart, every country back at its level", series: restarted(0, false), evalTime: "30h", evalTimes: []string{"1750m", "1760m", "1770m", "1780m", "1790m"}},
+		{name: "checks stopped altogether", series: restarted(0, true), evalTime: "30h", evalTimes: []string{"1750m", "1760m", "1770m", "1780m", "1790m"}},
+		{name: "three countries at 0.35 for 14 hours: the median has followed", series: falling(3, 0.35, 14*60, 0), evalTime: "30h"},
+		{name: "three countries down to 0.3", series: falling(3, 0.3, 90, 0), evalTime: "30h", fires: true},
+		{name: "three countries at 0.35 for 11 hours", series: falling(3, 0.35, 11*60, 0), evalTime: "30h", fires: true},
+		{name: "three countries with dead results only since a restart", series: restarted(3, false), evalTime: "30h", fires: true},
+	}
+	for i := range cases {
+		cases[i].seriesInterval = "1m"
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main"}, cases)
 }
 
 // One url probe process's failure step counters and its outcome counters:
