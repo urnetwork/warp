@@ -229,6 +229,16 @@ func TestEgressProbeRulesShape(t *testing.T) {
 					`sum by (env, bucket) (max by (env, bucket, index) (urnetwork_stats_provider_egress_index{job="taskworker",bucket="quality",index!="none"}))`,
 				},
 			},
+			{
+				uid: "country-exits-collapsed", title: "CountryExitsCollapsed", service: "provider-pool", severity: "warn",
+				forPeriod: "1h", comparison: "lt", threshold: 0.33,
+				exprParts: []string{
+					// three taskworkers can publish a country: the largest copy, never the sum
+					`max by (env, country) (urnetwork_client_score_admitted_providers{job="taskworker",ip_family="any"}) /`,
+					// small countries are not judged
+					`[3d:15m]) >= 50)`,
+				},
+			},
 		},
 	}
 	for groupName, wantRules := range wantGroups {
@@ -643,6 +653,44 @@ func TestProviderQualityPoolCollapsedEvaluate(t *testing.T) {
 		{name: "12-02: down 0.82", series: pools(egressStretch{45, 2400}, egressStretch{3, 432}), evalTime: "48h", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "bucket": "quality"}, cases)
+}
+
+// One country's admitted exits as the score export's taskworkers publish them:
+// identical copies per ip family, with families v4 and v6 the rule leaves out.
+func egressCountryExitSeries(country string, stretches ...egressStretch) map[string]string {
+	name := "urnetwork_client_score_admitted_providers"
+	return egressMerge(
+		egressStatsGauge(name, `,country="`+country+`",ip_family="any"`, stretches...),
+		egressStatsGauge(name, `,country="`+country+`",ip_family="v6"`, egressStretch{hours: 96, value: 0}),
+	)
+}
+
+// The country rule on 4 days of synthetic countries: xa with 400 admitted
+// exits, xb with 1,500, and xc with 10, under the floor. 12-22's fall of one
+// country to 0.03 of its median warns for that country alone, and so does a
+// country with none left. A fall that has not lasted an hour, a fall to 0.4,
+// a fall that recovers inside the hour, the small country losing nine of ten
+// (12-22 in canada: peaks of 100 over a median of 9, then back), and a lower
+// level the median has caught up with are quiet.
+func TestCountryExitsCollapsedEvaluate(t *testing.T) {
+	rule := egressProbeRule(t, "provider-pool", "country-exits-collapsed")
+	countries := func(xa ...egressStretch) map[string]string {
+		return egressMerge(
+			egressCountryExitSeries("xa", xa...),
+			egressCountryExitSeries("xb", egressStretch{96, 1500}),
+			egressCountryExitSeries("xc", egressStretch{80, 10}, egressStretch{8, 100}, egressStretch{8, 1}),
+		)
+	}
+	cases := []promtoolAlertCase{
+		{name: "400 exits", series: countries(egressStretch{96, 400}), evalTime: "96h"},
+		{name: "down to 0.4 for 6 hours", series: countries(egressStretch{90, 400}, egressStretch{6, 160}), evalTime: "96h"},
+		{name: "down to 0.03 for 45 minutes", series: countries(egressStretch{95.25, 400}, egressStretch{0.75, 12}), evalTime: "96h"},
+		{name: "down for 45 minutes, back for 15, down for 45", series: countries(egressStretch{94.25, 400}, egressStretch{0.75, 12}, egressStretch{0.25, 380}, egressStretch{0.75, 12}), evalTime: "96h"},
+		{name: "at the lower level for 40 hours", series: countries(egressStretch{56, 400}, egressStretch{40, 12}), evalTime: "96h"},
+		{name: "12-22: down to 0.03 for 2 hours", series: countries(egressStretch{94, 400}, egressStretch{2, 12}), evalTime: "96h", fires: true},
+		{name: "none left for 2 hours", series: countries(egressStretch{94, 400}, egressStretch{2, 0}), evalTime: "96h", fires: true},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "country": "xa"}, cases)
 }
 
 // One url probe process's failure step counters and its outcome counters:
