@@ -728,3 +728,62 @@ groups:
           summary: "The admitted exits of country {{ $labels.country }} in {{ $labels.env }} have been below a third of their 3-day median for an hour (ratio {{ $values.A }}): clients that pick this country have few good exits."
           description: "Look first at whether other countries fell at the same time: several together point at our side (a connect roll, the probe: EgressProbePassRateDropped, EgressProbeDnsAttemptsFailing) or at the path (EdgeTcpRetransmitsHigh). One country alone is usually one operator's exits: failure_stage in provider_egress_health_history for that country, split by network and by hosting company. An exit that is fixed comes back once 4 of 5 of its checks over 8 hours pass."
         isPaused: false
+
+      # working exits lost in many countries at once: the egress checks'
+      # results that found an exit working (healthy or degraded, not dead) in
+      # 30 minutes, against each country's own median of the last 24 hours.
+      # below 0.4 of it in three countries or more for 20 minutes warns. exits
+      # can begin to fail in several countries hours after a roll that looked
+      # good, and CountryExitsCollapsed waits an hour on a slower gauge; this
+      # rule warns about an hour after the first of them fails.
+      # it counts results, not exits: a failed exit is checked again within a
+      # minute or so, a working one much later. so its fall shows early and
+      # overstates how many exits are gone. a country whose median is under
+      # 300 results in 30 minutes is not judged, since so few swing that far by
+      # themselves. one with checks and no working result counts as 0, also
+      # when a new taskworker has not counted a working one yet. where no
+      # result of any kind is left the checks have stopped, which is
+      # EgressProbeTurnsStalled's. after about half a day at the lower level
+      # the median has followed it, and the rule goes quiet.
+      - uid: exits-failing-in-many-countries
+        title: ExitsFailingInManyCountries
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                count by (env) (
+                (sum by (env, country) (increase(urnetwork_egress_probe_health_results_total{state!="dead"}[30m]))
+                or 0 * sum by (env, country) (increase(urnetwork_egress_probe_health_results_total[30m])))
+                < 0.4 * (quantile_over_time(0.5, (sum by (env, country) (increase(urnetwork_egress_probe_health_results_total{state!="dead"}[30m])))[24h:30m]) >= 300))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 20m
+        labels: {service: provider-pool, severity: warn}
+        annotations:
+          summary: "Exits in {{ $values.A }} countries of {{ $labels.env }} began to fail together: working check results there are below 0.4 of their usual level. Clients that pick these countries may get exits that don't work."
+          description: "Three countries at once are rarely chance. Look first at two things. (1) Is a roll in progress, or did one end in the last hours? Compare the start with the versions running (connect, taskworker, api); a change that let more clients connect or provide can overload exits hours after the roll, so hold the roll and look at what it changed. (2) Is it one operator or many? provider_egress_health_history of the last hour for the countries that fell, split by network and by hosting company. One operator in several countries points at that operator's hosts or at how many of its clients share an address (urnetwork_provider_intent_slot_decisions_total: did over_limit stop?); many operators point at our side: the checks (EgressProbeTurnsStalled, EgressProbeDnsAttemptsFailing) or the path (EdgeTcpRetransmitsHigh). The countries: sum by (country) (increase(urnetwork_egress_probe_health_results_total{state!=\"dead\"}[30m])) over the last day. The alert also goes quiet after about half a day at the lower level, once the median has followed it: check the countries before you call it over."
+        isPaused: false
