@@ -666,3 +666,65 @@ groups:
           summary: "The quality provider pool in {{ $labels.env }} fell more than three quarters below its median of the day before (fall {{ $values.A }})."
           description: "Look first at urnetwork_stats_provider_excluded by reason and the egress probe's pass rate (EgressProbePassRateDropped), then the probe's http/3 and post-quantum legs (urnetwork_url_probe_transport_outcomes_total, urnetwork_url_probe_e2e_outcomes_total)."
         isPaused: false
+
+      # one country's admitted exits (public providers the score export admits
+      # for requests to that country, any ip family) against their median over
+      # the last 3 days. the fleet rules above miss it: on 2026-12-22 brazil
+      # fell from 467 at 17:15Z to 11 at 00:15Z while the fleet total stayed
+      # near its level. every export publishes a count for each country target,
+      # 0 included, and the taskworkers hand the publication over, so the
+      # largest copy (max) is the country's. a third of the median, below it
+      # for an hour, warns. a country whose median is under 50 is not judged:
+      # 16 countries were at or above it, and a small country's count moves
+      # by more than that from one export to the next (a median of 9 with
+      # peaks of 100 on 12-22, in canada).
+      # replayed on 2026-12-16 03:00Z to 12-23 03:00Z in 15-minute steps, it
+      # fires 20 times in 7 countries: 14 of them from 12-21 06:15Z to 12-22
+      # 11:00Z, when brazil, thailand and four european countries fell to
+      # 0.02-0.3 of their medians, twice; hong kong, whose level fell from
+      # 368 to 56 on 12-19 for three days (2); thailand again on 12-22 at
+      # 17:15Z; brazil on 12-22 at 22:35Z; and two falls of brazil on 12-16
+      # and 12-17 that ended within 75 and 30 minutes of firing. a floor of
+      # 20 would have added six countries and 11 alerts. after about a day
+      # and a half at a lower level the median follows it and the rule
+      # resolves. one evaluation took 1.3 seconds on main.
+      - uid: country-exits-collapsed
+        title: CountryExitsCollapsed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env, country) (urnetwork_client_score_admitted_providers{job="taskworker",ip_family="any"})
+                / (quantile_over_time(0.5, (max by (env, country) (urnetwork_client_score_admitted_providers{job="taskworker",ip_family="any"}))[3d:15m]) >= 50)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.33], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: provider-pool, severity: warn}
+        annotations:
+          summary: "The admitted exits of country {{ $labels.country }} in {{ $labels.env }} have been below a third of their 3-day median for an hour (ratio {{ $values.A }}): clients that pick this country have few good exits."
+          description: "Look first at whether other countries fell at the same time: several together point at our side (a connect roll, the probe: EgressProbePassRateDropped, EgressProbeDnsAttemptsFailing) or at the path (EdgeTcpRetransmitsHigh). One country alone is usually one operator's exits: failure_stage in provider_egress_health_history for that country, split by network and by hosting company. An exit that is fixed comes back once 4 of 5 of its checks over 8 hours pass."
+        isPaused: false
