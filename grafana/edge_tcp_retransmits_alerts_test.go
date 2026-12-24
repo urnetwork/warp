@@ -108,56 +108,90 @@ func edgeTcpRetransmitsSeries(hours float64, perSecond func(minute int) float64,
 	return series
 }
 
-// The rule on 8 days whose level follows the hour, 3,600 a second at night and
-// 12,000 from 12:00 to 16:00, judged at 23:00 of the last day. 12-22's rise to
-// 14,000 warns after 10 minutes, also when the three days before it were as
-// bad and when only one earlier day is known. The usual day, its own fourfold
-// rise at noon, twice the level for 8 minutes, 1.8 times it for hours, a rise
-// on a database host alone, and a first day without a baseline are quiet.
-func TestEdgeTcpRetransmitsHighEvaluate(t *testing.T) {
-	rule := edgeTcpRetransmitsRule(t)
-	usual := func(minute int) float64 {
-		if hour := minute / 60 % 24; 12 <= hour && hour < 16 {
-			return 12000
-		}
-		return 3600
+// The histories' last minute, 23:00 of the 8th day.
+const edgeTcpRetransmitsEndMinute = 191 * 60
+
+// The usual level follows the hour: 3,600 a second at night and 12,000 from
+// 12:00 to 16:00.
+func edgeTcpRetransmitsUsual(minute int) float64 {
+	if hour := minute / 60 % 24; 12 <= hour && hour < 16 {
+		return 12000
 	}
-	// 191 hours are 7 days and 23 hours
-	end := 191 * 60
-	last := func(minutes int, level float64) func(minute int) float64 {
-		return func(minute int) float64 {
-			if end-minutes < minute {
-				return level
-			}
-			return usual(minute)
+	return 3600
+}
+
+// The usual days with another level in the last minutes.
+func edgeTcpRetransmitsLast(minutes int, level float64) func(minute int) float64 {
+	return func(minute int) float64 {
+		if edgeTcpRetransmitsEndMinute-minutes < minute {
+			return level
 		}
+		return edgeTcpRetransmitsUsual(minute)
 	}
-	badNights := func(minute int) float64 {
+}
+
+// Judges the rule on one history. Each history is a test and a promtool run of
+// its own, beside the others: promtool computes 48 seconds for 8 days of it,
+// so all of them in one run would need the 5 minutes that a run may take.
+func evaluateEdgeTcpRetransmitsHigh(t *testing.T, testCase promtoolAlertCase) {
+	t.Helper()
+	t.Parallel()
+	evaluateAlertRuleWithPromtool(t, edgeTcpRetransmitsRule(t), edgeTcpRetransmitsAlertInterval, map[string]string{"env": "main"}, []promtoolAlertCase{testCase})
+}
+
+// The usual day is quiet at 23:00 of the last day, and so is its own fourfold
+// rise at noon.
+func TestEdgeTcpRetransmitsHighQuietOnTheUsualDay(t *testing.T) {
+	evaluateEdgeTcpRetransmitsHigh(t, promtoolAlertCase{name: "the usual day, night and noon", series: edgeTcpRetransmitsSeries(191, edgeTcpRetransmitsUsual, nil), evalTime: "191h", evalTimes: []string{"180h30m", "181h"}})
+}
+
+// 14,000 for 8 minutes is shorter than the pending period.
+func TestEdgeTcpRetransmitsHighQuietOnAShortRise(t *testing.T) {
+	evaluateEdgeTcpRetransmitsHigh(t, promtoolAlertCase{name: "14,000 for 8 minutes", series: edgeTcpRetransmitsSeries(191, edgeTcpRetransmitsLast(8, 14000), nil), evalTime: "191h"})
+}
+
+// 1.8 times the level is quiet for hours.
+func TestEdgeTcpRetransmitsHighQuietBelowTwice(t *testing.T) {
+	evaluateEdgeTcpRetransmitsHigh(t, promtoolAlertCase{name: "1.8 times for 3 hours", series: edgeTcpRetransmitsSeries(191, edgeTcpRetransmitsLast(180, 6480), nil), evalTime: "191h"})
+}
+
+// A database host's retransmits are not the service edges'.
+func TestEdgeTcpRetransmitsHighIgnoresADatabaseHost(t *testing.T) {
+	evaluateEdgeTcpRetransmitsHigh(t, promtoolAlertCase{name: "a database host alone", series: edgeTcpRetransmitsSeries(191, edgeTcpRetransmitsUsual, map[string]float64{"by-us-fmt-5-edge-2": 20000}), evalTime: "191h"})
+}
+
+// The first day has no earlier day to compare with.
+func TestEdgeTcpRetransmitsHighQuietWithoutABaseline(t *testing.T) {
+	evaluateEdgeTcpRetransmitsHigh(t, promtoolAlertCase{name: "14,000 in the first day: no baseline", series: edgeTcpRetransmitsSeries(23, func(minute int) float64 {
+		if 22*60 < minute {
+			return 14000
+		}
+		return edgeTcpRetransmitsUsual(minute)
+	}, nil), evalTime: "23h"})
+}
+
+// 12-22's rise to 14,000 warns after 10 minutes.
+func TestEdgeTcpRetransmitsHighFiresOnTheCarrierLoss(t *testing.T) {
+	evaluateEdgeTcpRetransmitsHigh(t, promtoolAlertCase{name: "12-22: 14,000 for 20 minutes", series: edgeTcpRetransmitsSeries(191, edgeTcpRetransmitsLast(20, 14000), nil), evalTime: "191h", fires: true})
+}
+
+// It warns also when the three nights before were as bad.
+func TestEdgeTcpRetransmitsHighFiresOnTheFourthBadNight(t *testing.T) {
+	evaluateEdgeTcpRetransmitsHigh(t, promtoolAlertCase{name: "the fourth bad night in a row", series: edgeTcpRetransmitsSeries(191, func(minute int) float64 {
 		day, hour := minute/60/24, minute/60%24
 		if 4 <= day && 20 <= hour {
 			return 14000
 		}
-		return usual(minute)
-	}
-	cases := []promtoolAlertCase{
-		{name: "the usual day, night and noon", series: edgeTcpRetransmitsSeries(191, usual, nil), evalTime: "191h", evalTimes: []string{"180h30m", "181h"}},
-		{name: "14,000 for 8 minutes", series: edgeTcpRetransmitsSeries(191, last(8, 14000), nil), evalTime: "191h"},
-		{name: "1.8 times for 3 hours", series: edgeTcpRetransmitsSeries(191, last(180, 6480), nil), evalTime: "191h"},
-		{name: "a database host alone", series: edgeTcpRetransmitsSeries(191, usual, map[string]float64{"by-us-fmt-5-edge-2": 20000}), evalTime: "191h"},
-		{name: "14,000 in the first day: no baseline", series: edgeTcpRetransmitsSeries(23, func(minute int) float64 {
-			if 22*60 < minute {
-				return 14000
-			}
-			return usual(minute)
-		}, nil), evalTime: "23h"},
-		{name: "12-22: 14,000 for 20 minutes", series: edgeTcpRetransmitsSeries(191, last(20, 14000), nil), evalTime: "191h", fires: true},
-		{name: "the fourth bad night in a row", series: edgeTcpRetransmitsSeries(191, badNights, nil), evalTime: "191h", fires: true},
-		{name: "14,000 on the second day", series: edgeTcpRetransmitsSeries(47, func(minute int) float64 {
-			if 46*60 < minute {
-				return 14000
-			}
-			return usual(minute)
-		}, nil), evalTime: "47h", fires: true},
-	}
-	evaluateAlertRuleWithPromtool(t, rule, edgeTcpRetransmitsAlertInterval, map[string]string{"env": "main"}, cases)
+		return edgeTcpRetransmitsUsual(minute)
+	}, nil), evalTime: "191h", fires: true})
+}
+
+// It warns also when only one earlier day is known.
+func TestEdgeTcpRetransmitsHighFiresOnTheSecondDay(t *testing.T) {
+	evaluateEdgeTcpRetransmitsHigh(t, promtoolAlertCase{name: "14,000 on the second day", series: edgeTcpRetransmitsSeries(47, func(minute int) float64 {
+		if 46*60 < minute {
+			return 14000
+		}
+		return edgeTcpRetransmitsUsual(minute)
+	}, nil), evalTime: "47h", fires: true})
 }
