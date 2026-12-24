@@ -37,6 +37,7 @@ func TestRevokedKeyTokensRuleShape(t *testing.T) {
 // The refusals every day brings, other causes, a restart and a process without
 // the cause stay quiet.
 func TestRevokedKeyTokensRuleEvaluates(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/revoked-key-tokens.yml")
 	rule := provisionedAlertRuleByUID(t, groups["revoked-key-tokens"], "revoked-key-tokens")
 	process := func(service, instance, cause string) string {
@@ -60,6 +61,7 @@ func TestRevokedKeyTokensRuleEvaluates(t *testing.T) {
 // sign one (server session/derived_key.go) and pages on any of them. Links of
 // old emails never page.
 func TestDerivedTokenKeyNotAllowedRule(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/revoked-key-tokens.yml")
 	rule := provisionedAlertRuleByUID(t, groups["revoked-key-tokens"], "derived-token-key-not-allowed")
 	if rule.Title != "DerivedTokenKeyNotAllowed" || rule.Labels["severity"] != "page" || rule.For != "0s" {
@@ -77,6 +79,8 @@ func TestDerivedTokenKeyNotAllowedRule(t *testing.T) {
 		{name: "one at minute 20", series: map[string]string{series("connect", "i1", "validator_class", "not_allowed"): "0x19 1x20"}, evalTime: "20m", evalTimes: []string{"25m"}, fires: true},
 		{name: "10 minutes after the last", series: map[string]string{series("connect", "i1", "validator_class", "not_allowed"): "0x19 1x20"}, evalTime: "35m"},
 		{name: "links of old emails", series: map[string]string{series("connect", "i1", "onboarding", "not_allowed"): "0+3x40", series("connect", "i1", "email_unsubscribe", "not_allowed"): "0+3x40"}, evalTime: "30m"},
+		{name: "a process of a build without the counter", series: map[string]string{`urnetwork_auth_jwt_rejections_total{env="main",service="connect",block="g1",host="h1",instance="i1",job="connect",cause="signature"}`: "0+3x40"}, evalTime: "30m"},
+		{name: "a new process beside one without the counter", series: map[string]string{`urnetwork_auth_jwt_rejections_total{env="main",service="connect",block="g1",host="h1",instance="i1",job="connect",cause="signature"}`: "0+3x40", series("connect", "i2", "validator_class", "not_allowed"): "_x20 0x20"}, evalTime: "30m"},
 		{name: "accepted and unknown keys", series: map[string]string{series("connect", "i1", "validator_class", "signing"): "0+90x40", series("connect", "i1", "validator_class", "previous"): "0+9x40", series("connect", "i1", "validator_class", "none"): "0+9x40"}, evalTime: "30m"},
 	})
 }
