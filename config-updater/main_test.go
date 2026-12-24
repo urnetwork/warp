@@ -304,6 +304,46 @@ func TestUpdateConfigReplacesUnfinishedDirectory(t *testing.T) {
 	checkTestMissing(t, stagingPath)
 }
 
+// Killed runs for other versions left their directories, one with a link to the
+// published version. They go, also when this run has nothing to publish, and
+// nothing else in the config directory does.
+func TestUpdateConfigRemovesUnfinishedOtherVersions(t *testing.T) {
+	dir := t.TempDir()
+	sourceDir, destDir := filepath.Join(dir, "source"), filepath.Join(dir, "dest")
+	files := map[string]testFile{"a.yml": {"a\n", 0644}}
+	writeTestTree(t, filepath.Join(sourceDir, "1.0.0"), files)
+	writeTestTree(t, filepath.Join(destDir, "1.0.0"), files)
+	unfinishedNames := []string{"0.9.0-host+5.tmp", "2.0.0.tmp"}
+	for _, name := range unfinishedNames {
+		writeTestTree(t, filepath.Join(destDir, name), map[string]testFile{"models/a.litertlm": {"mod", 0600}})
+		if err := os.Link(filepath.Join(destDir, "1.0.0", "a.yml"), filepath.Join(destDir, name, "a.yml")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	otherPath := filepath.Join(dir, "other")
+	writeTestTree(t, otherPath, files)
+	writeTestTree(t, filepath.Join(destDir, "notes.tmp"), files)
+	writeTestTree(t, destDir, map[string]testFile{"3.0.0.tmp": {"a file\n", 0644}})
+	if err := os.Symlink(otherPath, filepath.Join(destDir, "4.0.0.tmp")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := updateConfig(sourceDir, destDir, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range unfinishedNames {
+		checkTestMissing(t, filepath.Join(destDir, name))
+	}
+	checkTestTree(t, filepath.Join(destDir, "1.0.0"), files)
+	checkTestTree(t, filepath.Join(destDir, "notes.tmp"), files)
+	checkTestTree(t, otherPath, files)
+	for _, name := range []string{"3.0.0.tmp", "4.0.0.tmp"} {
+		if _, err := os.Lstat(filepath.Join(destDir, name)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 // A version that cannot be copied leaves nothing behind, and the others go on.
 func TestUpdateConfigRemovesVersionThatFailed(t *testing.T) {
 	dir := t.TempDir()
@@ -464,4 +504,59 @@ func TestUpdateConfigWaitsForAnotherUpdater(t *testing.T) {
 	}
 	checkTestTree(t, filepath.Join(destDir, "2.0.0"), files)
 	checkTestMissing(t, filepath.Join(destDir, "2.0.0.tmp"))
+}
+
+// An updater for another version leaves the directory of a running one alone,
+// and starts only when that one has published it.
+func TestUpdateConfigLeavesDirectoryOfRunningUpdater(t *testing.T) {
+	dir := t.TempDir()
+	sourceDir, nextSourceDir, destDir := filepath.Join(dir, "source"), filepath.Join(dir, "next"), filepath.Join(dir, "dest")
+	files := map[string]testFile{"a.yml": {"a\n", 0644}, "m.yml": {"m\n", 0644}, "z.yml": {"z\n", 0644}}
+	nextFiles := map[string]testFile{"a.yml": files["a.yml"], "m.yml": files["m.yml"], "z.yml": {"z3\n", 0644}}
+	writeTestTree(t, filepath.Join(sourceDir, "2.0.0"), map[string]testFile{"a.yml": files["a.yml"], "z.yml": files["z.yml"]})
+	writeTestTree(t, filepath.Join(nextSourceDir, "3.0.0"), nextFiles)
+	// what an earlier run left goes when the first updater starts, and not later
+	writeTestTree(t, filepath.Join(destDir, "1.0.0.tmp"), files)
+
+	running, pipe := startBlockedTestProcess(t, sourceDir, destDir)
+	checkTestMissing(t, filepath.Join(destDir, "1.0.0.tmp"))
+	unfinishedPath := filepath.Join(destDir, "2.0.0.tmp", "a.yml")
+	unfinishedInfo, err := os.Lstat(unfinishedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, nextLogs := startTestProcess(t, nextSourceDir, destDir)
+	line, err := nextLogs.ReadString('\n')
+	if err != nil || !strings.Contains(line, "Waiting for another config-updater") {
+		t.Fatalf("the next updater does not wait: %q, %v", line, err)
+	}
+	if info, err := os.Lstat(unfinishedPath); err != nil || !os.SameFile(info, unfinishedInfo) {
+		t.Fatalf("the running updater's file is gone or another one: %v", err)
+	}
+
+	if _, err := pipe.WriteString("m\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := running.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	var nextLog bytes.Buffer
+	if _, err := nextLog.ReadFrom(nextLogs); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(nextLog.String(), "Removing") {
+		t.Errorf("the next updater removed a directory:\n%s", &nextLog)
+	}
+	checkTestTree(t, filepath.Join(destDir, "2.0.0"), files)
+	checkTestTree(t, filepath.Join(destDir, "3.0.0"), nextFiles)
+	// made by the running updater before the other one started
+	if info, err := os.Lstat(filepath.Join(destDir, "2.0.0", "a.yml")); err != nil || !os.SameFile(info, unfinishedInfo) {
+		t.Errorf("the published file is not the one the running updater made: %v", err)
+	}
 }

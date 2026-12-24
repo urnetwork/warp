@@ -53,6 +53,9 @@ in step 3, and every other file is copied. So the versions on a host share the
 files that did not change between them. Nothing may write to a file of a
 published version in place, since that would change it in other versions too.
 Removing a version is safe: a file stays until its last version goes.
+
+A run that was killed leaves its `<version>.tmp`, which can hold several GB. The
+next run removes it, whatever version that run is for.
 */
 func main() {
 	usage := `Warp control. Fluid iteration and zero downtime continuous release.
@@ -91,6 +94,7 @@ func updateConfig(sourceDir string, destDir string, sharedDir string) error {
 		Err.Printf("Cannot lock %s. Another config-updater may run beside this one. (%s)\n", destDir, err)
 	} else {
 		defer destLock.Close()
+		removeUnfinishedVersions(destDir)
 	}
 
 	for _, entry := range entries {
@@ -167,6 +171,31 @@ func lockDir(dir string) (*os.File, error) {
 		return nil, err
 	}
 	return dirFile, nil
+}
+
+// Removes the unfinished directory of every version in `destDir`. The caller
+// must hold the lock on `destDir`: an updater holds it for as long as it builds
+// a version, so a directory found here belongs to a run that has ended.
+func removeUnfinishedVersions(destDir string) {
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		Err.Printf("Cannot list the versions in %s. (%s)\n", destDir, err)
+		return
+	}
+	for _, entry := range entries {
+		versionStr, staging := strings.CutSuffix(entry.Name(), stagingSuffix)
+		if !staging || !entry.IsDir() {
+			continue
+		}
+		if _, err := semver.NewVersion(versionStr); err != nil {
+			continue
+		}
+		unfinishedPath := filepath.Join(destDir, entry.Name())
+		Err.Printf("Removing the partial directory of a run that ended. (%s)\n", unfinishedPath)
+		if err := os.RemoveAll(unfinishedPath); err != nil {
+			Err.Printf("Error removing partial directory. (%s)\n", err)
+		}
+	}
 }
 
 // The newest complete version in `destDir`, or empty where there is none. It
