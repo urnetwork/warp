@@ -78,9 +78,8 @@ Options:
 	}
 }
 
-// updateConfig runs the sequence above for each version in `sourceDir`. A
-// version that fails is logged and left out, and the others go on. An empty
-// `sharedDir` is none.
+// Runs the sequence above for each version in `sourceDir`. A version that fails
+// is logged and left out, and the others go on. An empty `sharedDir` is none.
 func updateConfig(sourceDir string, destDir string, sharedDir string) error {
 	entries, err := os.ReadDir(sourceDir)
 	if err != nil {
@@ -143,8 +142,8 @@ func updateConfig(sourceDir string, destDir string, sharedDir string) error {
 	return nil
 }
 
-// lockDir waits until no other config-updater holds `dir`, and holds it until
-// the returned file is closed or the process ends. The run worker starts a new
+// Waits until no other config-updater holds `dir`, and holds it until the
+// returned file is closed or the process ends. The run worker starts a new
 // container before it stops the one it replaces. For the same version both
 // would build the same directory, and the first to finish would publish what
 // the other has only half copied.
@@ -170,9 +169,9 @@ func lockDir(dir string) (*os.File, error) {
 	return dirFile, nil
 }
 
-// newestConfigPath is the newest complete version in `destDir`, or empty where
-// there is none. It only chooses which files are compared, so an unreadable
-// directory costs copies and nothing else.
+// The newest complete version in `destDir`, or empty where there is none. It
+// only chooses which files are compared, so an unreadable directory costs
+// copies and nothing else.
 func newestConfigPath(destDir string) string {
 	entries, err := os.ReadDir(destDir)
 	if err != nil {
@@ -197,9 +196,9 @@ func newestConfigPath(destDir string) string {
 	return newestPath
 }
 
-// compareConfigVersions is the order in which warpctl's run worker picks the
-// version to mount (semverCmpWithBuild in warpctl/util.go): the build metadata
-// decides between equal numbers, and a pre-release does not count.
+// The order in which warpctl's run worker picks the version to mount
+// (semverCmpWithBuild in warpctl/util.go): the build metadata decides between
+// equal numbers, and a pre-release does not count.
 func compareConfigVersions(a semver.Version, b semver.Version) int {
 	return cmp.Or(
 		cmp.Compare(a.Major, b.Major),
@@ -209,7 +208,7 @@ func compareConfigVersions(a semver.Version, b semver.Version) int {
 	)
 }
 
-// configCopy counts what copyConfig did, for the log.
+// Counts what copyConfig did, for the log.
 type configCopy struct {
 	linkCount     int
 	linkByteCount int64
@@ -233,11 +232,10 @@ func (self *configCopy) String() string {
 	return summary
 }
 
-// copyConfig builds `targetRootPath` from the trees at `sourceRootPaths`. A
-// file that is the same at its path in `previousRootPath` becomes a hard link
-// to that one. Where a link is not possible, such as on another filesystem, it
-// is copied. An empty `previousRootPath` is none. No two sources may have the
-// same file.
+// Builds `targetRootPath` from the trees at `sourceRootPaths`. A file that is
+// the same at its path in `previousRootPath` becomes a hard link to that one.
+// Where a link is not possible, such as on another filesystem, it is copied. An
+// empty `previousRootPath` is none. No two sources may have the same file.
 func copyConfig(sourceRootPaths []string, previousRootPath string, targetRootPath string) (*configCopy, error) {
 	configCopy := &configCopy{}
 	for _, sourceRootPath := range sourceRootPaths {
@@ -282,15 +280,14 @@ func copyConfig(sourceRootPaths []string, previousRootPath string, targetRootPat
 	return configCopy, nil
 }
 
-// isSameFile is whether the regular file at `previousPath` has the size, mode
-// and content of the one at `sourcePath`. A file that cannot be read is not the
-// same.
+// Whether the regular file at `previousPath` has the size, mode and content of
+// the one at `sourcePath`. A file that cannot be read is not the same.
 //
 // The content is read in full at every update, large files too. Nothing cheaper
-// proves it: a published file's time is when it was copied, and a version in its
-// path is only a promise. Reading costs less than the copy it saves, needs two
-// small buffers, and finds a file that was damaged or edited on the host, which
-// a link would pass on to every later version.
+// proves it: a published file's time is when it was copied, and a version in
+// its path is only a promise. Reading costs less than the copy it saves, needs
+// two small buffers, and finds a file that was damaged or edited on the host,
+// which a link would pass on to every later version.
 func isSameFile(sourcePath string, previousPath string) bool {
 	previousInfo, err := os.Lstat(previousPath)
 	if err != nil || !previousInfo.Mode().IsRegular() {
@@ -326,12 +323,11 @@ func isSameFile(sourcePath string, previousPath string) bool {
 	}
 }
 
-// copyFile streams `sourcePath` into a new file with the same mode, whatever
-// the umask, so that the next update finds the mode unchanged. It never opens a
-// file that exists, since that one could be a link to an older version's. The
-// content is on the disk when it returns: a power loss after the version is
-// published must not leave a file short, because a published version is not
-// copied again.
+// Streams `sourcePath` into a new file with the same mode, whatever the umask,
+// so that the next update finds the mode unchanged. It never opens a file that
+// exists, since that one could be a link to an older version's. The content is
+// on the disk when it returns: a power loss after the version is published must
+// not leave a file short, because a published version is not copied again.
 func copyFile(sourcePath string, targetPath string) (byteCount int64, returnErr error) {
 	source, err := os.Open(sourcePath)
 	if err != nil {

@@ -30,7 +30,7 @@ type testFile struct {
 	mode    os.FileMode
 }
 
-// writeTestTree makes the files under `rootPath` with exactly these modes.
+// Makes the files under `rootPath` with exactly these modes.
 func writeTestTree(t *testing.T, rootPath string, files map[string]testFile) {
 	t.Helper()
 	for relPath, file := range files {
@@ -47,7 +47,7 @@ func writeTestTree(t *testing.T, rootPath string, files map[string]testFile) {
 	}
 }
 
-// checkTestTree fails unless `rootPath` holds these files and no others.
+// Fails unless `rootPath` holds these files and no others.
 func checkTestTree(t *testing.T, rootPath string, files map[string]testFile) {
 	t.Helper()
 	fileCount := 0
@@ -370,7 +370,7 @@ func TestCopyConfigCopiesAcrossFilesystems(t *testing.T) {
 	}
 }
 
-// startBlockedTestProcess starts an updater for version 2.0.0 that has made
+// Starts an updater for version 2.0.0 that has made
 // a.yml and waits for the content of m.yml. The returned file is where that
 // content goes.
 func startBlockedTestProcess(t *testing.T, sourceDir string, destDir string) (*exec.Cmd, *os.File) {
