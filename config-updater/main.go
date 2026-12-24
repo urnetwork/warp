@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 
 	"github.com/coreos/go-semver/semver"
 	"github.com/docopt/docopt-go"
@@ -24,18 +29,36 @@ func init() {
 	Err = log.New(os.Stderr, "", log.Ldate|log.Ltime|log.Lshortfile)
 }
 
+// The name of a version that is still being built ends in this. warpctl's run
+// worker mounts no such directory.
+const stagingSuffix = ".tmp"
+
+// The buffer of each of the two files that isSameFile compares.
+const compareByteCount = 64 * 1024
+
 /*
-copy all dirs recursively from `/root/config/*` to `/srv/warp/config` in a safe sequence:
-1. if `/srv/warp/config/<dir>` exixts, stop
-2. if `/srv/warp/config/<dir>.tmp` exists, remove it
-3. copy to `/srv/warp/config/<dir>.tmp`
-4. mv `/srv/warp/config/<dir>.tmp` to `/srv/warp/config/<dir>`
+Puts every config version of the image, `<source_dir>/<version>`, on the host
+as `<dest_dir>/<version>`, in a safe sequence:
+ 1. if `<dest_dir>/<version>` exists, stop
+ 2. if `<dest_dir>/<version>.tmp` exists, remove it
+ 3. build `<dest_dir>/<version>.tmp`
+ 4. mv `<dest_dir>/<version>.tmp` to `<dest_dir>/<version>`
+
+The files of `<shared_dir>` belong to every version of the image. The image
+keeps large files there that rarely change, in a layer of their own (see the
+Dockerfile).
+
+A file that the newest complete version on the host already has is hard linked
+in step 3, and every other file is copied. So the versions on a host share the
+files that did not change between them. Nothing may write to a file of a
+published version in place, since that would change it in other versions too.
+Removing a version is safe: a file stays until its last version goes.
 */
 func main() {
 	usage := `Warp control. Fluid iteration and zero downtime continuous release.
 
 Usage:
-    config-updater <source_dir> <dest_dir>
+    config-updater <source_dir> <dest_dir> [<shared_dir>]
 
 Options:
     -h --help                  Show this screen.
@@ -48,31 +71,49 @@ Options:
 
 	sourceDir, _ := opts.String("<source_dir>")
 	destDir, _ := opts.String("<dest_dir>")
+	sharedDir, _ := opts.String("<shared_dir>")
 
-	entries, err := os.ReadDir(sourceDir)
-	if err != nil {
+	if err := updateConfig(sourceDir, destDir, sharedDir); err != nil {
 		panic(err)
 	}
+}
 
-	rootPaths := map[*semver.Version]string{}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			versionStr := entry.Name()
-			if version, err := semver.NewVersion(versionStr); err == nil {
-				rootPaths[version] = filepath.Join(sourceDir, versionStr)
-			} else {
-				Err.Printf("Ignoring non-version dir (%s)\n", versionStr)
-			}
-		}
+// updateConfig runs the sequence above for each version in `sourceDir`. A
+// version that fails is logged and left out, and the others go on. An empty
+// `sharedDir` is none.
+func updateConfig(sourceDir string, destDir string, sharedDir string) error {
+	entries, err := os.ReadDir(sourceDir)
+	if err != nil {
+		return err
 	}
 
-	for version, rootPath := range rootPaths {
+	destLock, err := lockDir(destDir)
+	if err != nil {
+		Err.Printf("Cannot lock %s. Another config-updater may run beside this one. (%s)\n", destDir, err)
+	} else {
+		defer destLock.Close()
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		version, err := semver.NewVersion(entry.Name())
+		if err != nil {
+			Err.Printf("Ignoring non-version dir (%s)\n", entry.Name())
+			continue
+		}
+		sourceRootPaths := []string{filepath.Join(sourceDir, entry.Name())}
+		if sharedDir != "" {
+			sourceRootPaths = append(sourceRootPaths, sharedDir)
+		}
+
 		targetRootPath := filepath.Join(destDir, version.String())
 		if _, err := os.Stat(targetRootPath); !errors.Is(err, os.ErrNotExist) {
 			Err.Printf("Target path already exists. Will not copy. (%s)\n", targetRootPath)
 			continue
 		}
-		targetTempRootPath := filepath.Join(destDir, fmt.Sprintf("%s.tmp", version.String()))
+		targetTempRootPath := targetRootPath + stagingSuffix
 		if _, err := os.Stat(targetTempRootPath); !errors.Is(err, os.ErrNotExist) {
 			Err.Printf("Removing existing partial directory. (%s)\n", targetTempRootPath)
 			if err := os.RemoveAll(targetTempRootPath); err != nil {
@@ -80,38 +121,243 @@ Options:
 				continue
 			}
 		}
-		Err.Printf("Copy %s -> %s\n", rootPath, targetTempRootPath)
-		err := copyConfig(rootPath, targetTempRootPath)
+
+		previousRootPath := newestConfigPath(destDir)
+		Err.Printf("Copy %s -> %s (previous version %q)\n", strings.Join(sourceRootPaths, ", "), targetTempRootPath, previousRootPath)
+		configCopy, err := copyConfig(sourceRootPaths, previousRootPath, targetTempRootPath)
 		if err != nil {
 			Err.Printf("Error during copy. Version %s will not be deployed. (%s)\n", version.String(), err)
+			// a later version has another name and would leave this one on what may be a full disk
+			if err := os.RemoveAll(targetTempRootPath); err != nil {
+				Err.Printf("Error removing partial directory. (%s)\n", err)
+			}
 			continue
 		}
+		Err.Printf("%s\n", configCopy)
 		Err.Printf("Move %s -> %s\n", targetTempRootPath, targetRootPath)
 		err = os.Rename(targetTempRootPath, targetRootPath)
 		if err != nil {
 			Err.Printf("Error during move. Version %s will not be deployed. (%s)\n", version.String(), err)
 		}
 	}
+	return nil
 }
 
-func copyConfig(sourceRootPath string, targetRootPath string) error {
-	return filepath.Walk(sourceRootPath, func(path string, info fs.FileInfo, err error) error {
-		if err != nil {
-			return err
+// lockDir waits until no other config-updater holds `dir`, and holds it until
+// the returned file is closed or the process ends. The run worker starts a new
+// container before it stops the one it replaces. For the same version both
+// would build the same directory, and the first to finish would publish what
+// the other has only half copied.
+func lockDir(dir string) (*os.File, error) {
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	err = syscall.Flock(int(dirFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		Err.Printf("Waiting for another config-updater. (%s)\n", dir)
+		for {
+			err = syscall.Flock(int(dirFile.Fd()), syscall.LOCK_EX)
+			if !errors.Is(err, syscall.EINTR) {
+				break
+			}
 		}
-		relPath, err := filepath.Rel(sourceRootPath, path)
-		if err != nil {
-			return err
+	}
+	if err != nil {
+		dirFile.Close()
+		return nil, err
+	}
+	return dirFile, nil
+}
+
+// newestConfigPath is the newest complete version in `destDir`, or empty where
+// there is none. It only chooses which files are compared, so an unreadable
+// directory costs copies and nothing else.
+func newestConfigPath(destDir string) string {
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		Err.Printf("Cannot list the versions in %s. (%s)\n", destDir, err)
+		return ""
+	}
+	var newestVersion *semver.Version
+	newestPath := ""
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasSuffix(entry.Name(), stagingSuffix) {
+			continue
 		}
-		targetPath := filepath.Join(targetRootPath, relPath)
-		if info.IsDir() {
-			return os.MkdirAll(targetPath, info.Mode())
-		} else {
-			data, err := os.ReadFile(path)
+		version, err := semver.NewVersion(entry.Name())
+		if err != nil {
+			continue
+		}
+		if newestVersion == nil || compareConfigVersions(*newestVersion, *version) < 0 {
+			newestVersion = version
+			newestPath = filepath.Join(destDir, entry.Name())
+		}
+	}
+	return newestPath
+}
+
+// compareConfigVersions is the order in which warpctl's run worker picks the
+// version to mount (semverCmpWithBuild in warpctl/util.go): the build metadata
+// decides between equal numbers, and a pre-release does not count.
+func compareConfigVersions(a semver.Version, b semver.Version) int {
+	return cmp.Or(
+		cmp.Compare(a.Major, b.Major),
+		cmp.Compare(a.Minor, b.Minor),
+		cmp.Compare(a.Patch, b.Patch),
+		cmp.Compare(a.Metadata, b.Metadata),
+	)
+}
+
+// configCopy counts what copyConfig did, for the log.
+type configCopy struct {
+	linkCount     int
+	linkByteCount int64
+	copyCount     int
+	copyByteCount int64
+	// the last link that failed; the file was copied
+	linkErr error
+}
+
+func (self *configCopy) String() string {
+	summary := fmt.Sprintf(
+		"Linked %d files (%d bytes), copied %d files (%d bytes)",
+		self.linkCount,
+		self.linkByteCount,
+		self.copyCount,
+		self.copyByteCount,
+	)
+	if self.linkErr != nil {
+		summary += fmt.Sprintf(", with links that failed (%s)", self.linkErr)
+	}
+	return summary
+}
+
+// copyConfig builds `targetRootPath` from the trees at `sourceRootPaths`. A
+// file that is the same at its path in `previousRootPath` becomes a hard link
+// to that one. Where a link is not possible, such as on another filesystem, it
+// is copied. An empty `previousRootPath` is none. No two sources may have the
+// same file.
+func copyConfig(sourceRootPaths []string, previousRootPath string, targetRootPath string) (*configCopy, error) {
+	configCopy := &configCopy{}
+	for _, sourceRootPath := range sourceRootPaths {
+		err := filepath.Walk(sourceRootPath, func(path string, info fs.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(targetPath, data, info.Mode())
+			relPath, err := filepath.Rel(sourceRootPath, path)
+			if err != nil {
+				return err
+			}
+			targetPath := filepath.Join(targetRootPath, relPath)
+			if info.IsDir() {
+				return os.MkdirAll(targetPath, info.Mode())
+			}
+
+			if previousRootPath != "" {
+				previousPath := filepath.Join(previousRootPath, relPath)
+				if isSameFile(path, previousPath) {
+					err := os.Link(previousPath, targetPath)
+					if err == nil {
+						configCopy.linkCount += 1
+						configCopy.linkByteCount += info.Size()
+						return nil
+					}
+					configCopy.linkErr = err
+				}
+			}
+
+			byteCount, err := copyFile(path, targetPath)
+			if err != nil {
+				return err
+			}
+			configCopy.copyCount += 1
+			configCopy.copyByteCount += byteCount
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-	})
+	}
+	return configCopy, nil
+}
+
+// isSameFile is whether the regular file at `previousPath` has the size, mode
+// and content of the one at `sourcePath`. A file that cannot be read is not the
+// same.
+//
+// The content is read in full at every update, large files too. Nothing cheaper
+// proves it: a published file's time is when it was copied, and a version in its
+// path is only a promise. Reading costs less than the copy it saves, needs two
+// small buffers, and finds a file that was damaged or edited on the host, which
+// a link would pass on to every later version.
+func isSameFile(sourcePath string, previousPath string) bool {
+	previousInfo, err := os.Lstat(previousPath)
+	if err != nil || !previousInfo.Mode().IsRegular() {
+		return false
+	}
+	source, err := os.Open(sourcePath)
+	if err != nil {
+		return false
+	}
+	defer source.Close()
+	sourceInfo, err := source.Stat()
+	if err != nil || sourceInfo.Size() != previousInfo.Size() || sourceInfo.Mode() != previousInfo.Mode() {
+		return false
+	}
+	previous, err := os.Open(previousPath)
+	if err != nil {
+		return false
+	}
+	defer previous.Close()
+
+	sourceBuffer := make([]byte, compareByteCount)
+	previousBuffer := make([]byte, compareByteCount)
+	for {
+		sourceByteCount, sourceErr := io.ReadFull(source, sourceBuffer)
+		previousByteCount, previousErr := io.ReadFull(previous, previousBuffer)
+		if !bytes.Equal(sourceBuffer[:sourceByteCount], previousBuffer[:previousByteCount]) {
+			return false
+		}
+		if sourceErr != nil || previousErr != nil {
+			// both ended at the same byte, or one could not be read
+			return sourceErr == previousErr && (sourceErr == io.EOF || sourceErr == io.ErrUnexpectedEOF)
+		}
+	}
+}
+
+// copyFile streams `sourcePath` into a new file with the same mode, whatever
+// the umask, so that the next update finds the mode unchanged. It never opens a
+// file that exists, since that one could be a link to an older version's. The
+// content is on the disk when it returns: a power loss after the version is
+// published must not leave a file short, because a published version is not
+// copied again.
+func copyFile(sourcePath string, targetPath string) (byteCount int64, returnErr error) {
+	source, err := os.Open(sourcePath)
+	if err != nil {
+		return 0, err
+	}
+	defer source.Close()
+	sourceInfo, err := source.Stat()
+	if err != nil {
+		return 0, err
+	}
+
+	target, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err := target.Close(); returnErr == nil {
+			returnErr = err
+		}
+	}()
+	byteCount, err = io.Copy(target, source)
+	if err != nil {
+		return byteCount, err
+	}
+	if err := target.Chmod(sourceInfo.Mode()); err != nil {
+		return byteCount, err
+	}
+	return byteCount, target.Sync()
 }
