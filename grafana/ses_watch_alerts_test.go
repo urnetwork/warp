@@ -61,6 +61,7 @@ func sesWatchAlertSeries(name string, instance string) string {
 // minutes; warning for a rate on the line for ten minutes, and for one
 // taskworker's view over the line while another's is clean.
 func TestSesBounceRateHighEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ses-watch.yml")["ses-watch"], "ses-bounce-rate-high")
 	rate := sesWatchAlertSeries("urnetwork_taskworker_ses_watch_bounce_rate", "i-1")
 	otherRate := sesWatchAlertSeries("urnetwork_taskworker_ses_watch_bounce_rate", "i-2")
@@ -77,6 +78,7 @@ func TestSesBounceRateHighEvaluate(t *testing.T) {
 
 // The complaint rule at 1-minute samples, as the bounce rule at its own line.
 func TestSesComplaintRateHighEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ses-watch.yml")["ses-watch"], "ses-complaint-rate-high")
 	rate := sesWatchAlertSeries("urnetwork_taskworker_ses_watch_complaint_rate", "i-1")
 	cases := []promtoolAlertCase{
@@ -93,6 +95,7 @@ func TestSesComplaintRateHighEvaluate(t *testing.T) {
 // for one 65 minutes ago, past the hour for less than ten minutes; warning
 // for one 75 minutes ago.
 func TestSesWatchStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ses-watch.yml")["ses-watch"], "ses-watch-stale")
 	successTimestamp := sesWatchAlertSeries("urnetwork_taskworker_ses_watch_success_timestamp_seconds", "i-1")
 	// evaluated at 10 hours, from 600 minute samples
@@ -110,6 +113,7 @@ func TestSesWatchStaleEvaluate(t *testing.T) {
 
 // The stopped rule warns once main has had no run for an hour.
 func TestSesWatchStoppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ses-watch.yml")["ses-watch"], "ses-watch-stopped")
 	runTimestamp := sesWatchAlertSeries("urnetwork_taskworker_ses_watch_run_timestamp_seconds", "i-1")
 	cases := []promtoolAlertCase{

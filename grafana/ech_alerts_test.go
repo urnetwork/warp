@@ -63,6 +63,7 @@ func echAlertSeries(name string, block string, labels string) string {
 // rejections hold over a fifth of a busy front's handshakes for 15 minutes,
 // across blocks.
 func TestEchRejectionsHighEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ech.yml")["ech"], "ech-rejections-high")
 	accepted := echAlertSeries("urnetwork_front_ech_handshakes_total", "g1", `transport="tcp",result="accepted"`)
 	rejected := echAlertSeries("urnetwork_front_ech_handshakes_total", "g1", `transport="tcp",result="rejected"`)
@@ -91,6 +92,7 @@ func TestEchRejectionsHighEvaluate(t *testing.T) {
 // rule stays quiet however many there are, a burst of them included; the
 // same rejections fire it once a front advertises a key.
 func TestEchRejectionsHighQuietWhileNoKeyIsAdvertised(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ech.yml")["ech"], "ech-rejections-high")
 	if !strings.Contains(rule.Data[0].Model.Expr, `urnetwork_front_ech_keys{retry="true"}`) {
 		t.Errorf("ech-rejections-high does not wait for an advertised key: %s", rule.Data[0].Model.Expr)
@@ -117,6 +119,7 @@ func TestEchRejectionsHighQuietWhileNoKeyIsAdvertised(t *testing.T) {
 // without keys, firing once the newest key of the oldest front passed 45 days
 // for an hour.
 func TestEchKeyRotationOverdueEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ech.yml")["ech"], "ech-key-rotation-overdue")
 	keyTime := echAlertSeries("urnetwork_front_ech_newest_key_timestamp_seconds", "g1", "")
 	staleKeyTime := echAlertSeries("urnetwork_front_ech_newest_key_timestamp_seconds", "g2", "")
@@ -137,6 +140,7 @@ func TestEchKeyRotationOverdueEvaluate(t *testing.T) {
 // The certificate rule at 1-hour samples: quiet with 30 days left and
 // without the file, firing under 21 days.
 func TestEchCertificateExpiringEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ech.yml")["ech"], "ech-certificate-expiring")
 	expiry := echAlertSeries("urnetwork_front_ech_certificate_expiry_timestamp_seconds", "g1", "")
 	evalSeconds := 50 * 86400
@@ -155,6 +159,7 @@ func TestEchCertificateExpiringEvaluate(t *testing.T) {
 // keys, through a deploy that rolls a change in under three hours, and
 // without ech anywhere; firing when one block stays apart for three hours.
 func TestEchKeysUnevenEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ech.yml")["ech"], "ech-keys-uneven")
 	keys := func(block string) string {
 		return echAlertSeries("urnetwork_front_ech_keys", block, `retry="true"`)

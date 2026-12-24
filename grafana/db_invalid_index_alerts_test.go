@@ -60,6 +60,7 @@ func TestDbInvalidIndexLingeringRuleShape(t *testing.T) {
 // fires when the newest run, on another process, reports it, and keeps firing
 // on a stopped chain's last report. A series of another service is not read.
 func TestDbInvalidIndexLingeringEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/db-invalid-index.yml")
 	rule := provisionedAlertRuleByUID(t, groups["db-invalid-index"], "db-invalid-index-lingering")
 	process := func(service string, instance string) string {

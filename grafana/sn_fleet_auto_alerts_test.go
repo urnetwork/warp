@@ -122,6 +122,7 @@ func evaluateSnFleetAutoRule(t *testing.T, uid string, firingLabels map[string]s
 // A healthy claim is quiet on every rule, and so is a closed one, whose passes never run,
 // and a taskworker that hasn't run its first pass yet.
 func TestSnFleetAutoAlertsAreQuietWhenHealthy(t *testing.T) {
+	t.Parallel()
 	never := map[string]string{`relay_last_pass_timestamp_seconds`: "0", `step_last_pass_timestamp_seconds`: "0"}
 	closed := map[string]string{`open`: "0"}
 	for name, value := range never {
@@ -141,6 +142,7 @@ func TestSnFleetAutoAlertsAreQuietWhenHealthy(t *testing.T) {
 // The balance rules on the newest pass's gauges. An older worker's balance, from before
 // the key ran dry, doesn't hide it. The page is only for a key someone is waiting for.
 func TestSnFleetAutoBalanceEvaluate(t *testing.T) {
+	t.Parallel()
 	binding := map[string]string{"key": "binding"}
 	old := map[string]string{`relay_last_pass_timestamp_seconds`: "1"}
 	evaluateSnFleetAutoRule(t, "sn-fleet-auto-low-balance", binding, []promtoolAlertCase{
@@ -164,6 +166,7 @@ func TestSnFleetAutoBalanceEvaluate(t *testing.T) {
 // What stops or fails: a transaction that waits, transactions that fail, passes that
 // don't run while the claim is open, and a transaction over the limit.
 func TestSnFleetAutoRelayEvaluate(t *testing.T) {
+	t.Parallel()
 	evaluateSnFleetAutoRule(t, "sn-fleet-auto-relay-stuck", map[string]string{"key": "binding"}, []promtoolAlertCase{
 		{name: "half an hour", series: snFleetAutoWorkerSeries("edge-3", map[string]string{`relay_oldest_waiting_seconds,key="binding"`: "1800"}), evalTime: "2h"},
 		{name: "over an hour", series: snFleetAutoWorkerSeries("edge-3", map[string]string{`relay_oldest_waiting_seconds,key="binding"`: "3700"}), evalTime: "2h", fires: true},
@@ -192,6 +195,7 @@ func TestSnFleetAutoRelayEvaluate(t *testing.T) {
 // What reaches people: top-ups refused for our own reasons, spots nobody fills, claims
 // that never register, and hotkeys the census can't read.
 func TestSnFleetAutoClaimsEvaluate(t *testing.T) {
+	t.Parallel()
 	topUps := func(result string, values string) map[string]string {
 		return map[string]string{fmt.Sprintf(`urnetwork_sn_fleet_auto_top_up_requests_total{env="main",service="api",block="g1",host="edge-1",instance="i-1",result=%q}`, result): values}
 	}

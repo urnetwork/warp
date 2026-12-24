@@ -83,6 +83,7 @@ func stLedgerV2AlertLabels(service string, instance string, extra string) string
 // once the newest turn finds the window committed, when only an older turn
 // still holds an open window, for another service, and with no series.
 func TestStLedgerV2CommitWindowAtRiskEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/st-ledger-v2.yml")
 	rule := provisionedAlertRuleByUID(t, groups["st-ledger-v2"], "st-ledger-v2-commit-window-at-risk")
 	// one process's last sync turn: when it ran, and the window it found open
@@ -132,6 +133,7 @@ func TestStLedgerV2CommitWindowAtRiskEvaluate(t *testing.T) {
 // timeout or miss is an increase; a timeout pages for 30 minutes, a miss for an
 // hour, and a finalize step's timeout pages no one.
 func TestStLedgerV2TimeoutAndMissedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/st-ledger-v2.yml")
 	// a counter of one process: 0, then 1 from minute at on (-1: never)
 	counter := func(name string, instance string, extra string, at int) map[string]string {
@@ -163,6 +165,7 @@ func TestStLedgerV2TimeoutAndMissedEvaluate(t *testing.T) {
 // behind for an hour, and is quiet at 6 hours, for 30 minutes, for an ended
 // epoch, and when only an older process's precompute lags.
 func TestStLedgerV2UsagePrecomputeBehindEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/st-ledger-v2.yml")
 	rule := provisionedAlertRuleByUID(t, groups["st-ledger-v2"], "st-ledger-v2-usage-precompute-behind")
 	// one process's precompute of a state: its lag, and its sample time
@@ -199,6 +202,7 @@ func TestStLedgerV2UsagePrecomputeBehindEvaluate(t *testing.T) {
 // pages no one. A store that cannot be read pages at the third failure in 15
 // minutes, over every taskworker, and is quiet for one or two.
 func TestStLedgerV2UsageCheckpointProblemsEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/st-ledger-v2.yml")
 	// one process's count of a problem: 0, then one more at each minute given
 	counter := func(service string, instance string, problem string, at ...int) map[string]string {

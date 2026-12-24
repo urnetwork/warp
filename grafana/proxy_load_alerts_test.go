@@ -165,6 +165,7 @@ func proxyLoadMinutes(first int, last int) []string {
 // stopped process's last value counted for 5 minutes, the total would read 40%
 // more from the first roll until 4 minutes after the second.
 func TestHostedProxiesLiveHighAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, proxyLoadGroup(t), "hosted-proxies-live-high")
 	usual := impactHold(1000, 960)
 	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{"env": "main"}, []promtoolAlertCase{
@@ -183,6 +184,7 @@ func TestHostedProxiesLiveHighAlertEvaluates(t *testing.T) {
 // it, when only some processes report, stay quiet, and so does twice the level
 // where only a few proxies run. 40% more pages, also right after a pause.
 func TestHostedProxiesLiveRisingAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, proxyLoadGroup(t), "hosted-proxies-live-rising")
 	usual := impactHold(1000, 120)
 	pause := func(minutes int) []float64 { return impactHold(-1, 2*minutes) }
@@ -235,6 +237,7 @@ func proxyLoadSignupSeries(outcome string, perHour []float64, refusedPerHour flo
 // the day before was as high: the median of the days before is still the usual
 // rate.
 func TestSeedphraseSignupsHighAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, proxyLoadGroup(t), "seedphrase-signups-high")
 	const day = 24 * 60
 	usual := impactHold(120, day)

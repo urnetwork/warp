@@ -53,6 +53,7 @@ func TestArinDbServedBuildStaleRuleShape(t *testing.T) {
 // fresh ones, and stays quiet at 9.9 days, for a process without a database
 // (epoch 0) and with no gauge at all.
 func TestArinDbServedBuildStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/arindb-freshness.yml")
 	rule := provisionedAlertRuleByUID(t, groups["arindb-freshness"], "arindb-served-build-stale")
 	const now = 300 * 3600

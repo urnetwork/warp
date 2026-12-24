@@ -57,6 +57,7 @@ func TestPaymentReconcileBudgetExhaustedRuleShape(t *testing.T) {
 // a taskworker restart, and for the leg that ran out only; resolved by the
 // next run within budget. A series without a per-process instance is not read.
 func TestPaymentReconcileBudgetExhaustedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/payment-reconcile-budget.yml")
 	rule := provisionedAlertRuleByUID(t, groups["payment-reconcile-budget"], "payment-reconcile-budget-exhausted")
 	runs := func(instance string, leg string, budget string) string {

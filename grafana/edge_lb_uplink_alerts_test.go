@@ -268,6 +268,7 @@ func edgeLb1214At(t *testing.T, clock string, skip int) string {
 // 05:40:51, 05:41:06 or 05:41:21, for evaluations on the :36, :51, :06 or :21
 // samples (the scrapes land at those seconds), so by 05:41:36 at the latest.
 func TestEdgeLbReceiveCollapsedReplay1214(t *testing.T) {
+	t.Parallel()
 	rule := edgeLbRule(t, "edge-lb-rx-collapse")
 	const edge7 = "by-us-fmt-5-edge-7"
 	for _, device := range []string{"eno2np1", "eno3np2"} {
@@ -354,6 +355,7 @@ var edgeLbLowestOfTheWeek = []struct {
 // minute. Evaluated every 15 seconds and at each of grafana's 1-minute
 // phases.
 func TestEdgeLbReceiveCollapsedQuietOnTheWeek(t *testing.T) {
+	t.Parallel()
 	rule := edgeLbRule(t, "edge-lb-rx-collapse")
 	const before = 70 * 60
 	week := func(skip int) map[string]string {
@@ -456,6 +458,7 @@ func TestEdgeLbReceiveCollapsedQuietOnTheWeek(t *testing.T) {
 // blackout of 2.5 minutes pages, as any dark spell past about 105 seconds
 // does.
 func TestEdgeLbReceiveCollapsedIgnoresBlips(t *testing.T) {
+	t.Parallel()
 	rule := edgeLbRule(t, "edge-lb-rx-collapse")
 	const (
 		edge7  = "by-us-fmt-5-edge-7"
@@ -504,6 +507,7 @@ func TestEdgeLbReceiveCollapsedIgnoresBlips(t *testing.T) {
 // the mean of a 63,679 a second interface falls to 1,000; the telemetry rule
 // does not cover that, as the counter still reports.
 func TestEdgeLbReceiveCollapsedBaselines(t *testing.T) {
+	t.Parallel()
 	rule := edgeLbRule(t, "edge-lb-rx-collapse")
 	eno2np1Edge0 := edgeLbSeries("by-us-fmt-5-edge-0", "eno2np1")
 	const before = 70 * 60
@@ -545,6 +549,7 @@ func TestEdgeLbReceiveCollapsedBaselines(t *testing.T) {
 // and so does a nic renamed under its rules (eno3 became eno3np2 when a host
 // moved to ubuntu 24.04).
 func TestEdgeLbReceiveTelemetryMissingEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := edgeLbRule(t, "edge-lb-rx-telemetry-missing")
 	const before = 30 * 60
 	stops := func(host string, device string, after int) map[string]string {
@@ -598,6 +603,7 @@ func TestEdgeLbReceiveTelemetryMissingEvaluate(t *testing.T) {
 // minutes to 2,000 and then stopped (0), pages on no evaluation, and its
 // counter stopping altogether (the host powered off) does not warn.
 func TestEdgeLbUplinkAlertsSkipTheRetiredProxyHosts(t *testing.T) {
+	t.Parallel()
 	retired := []string{"crisp", "fireside"}
 	group, ok := loadProvisionedAlertGroups(t, edgeLbUplinkAlertsFile)["edge-lb-uplink"]
 	if !ok {

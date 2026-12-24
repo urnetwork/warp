@@ -211,6 +211,7 @@ func usageArchiveExportDaily(days int, failed map[int]bool, hung bool) map[strin
 // nor does a run in progress; a failed day pages 30 hours after the success
 // before it, as does a run that hung.
 func TestUsageArchiveExportStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/usage-archive-export.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-usage-archive-export"], "usage-archive-export-stale")
 	replay := usageArchiveExportReplay()
@@ -243,6 +244,7 @@ func TestUsageArchiveExportStaleEvaluate(t *testing.T) {
 // was. The rule's absolute first-due time is moved to the history's clock,
 // whose zero is two days before it, as promtool's clock starts at 0.
 func TestUsageArchiveExportStaleCountsFromTheFirstDueRun(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/usage-archive-export.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-usage-archive-export"], "usage-archive-export-stale")
 	const zeroBeforeDue = 2 * 86400
@@ -274,6 +276,7 @@ func TestUsageArchiveExportStaleCountsFromTheFirstDueRun(t *testing.T) {
 // runs that succeed never warn, nor does a run in progress after a failed
 // one, which clears it, nor a run that hung, nor missing data.
 func TestUsageArchiveExportFailedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/usage-archive-export.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-usage-archive-export"], "usage-archive-export-failed")
 	replay := usageArchiveExportReplay()

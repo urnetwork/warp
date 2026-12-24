@@ -180,6 +180,7 @@ func snClaimRelaySeries(workers ...map[string]string) map[string]string {
 // cap during a roll that raises it is not a page, and neither is another
 // worker's older pass.
 func TestSnClaimRelayOverspendEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-claim-relay.yml")
 	rule := provisionedAlertRuleByUID(t, groups["sn-claim-relay"], "sn-claim-relay-overspend")
 	worker := func(host string, lastPass string, spentTao string, capTao string) map[string]string {
@@ -213,6 +214,7 @@ func TestSnClaimRelayOverspendEvaluate(t *testing.T) {
 // 0.25 TAO under a cap raised to 0.1, where a copied 0.15 would wait. A relay
 // without a key holds no balance and does not warn.
 func TestSnClaimRelayLowBalanceEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-claim-relay.yml")
 	rule := provisionedAlertRuleByUID(t, groups["sn-claim-relay"], "sn-claim-relay-low-balance")
 	worker := func(state string, balanceTao string, capTao string) map[string]string {

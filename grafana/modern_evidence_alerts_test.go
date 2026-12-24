@@ -170,6 +170,7 @@ func modernEvidenceOutcomes(positives ...egressStretch) map[string]string {
 // stop and an hour at half the rate do not. After half a day without a
 // positive the median is zero and the rule is quiet, the stall rule's.
 func TestModernEvidencePositivesDroppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := modernEvidenceRule(t, "modern-evidence-positives-dropped")
 	history := func(tail ...egressStretch) map[string]string {
 		return modernEvidenceOutcomes(append([]egressStretch{{hours: 30, value: 4}}, tail...)...)
@@ -195,6 +196,7 @@ func TestModernEvidencePositivesDroppedEvaluate(t *testing.T) {
 // does a roll that restarts the counters, nor the hours after the positives
 // resume.
 func TestModernEvidenceStalledEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := modernEvidenceRule(t, "modern-evidence-stalled")
 	// 12-02's shape: 5 hours with none from hour 4, then 4 a second again.
 	// The last positives count at the 4h sample, so the 4-hour window holds
@@ -274,6 +276,7 @@ var modernEvidenceStaleCensus = modernEvidenceCensus{stale: 72800, none: 4000}
 // probe's positives ran low, and every evidence stale. 0.85, and 0.75 for 20
 // minutes, do not.
 func TestModernEvidenceAgingEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := modernEvidenceRule(t, "modern-evidence-aging")
 	healthy := modernEvidenceCensusFor(3, modernEvidenceHealthyCensus)
 	cases := []promtoolAlertCase{
@@ -291,6 +294,7 @@ func TestModernEvidenceAgingEvaluate(t *testing.T) {
 // ago, and every evidence stale. 12-06's lowest (0.75) does not, nor does a
 // day just crossed 20 minutes ago.
 func TestModernEvidenceAgingCriticalEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := modernEvidenceRule(t, "modern-evidence-aging-critical")
 	healthy := modernEvidenceCensusFor(3, modernEvidenceHealthyCensus)
 	cases := []promtoolAlertCase{
@@ -353,6 +357,7 @@ func modernEvidenceShareHistory(tail ...modernEvidenceShare) map[string]string {
 // share, and the quality bucket's share falling do not; after a day at 0.3
 // the median follows the share and the rule is quiet, ModernShareCollapsed's.
 func TestModernShareDroppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := modernEvidenceRule(t, "modern-share-dropped")
 	broken := modernEvidenceShareHistory(modernEvidenceShare{hours: 2, total: 40000, share: 0.2})
 	cases := []promtoolAlertCase{
@@ -370,6 +375,7 @@ func TestModernShareDroppedEvaluate(t *testing.T) {
 // for half an hour, and holds it after a day at 0.3, which the drop rule no
 // longer sees. 0.68 (11-29's lowest) and 20 minutes at 0.2 do not.
 func TestModernShareCollapsedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := modernEvidenceRule(t, "modern-share-collapsed")
 	cases := []promtoolAlertCase{
 		{name: "0.97", series: modernEvidenceShareHistory(modernEvidenceShare{hours: 2, total: 40000, share: 0.97}), evalTime: "32h"},
@@ -387,6 +393,7 @@ func TestModernShareCollapsedEvaluate(t *testing.T) {
 // fleet halving at the same share, and 12-04's hour with about 25k more
 // providers without evidence (0.74 of the median), do not.
 func TestFreshEvidenceDroppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := modernEvidenceRule(t, "fresh-evidence-dropped")
 	// a fresh share of 0.9
 	steady := modernEvidenceCensus{day: 60000, three: 2000, seven: 2000, stale: 1000, none: 6000}

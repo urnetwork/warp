@@ -123,6 +123,7 @@ func TestSnRuntimeUpgradeAlertsPageOnPendingAndWarnWhenBlind(t *testing.T) {
 }
 
 func TestSnRuntimeUpgradeAlertsEvaluate(t *testing.T) {
+	t.Parallel()
 	promtool := os.Getenv("URNETWORK_PROMTOOL")
 	if promtool == "" {
 		var err error
@@ -244,8 +245,7 @@ func TestSnRuntimeUpgradeAlertsEvaluate(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, promtool, "test", "rules", "tests.yml")
-	command.Dir = directory
+	command := promtoolCommand(ctx, promtool, directory, "test", "rules", "tests.yml")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("promtool: %v\n%s", err, output)
 	}

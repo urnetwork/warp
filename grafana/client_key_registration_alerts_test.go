@@ -86,6 +86,7 @@ func clientKeyFrameSeries(job string, instance string, outcome string, runs ...[
 // The outage on each job, and the histories it must be told apart from: connect's
 // usual failures, a roll's restart, a job that registers nothing, a short dip.
 func TestClientKeyRegistrationsZeroEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := clientKeyRegistrationRule(t, "client-key-registrations-zero")
 	history := func(job string, series ...[]any) map[string]string {
 		result := map[string]string{}
@@ -164,6 +165,7 @@ func clientKeyChainSeries(endpoint string, result string, runs ...[2]float64) (s
 // A dead first endpoint is asked about once a minute while a second serves; it is
 // down, and the one that serves is not. An endpoint nobody asks is not down.
 func TestClientKeyChainEndpointDownEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := clientKeyRegistrationRule(t, "client-key-chain-endpoint-down")
 	series := func(rows ...[]any) map[string]string {
 		result := map[string]string{}
@@ -203,6 +205,7 @@ func TestClientKeyChainEndpointDownEvaluates(t *testing.T) {
 // One contested answer is an incident: the rule fires at once, and clears ten
 // minutes after the last.
 func TestClientKeyChainContestedEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := clientKeyRegistrationRule(t, "client-key-chain-contested")
 	contested := func(runs ...[2]float64) map[string]string {
 		name, values := clientKeyChainSeries("1", "contested", runs...)

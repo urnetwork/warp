@@ -83,6 +83,7 @@ func (self snCloseHorizonSeries) gauge(name string, instance string, authority s
 // authority against its own thresholds, only from the newest report, and held
 // for the rule's duration.
 func TestSnCloseHorizonEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-close-horizons.yml")
 	near := provisionedAlertRuleByUID(t, groups["sn-close-horizons"], "sn-close-horizon-near")
 	critical := provisionedAlertRuleByUID(t, groups["sn-close-horizons"], "sn-close-horizon-critical")
@@ -188,6 +189,7 @@ func (self snCloseHorizonSeries) runway(instance string, wallet string, values s
 // full four-epoch prefund reads green on both; a wallet that charged no gas
 // (+Inf) is green.
 func TestSnCloseRunwayEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-close-horizons.yml")
 	low := provisionedAlertRuleByUID(t, groups["sn-close-horizons"], "sn-close-runway-low")
 	critical := provisionedAlertRuleByUID(t, groups["sn-close-horizons"], "sn-close-runway-critical")
@@ -221,6 +223,7 @@ func TestSnCloseRunwayEvaluate(t *testing.T) {
 // A wallet missing from the newest report for 6 hours, though read in the last
 // 3 days, warns; one the report still reads, or never read, does not.
 func TestSnCloseRunwayUnreadEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-close-horizons.yml")
 	unread := provisionedAlertRuleByUID(t, groups["sn-close-horizons"], "sn-close-runway-unread")
 	read := snCloseHorizonSeries{}.sample("t1", "0+300x100").runway("t1", "funder_usdc", "4x100").runway("t1", "funder_sol", "5x100")
@@ -236,6 +239,7 @@ func TestSnCloseRunwayUnreadEvaluate(t *testing.T) {
 // Before the server serves any horizon or runway series no rule fires: every
 // one is quiet on no data, and none reads another service's series.
 func TestSnCloseHorizonRulesQuietBeforeTheServerShips(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-close-horizons.yml")
 	other := map[string]string{`urnetwork_st_publish_step_sample_timestamp_seconds{env="main",service="taskworker",block="g1",host="h1",instance="t1",job="taskworker"}`: "0+300x100"}
 	for _, rule := range groups["sn-close-horizons"].Rules {

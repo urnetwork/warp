@@ -235,6 +235,7 @@ func apiLatencySeries(means []float64, connectMean float64) map[string]string {
 // exactly 200 ms, a slow process that serves few requests, and slow requests
 // of another service stay quiet.
 func TestApiSlowRequestsAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	usual := impactHold(0.04, 40)
 	waveOne := impactJoin(usual, []float64{0.118, 0.359, 0.550, 0.633, 0.804, 0.899})
 	// one process serves 600 of every 180,000 requests at 1 s, the other the
@@ -287,6 +288,7 @@ func apiOutcomeSeries(perSecond float64, shares []float64, connectShare float64)
 // requests unanswered, and another service's unanswered requests stay quiet.
 // The 2026-11-29 network stall, 40% of 268 requests a second, pages.
 func TestApiUnansweredRequestsAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	usual := impactHold(0.004, 40)
 	waveThree := impactJoin(usual, []float64{0.0057, 0.0108, 0.0185, 0.0419, 0.0451, 0.0187, 0.0106})
 	evaluateAlertRuleWithPromtool(t, apiUserImpactRule(t, "api-unanswered-requests"), "30s", map[string]string{"env": "main"}, []promtoolAlertCase{
@@ -462,6 +464,7 @@ func connectWaveThree() []connectProcess {
 // (a plain sum read that as +80,000 clients and then a 25% fall), and every
 // series going missing.
 func TestConnectClientsDroppedAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	everyHost := []string{"host-a", "host-b", "host-c", "host-d"}
 	proxy := func(count int) []float64 {
 		return impactHold(150000, count)
@@ -564,6 +567,7 @@ func connectProxyReplay(users []float64, windowClients []float64) map[string]str
 // of connect's total, page, and so do users falling 15% while the proxy
 // grows by 43,000 over the same 4 minutes, while connect's total rises.
 func TestConnectClientsDroppedLeavesOutHostedProxy(t *testing.T) {
+	t.Parallel()
 	everyHost := []string{"host-a", "host-b", "host-c", "host-d"}
 	evening := connectProxyReplay(
 		[]float64{117.1, 116.9, 116.9, 117.4, 116.5, 117, 116.6, 116.4, 116.6, 116.6, 116.4, 115.8, 116.2, 116.3, 116.6, 116.7, 116.8, 117, 116.7, 116.4, 116.5, 117.3, 117.4, 117.6, 117.6, 117.3, 117.4, 116.8, 116.9, 116.7, 116.7, 116.8, 117.1, 117, 117.4, 116.4, 116.7, 116.7, 116.4, 116.3, 116.3},
@@ -645,6 +649,7 @@ func proxyRollSeries(connected []float64, kept []float64, blocks []proxyRollBloc
 // they have, still page, at the fourth evaluation after the fall, and so do
 // those falling in the third minute after.
 func TestConnectClientsDroppedLeavesOutProxyRoll(t *testing.T) {
+	t.Parallel()
 	connected := []float64{286.2, 286.8, 286.6, 286.6, 286.7, 286.9, 286.8, 286.7, 286.9, 288.1, 288.5, 287.5, 287.3, 286.9, 286.2, 285.8, 285.8, 262.9, 287.8, 290.9, 294.5, 296.4, 297.6, 299, 299.8, 293.7, 281.4, 275.2, 268.1, 262.1, 260.8, 264.3, 266.6, 267.8, 270.5, 270.9, 271.8, 272.2, 271.8, 270.9, 269.7, 268.5, 268.1, 267.2, 268.3, 269.1, 268.8, 269.7, 270.1, 270.5, 271.5, 271.2, 271.2}
 	kept := []float64{129.9, 130.3, 130.5, 130.4, 130.3, 130.3, 130.3, 130.8, 131.3, 131.4, 131.3, 131.5, 130.9, 130.6, 130.1, 129.8, 129.7, 120.3, 129.9, 130.7, 131.7, 132.2, 132.7, 132.7, 132.7, 132.3, 131.9, 131.7, 131.5, 131.4, 131.1, 130.6, 130, 129.6, 129.5, 129.5, 129.8, 130.3, 130.7, 130.8, 130.3, 130, 129.6, 129.4, 129.3, 129.4, 129.1, 129, 128.7, 128.2, 127.8, 127.1, 126.8}
 	blocks := []proxyRollBlock{
@@ -694,6 +699,7 @@ func TestConnectClientsDroppedLeavesOutProxyRoll(t *testing.T) {
 // nothing for as long, or for 5 minutes, reads as fewer.
 // All stay quiet.
 func TestConnectClientsDroppedLeavesOutConnectRoll(t *testing.T) {
+	t.Parallel()
 	roll := []connectProcess{}
 	for _, host := range []string{"host-a", "host-b", "host-c", "host-d"} {
 		for _, block := range []string{"g1", "g2", "g3"} {
@@ -748,6 +754,7 @@ func TestConnectClientsDroppedLeavesOutConnectRoll(t *testing.T) {
 // and stay level. Both page within 7 minutes of the loss, whether the last
 // report fell on an evaluation or between two.
 func TestConnectClientsDroppedPagesForUsersLostWithTheirProcesses(t *testing.T) {
+	t.Parallel()
 	fleet := func(processes ...connectProcess) map[string]string {
 		series := connectFleetSeries(120, processes...)
 		series[`urnetwork_connect_connected_clients{env="main",service="connect",block="g1",host="host-e",instance="proxy-sessions",job="connect"}`] = impactGauge(impactHold(100000, 120))
@@ -792,6 +799,7 @@ func TestConnectClientsDroppedPagesForUsersLostWithTheirProcesses(t *testing.T) 
 // all, a block rolled within a host, and a cut that lasts 30 seconds stay
 // quiet.
 func TestConnectHostClientsDroppedAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	small := connectProcess{host: "host-e", block: "g1", instance: "host-e-g1", clients: impactJoin(impactHold(10000, 40), impactHold(0, 20))}
 	roll := []connectProcess{
 		{host: "host-b", block: "g2", instance: "old", clients: impactJoin(impactHold(20000, 40), impactRamp(20000, 0, 20))},
@@ -831,6 +839,7 @@ func tcpTimeoutSeries(host string, perSecond []float64, redis bool) map[string]s
 // minute; wave 2's single loud sample and the service host's level stay
 // quiet.
 func TestCacheHostTcpTimeoutsAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	usual := impactHold(35, 40)
 	service := tcpTimeoutSeries("service-a", impactHold(700, 50), false)
 	with := func(cache []float64) map[string]string {

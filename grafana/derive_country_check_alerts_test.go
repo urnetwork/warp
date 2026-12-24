@@ -104,6 +104,7 @@ func deriveCountryCheckGauge(name string, labels string, samples string) map[str
 
 // Verdicts that are held warn while they wait, and no longer.
 func TestDeriveCountryCheckHeldEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := deriveCountryCheckRule(t, "derive-country-check-held")
 	held := func(from int, to int) map[string]string {
 		return deriveCountryCheckGauge("urnetwork_stats_derive_country_check_held", "", deriveCountryCheckSamples(24, func(hour int) float64 {
@@ -127,6 +128,7 @@ func TestDeriveCountryCheckHeldEvaluate(t *testing.T) {
 // unmeasured do not count. The histories are as short as each case allows:
 // promtool evaluates the rule at every minute of them.
 func TestDeriveCountryCheckMeasuredHalvedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := deriveCountryCheckRule(t, "derive-country-check-measured-halved")
 	// share is the part of the usual providers measured in an hour; the case
 	// is judged at the end of the last
@@ -175,6 +177,7 @@ func TestDeriveCountryCheckMeasuredHalvedEvaluate(t *testing.T) {
 // ones warns, a quarter does not, and a small environment is quiet at any
 // share.
 func TestDeriveCountryCheckUnexplainedHighEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := deriveCountryCheckRule(t, "derive-country-check-unexplained-high")
 	check := func(verdictCounts map[string]float64) map[string]string {
 		series := map[string]string{}

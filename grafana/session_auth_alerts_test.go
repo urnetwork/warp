@@ -70,6 +70,7 @@ func TestSessionAuthRulesShape(t *testing.T) {
 // standing 1.5-3.2% of record_unavailable (11-16..11-18) and a few seconds of
 // dial-timeout burst stay quiet; a sustained partial outage fires.
 func TestSessionChecksUncheckedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/session-auth.yml")
 	const process = `env="main",service="connect",block="g1",host="h1",instance="i1"`
 	// a counter at a constant rate per second, then another, switching at a
@@ -105,6 +106,7 @@ func TestSessionChecksUncheckedEvaluate(t *testing.T) {
 // untagged for 10 minutes fires; a short fallback or one below the floor does
 // not.
 func TestSessionMintsUntaggedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/session-auth.yml")
 	const process = `env="main",service="api",block="g1",host="h1",instance="i1"`
 	counter := func(perSecond float64, fromMinute int, thenPerSecond float64) string {
@@ -167,6 +169,7 @@ func TestSessionChecksCappedShape(t *testing.T) {
 // for 10 minutes over 0.05 a second fire for that host alone; a short burst, a
 // trickle and another host's quiet process do not.
 func TestSessionChecksCappedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/session-auth.yml")
 	counter := func(perSecond float64, fromMinute int, thenPerSecond float64) string {
 		before := fmt.Sprintf("0+%gx%d", perSecond*60, fromMinute)

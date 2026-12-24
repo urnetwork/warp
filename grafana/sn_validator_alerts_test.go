@@ -270,6 +270,7 @@ func snValidatorFallbackCycles(cycles int) []int {
 // Run it with URNETWORK_PROMTOOL naming promtool 3.5.0 (server
 // grafana/promtool.sh prints one); the structure tests run without it.
 func TestSnValidatorWeightsStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	promtool := os.Getenv("URNETWORK_PROMTOOL")
 	if promtool == "" {
 		var err error
@@ -470,8 +471,7 @@ func TestSnValidatorWeightsStaleEvaluate(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, promtool, "test", "rules", "tests.yml")
-	command.Dir = directory
+	command := promtoolCommand(ctx, promtool, directory, "test", "rules", "tests.yml")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("promtool: %v\n%s", err, output)
 	}
@@ -482,6 +482,7 @@ func TestSnValidatorWeightsStaleEvaluate(t *testing.T) {
 // minutes, only while it starts. The 12-11 deploy's start reached 196 at
 // 22:20Z, 30 minutes in, with the fallback's timer stopped.
 func TestSnValidatorStartingWeightsAgingEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/sn-validator.yml")["sn-validator"], "sn-validator-starting-weights-aging")
 	series := func(name string) string {
 		return "urnetwork_sn_validator_" + name + `{env="main",host="snow",job="node"}`
@@ -683,6 +684,7 @@ func (self snValidatorSteering) series(minutes int) map[string]string {
 // URNETWORK_PROMTOOL naming promtool 3.5.0 (server grafana/promtool.sh prints
 // one); TestSnValidatorSteeringStuckSeparatesStuckFromSlow runs without it.
 func TestSnValidatorSteeringStuckEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, "alerting/sn-validator.yml")["sn-validator"]
 	rule := provisionedAlertRuleByUID(t, group, "sn-validator-steering-stuck")
 
@@ -857,6 +859,7 @@ func TestSnValidatorSteeringStuckEvaluate(t *testing.T) {
 // start. Run it with URNETWORK_PROMTOOL naming promtool 3.5.0 (server
 // grafana/promtool.sh prints one).
 func TestSnValidatorSteeringSlowEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, "alerting/sn-validator.yml")["sn-validator"]
 	rule := provisionedAlertRuleByUID(t, group, "sn-validator-steering-slow")
 	cycle := func(values string) map[string]string {
@@ -944,6 +947,7 @@ func snValidatorIntentsFile(runs ...string) map[string]string {
 // the cap. Snow's file reached 0.499 on 2026-11-20 and fell to 0.022 when it
 // sealed.
 func TestSnValidatorIntentsFileEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, "alerting/sn-validator.yml")["sn-validator"]
 	large := provisionedAlertRuleByUID(t, group, "sn-validator-intents-file-large")
 	evaluateAlertRuleWithPromtool(t, large, "1m", map[string]string{}, []promtoolAlertCase{

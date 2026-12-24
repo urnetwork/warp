@@ -79,6 +79,7 @@ func snTreasuryApprovalSeries(endsBySecondsFrom map[string]int) map[string]strin
 // earliest end any process serves against 60 and 14 days, held for the rule's
 // duration; a process left on an old, shorter pin keeps them firing.
 func TestSnTreasuryApprovalEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-validator-authority.yml")
 	near := provisionedAlertRuleByUID(t, groups["sn-validator-authority"], "sn-treasury-approval-near")
 	critical := provisionedAlertRuleByUID(t, groups["sn-validator-authority"], "sn-treasury-approval-critical")
@@ -105,6 +106,7 @@ func TestSnTreasuryApprovalEvaluate(t *testing.T) {
 // it, a build that admits 501 clears it, and an admitted successor never
 // pages.
 func TestSnValidatorApiRuntimeNotAdmittedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-validator-authority.yml")
 	rule := provisionedAlertRuleByUID(t, groups["sn-validator-authority"], "sn-validator-api-runtime-not-admitted")
 	admitted := func(instance, spec string) string {

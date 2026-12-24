@@ -64,6 +64,7 @@ func subnetLatencySplitAlertSeries(name string, instance string, labels string) 
 // figures, warning by env once the treated arm is past the threshold for 2
 // hours.
 func TestSubnetLatencySplitRulesEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, "alerting/subnet-latency-split.yml")["subnet-latency-split"]
 	newest := subnetLatencySplitAlertSeries("urnetwork_subnet_latency_shadow_measured_timestamp_seconds", "i-1", "")
 	older := subnetLatencySplitAlertSeries("urnetwork_subnet_latency_shadow_measured_timestamp_seconds", "i-2", "")
