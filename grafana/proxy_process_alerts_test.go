@@ -40,7 +40,7 @@ func TestProxyProcessRulesShape(t *testing.T) {
 		},
 		{
 			uid: "proxy-process-restarting", title: "ProxyProcessRestarting", forPeriod: "5m", evaluator: "gt", threshold: 2,
-			expr: `count by (env, host, block, version) (count by (env, host, block, version, instance) (count_over_time(urnetwork_build_info{job="proxy"}[15m])))`,
+			expr: `count by (env, host, block, version) (count by (env, host, block, version, instance) (count_over_time(urnetwork_build_info{job="proxy"}[15m])) unless on (env, host, block, version, instance) last_over_time(urnetwork_build_info{job="proxy"}[45m] offset 15m))`,
 		},
 		{
 			uid: "proxy-host-memory-low", title: "ProxyHostMemoryLow", forPeriod: "10m", evaluator: "lt", threshold: 12,
@@ -153,8 +153,19 @@ func proxyProcessRuns(host string, total int, runs ...proxyProcessRun) map[strin
 	return series
 }
 
-// A process that keeps restarting pages. A roll, a roll and its way back, and
-// one or two restarts stay quiet.
+// The processes of block g1 on a host, all of one version: each starts at its
+// sample, and none has exited yet by the end.
+func proxyProcessDrains(host string, total int, starts ...int) map[string]string {
+	series := map[string]string{}
+	for i, start := range starts {
+		labels := fmt.Sprintf(`{env="main",service="proxy",block="g1",host=%q,instance="i%d",version="v1",job="proxy"}`, host, i)
+		series["urnetwork_build_info"+labels] = proxyProcessGauge(impactJoin(impactHold(-1, start), impactHold(1, total-start)))
+	}
+	return series
+}
+
+// A process that keeps restarting pages. A roll, a roll and its way back, one or
+// two restarts, and the old processes that drain beside a new one stay quiet.
 func TestProxyProcessRestartingAlertEvaluates(t *testing.T) {
 	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, proxyProcessGroup(t), "proxy-process-restarting")
@@ -167,10 +178,12 @@ func TestProxyProcessRestartingAlertEvaluates(t *testing.T) {
 		{name: "a roll and its way back", series: proxyProcessRuns("host-a", 180, proxyProcessRun{"v1", 60}, proxyProcessRun{"v2", 6}, proxyProcessRun{"v1", 0}), seriesInterval: "30s", evalTimes: proxyLoadMinutes(1, 89)},
 		{name: "one restart", series: proxyProcessRuns("host-a", 180, proxyProcessRun{"v1", 60}, proxyProcessRun{"v1", 0}), seriesInterval: "30s", evalTimes: proxyLoadMinutes(1, 89)},
 		{name: "two restarts 12 minutes apart", series: proxyProcessRuns("host-a", 180, proxyProcessRun{"v1", 60}, proxyProcessRun{"v1", 24}, proxyProcessRun{"v1", 0}), seriesInterval: "30s", evalTimes: proxyLoadMinutes(1, 89)},
-		// the first of the loop's processes starts after 30.5 minutes, the second
-		// after 33.5
-		{name: "a loop, before five minutes", series: proxyProcessRuns("host-a", 180, loop...), seriesInterval: "30s", evalTime: "38m"},
-		{name: "a loop", series: proxyProcessRuns("host-a", 180, loop...), seriesInterval: "30s", evalTimes: []string{"39m", "50m", "70m"}, fires: true},
+		{name: "two new configurations 20 minutes apart, both old processes drain", series: proxyProcessDrains("host-a", 180, 0, 60, 100), seriesInterval: "30s", evalTimes: proxyLoadMinutes(21, 89)},
+		{name: "two new configurations 10 minutes apart, both old processes drain", series: proxyProcessDrains("host-a", 180, 0, 60, 80), seriesInterval: "30s", evalTimes: proxyLoadMinutes(21, 89)},
+		// the loop's starts are 30.5, 33.5 and 36.5 minutes in, and every three
+		// minutes after that
+		{name: "a loop, before five minutes", series: proxyProcessRuns("host-a", 180, loop...), seriesInterval: "30s", evalTime: "41m"},
+		{name: "a loop", series: proxyProcessRuns("host-a", 180, loop...), seriesInterval: "30s", evalTimes: []string{"42m", "50m", "70m"}, fires: true},
 		{name: "long after the loop", series: proxyProcessRuns("host-a", 240, loop...), seriesInterval: "30s", evalTime: "119m"},
 	})
 }
