@@ -61,6 +61,7 @@ func ctWatchAlertSeries(name string, instance string, labels string) string {
 // certificate and without the watch, warning once one is held for a minute,
 // by domain and reason.
 func TestCtUnexpectedCertificateEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ct-watch.yml")["ct-watch"], "ct-unexpected-certificate")
 	issuer := ctWatchAlertSeries("urnetwork_taskworker_ct_watch_unexpected_certificates", "i-1", `domain="ur.io",reason="issuer"`)
 	name := ctWatchAlertSeries("urnetwork_taskworker_ct_watch_unexpected_certificates", "i-1", `domain="ur.io",reason="name"`)
@@ -75,6 +76,7 @@ func TestCtUnexpectedCertificateEvaluate(t *testing.T) {
 // The stale rule at 1-minute samples: quiet for a domain read 2 hours ago,
 // warning for one last read over 6 hours ago for half an hour.
 func TestCtWatchStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ct-watch.yml")["ct-watch"], "ct-watch-stale")
 	readTimestamp := ctWatchAlertSeries("urnetwork_taskworker_ct_watch_read_timestamp_seconds", "i-1", `domain="bringyour.com"`)
 	// evaluated at 10 hours, from 600 minute samples
@@ -92,6 +94,7 @@ func TestCtWatchStaleEvaluate(t *testing.T) {
 
 // The stopped rule warns once main has had no run for an hour.
 func TestCtWatchStoppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/ct-watch.yml")["ct-watch"], "ct-watch-stopped")
 	runTimestamp := ctWatchAlertSeries("urnetwork_taskworker_ct_watch_run_timestamp_seconds", "i-1", "")
 	cases := []promtoolAlertCase{

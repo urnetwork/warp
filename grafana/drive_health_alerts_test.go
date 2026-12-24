@@ -84,6 +84,7 @@ func TestDriveHealthAlertsWatchEdge2Drives(t *testing.T) {
 // baseline: eight drives, all online and healthy, slot 4 with one reallocated
 // block, two program failures and one erase failure.
 func TestDriveHealthAlertsEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/drive-health.yml")
 	group := groups["edge2-drive-health"]
 

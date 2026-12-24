@@ -337,6 +337,7 @@ func egressMerge(histories ...map[string]string) map[string]string {
 // 11-13's two thirds of the week's share for 6 hours) and a prober doing
 // almost nothing do not.
 func TestEgressProbePassRateDroppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "egress-probe", "egress-probe-pass-rate-dropped")
 	// the two processes' history: hours, loads a second each, pass share
 	history := func(tail []egressStretch, tailShares []float64) map[string]string {
@@ -366,6 +367,7 @@ func TestEgressProbePassRateDroppedEvaluate(t *testing.T) {
 // the day's; a roll's 10 minutes at half the rate, and 2 hours at a quarter
 // (10-22 00:10Z's lowest), do not.
 func TestEgressProbeTurnsStalledEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "egress-probe", "egress-probe-turns-stalled")
 	history := func(tail ...egressStretch) map[string]string {
 		accepted := egressCounter(append([]egressStretch{{34, 60}}, tail...)...)
@@ -403,6 +405,7 @@ func egressDnsAttemptSeries(country string, resolver string, hours float64, rate
 // probe's stored failure stages imply (0.3), canceled attempts and a near-idle
 // prober do not.
 func TestEgressProbeDnsAttemptsFailingEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "egress-probe", "egress-probe-dns-attempts-failing")
 	// attempts a second split over two countries and two resolvers
 	attempts := func(rates map[string]float64) map[string]string {
@@ -432,6 +435,7 @@ func TestEgressProbeDnsAttemptsFailingEvaluate(t *testing.T) {
 // where the others answer warns with its address. The plain resolvers are
 // not a default server, and a server asked once in 20 seconds is not judged.
 func TestEgressProbeDnsResolverDivergedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "egress-probe", "egress-probe-dns-resolver-diverged")
 	servers := []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5"}
 	// every server at rates, the last at its own
@@ -473,6 +477,7 @@ func egressLegSeries(transport string, family string, stretches map[string][]egr
 // silent. A fleet-wide udp break (0.6 silent for 3 hours) warns; 12-02's 0.06
 // rise and the slow fall of the silent share as old builds left do not.
 func TestEgressProbeHttp3SilentRiseEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "egress-probe", "egress-probe-h3-silent-rise")
 	// silent share before and over the last 3 hours, 24 legs a second
 	legs := func(stretches []egressStretch) map[string]string {
@@ -502,6 +507,7 @@ func TestEgressProbeHttp3SilentRiseEvaluate(t *testing.T) {
 // for half of the loads for 3 hours warns with its transport; the usual
 // shares, and a near-idle leg, do not.
 func TestEgressProbeIpv6LegsFailingEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "egress-probe", "egress-probe-ipv6-legs-failing")
 	// the legs' failing shares over the week and the last 3 hours
 	legs := func(tcpShare float64, udpShare float64, tcpRate float64) map[string]string {
@@ -530,6 +536,7 @@ func TestEgressProbeIpv6LegsFailingEvaluate(t *testing.T) {
 // quiet, 24 an hour is quiet, and a broken quic or ipv6 path that holds 300
 // or 120 turns an hour warns.
 func TestEgressProbeCommonModeHeldEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "egress-probe", "egress-probe-common-mode-held")
 	held := func(h3PerHour float64, ipv6PerHour float64) map[string]string {
 		labels := `env="main",job="taskworker",instance="192.0.2.11"`
@@ -552,6 +559,7 @@ func TestEgressProbeCommonModeHeldEvaluate(t *testing.T) {
 // usual 0.02 failing, one bad 10 minutes and a failing recovery set are
 // quiet; an hour at 11-20's 0.47 warns.
 func TestExtenderProbeFailuresHighEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "extender-probe", "extender-probe-failures-high")
 	// active-set checks a second each family, failing share by stretch;
 	// recovery-set checks a second failing at recoveryShare
@@ -596,6 +604,7 @@ func egressStatsGauge(name string, labels string, stretches ...egressStretch) ma
 // 5,850, and 12-03/04's 20% slide over 2 days, are quiet; half the extenders
 // gone for an hour warns; a fleet of 30 losing 20 is not judged.
 func TestExtendersOnlineDroppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "extender-probe", "extenders-online-dropped")
 	online := func(stretches ...egressStretch) map[string]string {
 		return egressStatsGauge("urnetwork_stats_online_extenders", "", stretches...)
@@ -638,6 +647,7 @@ func egressPoolSeries(levels map[string][]egressStretch) map[string]string {
 // quality collapse are quiet; 12-02's fall of speed to 1,800 pages for the
 // speed bucket.
 func TestProviderPoolCollapsedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "provider-pool", "provider-pool-collapsed")
 	steady := func(level float64) []egressStretch { return []egressStretch{{48, level}} }
 	cases := []promtoolAlertCase{
@@ -656,6 +666,7 @@ func TestProviderPoolCollapsedEvaluate(t *testing.T) {
 // The quality pool rule: 11-13's 0.68 fall for 6 hours is quiet; 12-02's 0.82
 // warns.
 func TestProviderQualityPoolCollapsedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "provider-pool", "provider-quality-pool-collapsed")
 	pools := func(quality ...egressStretch) map[string]string {
 		return egressPoolSeries(map[string][]egressStretch{"online": {{48, 40000}}, "quality": quality})
@@ -686,6 +697,7 @@ func egressCountryExitSeries(country string, stretches ...egressStretch) map[str
 // (12-22 in canada: peaks of 100 over a median of 9, then back), and a lower
 // level the median has caught up with are quiet.
 func TestCountryExitsCollapsedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "provider-pool", "country-exits-collapsed")
 	countries := func(xa ...egressStretch) map[string]string {
 		return egressMerge(
@@ -740,6 +752,7 @@ func egressHealthResultSeries(country string, instance string, minutes int, work
 // recover, and is quiet at every other time: also while two countries are down
 // for 2 hours the day before, and all eight for 10 minutes the day after.
 func TestExitsFailingInManyCountriesOverDays(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "provider-pool", "exits-failing-in-many-countries")
 	const samplesPerHour = 12
 	const hours = 96
@@ -785,6 +798,7 @@ func TestExitsFailingInManyCountriesOverDays(t *testing.T) {
 // minutes, small countries, checks that stopped altogether, and a fall the
 // median has followed after half a day are quiet.
 func TestExitsFailingInManyCountriesEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "provider-pool", "exits-failing-in-many-countries")
 	const sampleCount = 30 * 12
 	level := func(perHalfHour int, share float64, fallMinutes int, backMinutes int) []int {
@@ -923,6 +937,7 @@ func egressStepSeries(perSecond float64, stepsFrom float64, stretches ...egressS
 // and the week after the counters first appear (the baseline is the hours
 // they cover) are quiet.
 func TestEgressProbeStepFailureRiseEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := egressProbeRule(t, "egress-probe", "egress-probe-step-failure-rise")
 	usual := map[string]float64{"dns": 0.26, "connect": 0.05, "tls": 0.02, "first_byte": 0.03, "response": 0.04, "other": 0.01}
 	with := func(changes map[string]float64) map[string]float64 {

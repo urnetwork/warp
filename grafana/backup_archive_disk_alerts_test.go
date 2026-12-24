@@ -105,6 +105,7 @@ func archiveDiskStep(before, after, changeHour float64, hours int) string {
 
 // Any disk whose SMART health fails pages, after two runs, whatever its role.
 func TestBackupArchiveDiskSmartFailedEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-disk-smart-failed")
 	passed := func(serial, role, pool string) string {
@@ -136,6 +137,7 @@ func TestBackupArchiveDiskSmartFailedEvaluate(t *testing.T) {
 // boot disk's growth is the warn rule's, and a count that stays where it is,
 // however high, is quiet.
 func TestBackupArchiveDiskSectorsGrewEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-disk-sectors-grew")
 	const hours = 30
@@ -222,6 +224,7 @@ func TestBackupArchiveDiskSectorsGrewEvaluate(t *testing.T) {
 // archive host's boot SSD has had one pending sector since 2026-12-03) is
 // quiet.
 func TestBackupArchiveBootDiskSectorsGrewEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-boot-disk-sectors-grew")
 	const hours = 30
@@ -253,6 +256,7 @@ func TestBackupArchiveBootDiskSectorsGrewEvaluate(t *testing.T) {
 
 // An HDD over 55 C or any other disk over 65 C warns after two runs.
 func TestBackupArchiveDiskHotEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-disk-hot")
 	temperature := func(serial, role, pool, kind string) string {
@@ -291,6 +295,7 @@ func TestBackupArchiveDiskHotEvaluate(t *testing.T) {
 }
 
 func TestBackupArchiveDiskSelfTestFailedEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-disk-self-test-failed")
 	failed := func(serial, role, pool string) string {
@@ -310,6 +315,7 @@ func TestBackupArchiveDiskSelfTestFailedEvaluate(t *testing.T) {
 }
 
 func TestBackupArchiveDiskSmartUnreadableEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-disk-unreadable")
 	failures := archiveHealthSeries("urnetwork_backup_archive_disk_smart_read_failures", "")
@@ -326,6 +332,7 @@ func TestBackupArchiveDiskSmartUnreadableEvaluate(t *testing.T) {
 // heartbeat is current; a host that stopped pushing altogether is the
 // heartbeat page's.
 func TestBackupArchiveDiskSmartStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-disk-smart-stale")
 	const hours = 8
@@ -365,6 +372,7 @@ func TestBackupArchiveDiskSmartStaleEvaluate(t *testing.T) {
 // temp-pool SSD at 90% or more of its rated endurance pages, naming its serial
 // and pool; an archive HDD or a boot SSD never pages on endurance.
 func TestBackupArchiveTempSsdWornOutEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-temp-ssd-worn-out")
 	for _, text := range []string{"{{ $labels.serial }}", "pool {{ $labels.pool }}", "{{ $values.A }}%"} {
@@ -405,6 +413,7 @@ func TestBackupArchiveTempSsdWornOutEvaluate(t *testing.T) {
 // A temp-pool or boot SSD at 80% or more of its rated endurance warns, naming
 // its serial and its pool (or the boot mirror); archive HDDs are not covered.
 func TestBackupArchiveSsdEnduranceLowEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveDiskAlertsFile)["backup-archive-disks"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-ssd-endurance-low")
 	for _, text := range []string{"{{ $labels.serial }}", "pool {{ $labels.pool }}", "{{ $values.A }}%"} {

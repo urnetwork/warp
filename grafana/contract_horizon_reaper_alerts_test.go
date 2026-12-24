@@ -66,6 +66,7 @@ func TestContractReaperStalledRuleShape(t *testing.T) {
 // hour in the mid-October cohorts, which closed late, while it deleted 36% of
 // its deletable reads.
 func TestContractReaperStalledEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/contract-horizon-reaper.yml")
 	rule := provisionedAlertRuleByUID(t, groups["contract-horizon-reaper"], "contract-reaper-stalled")
 	const process = `env="main",service="taskworker",block="g1",host="h1",instance="i1",job="taskworker"`

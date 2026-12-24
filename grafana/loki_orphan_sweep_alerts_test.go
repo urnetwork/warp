@@ -56,6 +56,7 @@ func lokiOrphanSweepAlertSeries(name string) string {
 // past it (28 hours) and before the sweeper is installed; warning for the
 // orphans of 2026-10-30 to 11-08 (about 40 days old on 12-09).
 func TestLokiChunksPastRetentionEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/loki-orphan-sweep.yml")["loki-orphan-sweep"], "loki-chunks-past-retention")
 	age := lokiOrphanSweepAlertSeries("urnetwork_loki_orphan_sweep_oldest_chunk_age_seconds")
 	retention := lokiOrphanSweepAlertSeries("urnetwork_loki_orphan_sweep_retention_seconds")
@@ -72,6 +73,7 @@ func TestLokiChunksPastRetentionEvaluate(t *testing.T) {
 // The stale rule warns once the newest successful sweep is over 30 hours old,
 // and is quiet before the first one.
 func TestLokiOrphanSweepStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/loki-orphan-sweep.yml")["loki-orphan-sweep"], "loki-orphan-sweep-stale")
 	success := lokiOrphanSweepAlertSeries("urnetwork_loki_orphan_sweep_last_success_timestamp_seconds")
 	// evaluated at 40 hours, from 2400 minute samples

@@ -149,6 +149,7 @@ func (self planetoidPgHistory) series() map[string]string {
 // run, a run that stalls or fails, and an age past 12.25 days page, as does a
 // missing series.
 func TestBackupArchivePostgresStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")
 	rule := provisionedAlertRuleByUID(t, groups["planetoid-backup-archives"], "backup-archive-pg-stale")
 	// planetoid's copy and edge-6's archive as one history
@@ -204,6 +205,7 @@ func TestBackupArchivePostgresStaleEvaluate(t *testing.T) {
 // nothing: the check page needs a heartbeat from the last 30 days, and
 // without one BackupArchiveSn25ExportNeverRan warns.
 func TestBackupArchiveSn25ExportEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")
 	group := groups["planetoid-backup-archives"]
 	behind := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-behind")

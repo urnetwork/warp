@@ -156,6 +156,7 @@ func providerConnectionsTimes(minutes ...float64) []string {
 // The rule on made-up histories: losses it warns on and when, and what it
 // stays quiet on.
 func TestProviderConnectionsDroppedEvaluates(t *testing.T) {
+	t.Parallel()
 	const event = float64(providerConnectionsEventMinute)
 	steady := func(value float64) func(float64) float64 {
 		return func(float64) float64 { return value }

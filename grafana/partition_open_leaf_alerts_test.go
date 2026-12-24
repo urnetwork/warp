@@ -61,6 +61,7 @@ func TestPartitionOpenLeafUnanalyzedRuleShape(t *testing.T) {
 // wait, and on another service's series. Before a taskworker with the gauges
 // runs, the series are absent, and it never fires.
 func TestPartitionOpenLeafUnanalyzedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/partition-open-leaf.yml")
 	rule := provisionedAlertRuleByUID(t, groups["partition-open-leaf"], "partition-open-leaf-unanalyzed")
 	labels := func(service string, instance string, family string) string {

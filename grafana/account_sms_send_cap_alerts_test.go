@@ -47,6 +47,7 @@ func TestAccountSmsSendCapRefusalsRuleShape(t *testing.T) {
 // for the cap that refused a text, from the api or the taskworker, and through
 // a long burst. A series without a per-process instance is not read.
 func TestAccountSmsSendCapRefusalsEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/account-sms-send-cap.yml")
 	rule := provisionedAlertRuleByUID(t, groups["account-sms-send-cap"], "account-sms-send-cap-refusals")
 	caps := []string{"global", "country", "global_daily", "country_daily"}
@@ -128,6 +129,7 @@ func TestAccountSmsBlockedCountryDriftRuleShape(t *testing.T) {
 // once for an aws refusal, from the api or the taskworker. A series without a
 // per-process instance is not read.
 func TestAccountSmsBlockedCountryDriftEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/account-sms-send-cap.yml")
 	rule := provisionedAlertRuleByUID(t, groups["account-sms-send-cap"], "account-sms-blocked-country-drift")
 	counter := func(service string, instance string, source string) string {
@@ -206,6 +208,7 @@ func TestAccountSmsCountryDailyCapRuleShape(t *testing.T) {
 // only, for a daily refusal from the api or the taskworker, and through a long
 // burst. A series without a per-process instance is not read.
 func TestAccountSmsCountryDailyCapEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/account-sms-send-cap.yml")
 	rule := provisionedAlertRuleByUID(t, groups["account-sms-send-cap"], "account-sms-country-daily-cap")
 	counter := func(service string, instance string, capKind string, country string) string {

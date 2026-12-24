@@ -124,6 +124,7 @@ func TestRouterMetricsAlertsShape(t *testing.T) {
 // The rules on synthetic histories at 1-minute samples, the push's cadence,
 // shaped after the routers' readings of 2026-12-17.
 func TestRouterMetricsAlertsEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/router-metrics.yml")
 	group := groups["router-metrics"]
 	busy, other := "by-us-fmt-5-8", "by-us-fmt-5-2"

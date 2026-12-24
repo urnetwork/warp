@@ -116,6 +116,7 @@ func TestHostClockAlertsWatchEveryHostsClock(t *testing.T) {
 // cadence, against the hosts' readings of 2026-11-18: offsets of 0.1-22 ms,
 // all synchronized.
 func TestHostClockAlertsEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/host-clock.yml")
 	group := groups["host-clock"]
 

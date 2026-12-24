@@ -116,6 +116,7 @@ func archiveHealthHeartbeat(stopHour int, gone bool, hours int) string {
 // The heartbeat pages 30 minutes past its 30-minute bound, and at once after
 // that hold when the push itself is gone (a missing series counts from 1970).
 func TestBackupArchiveHostHeartbeatMissingEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-heartbeat-missing")
 	beat := archiveHealthSeries("urnetwork_backup_archive_host_heartbeat_timestamp_seconds", "")
@@ -136,6 +137,7 @@ func TestBackupArchiveHostHeartbeatMissingEvaluate(t *testing.T) {
 // A reboot leaves the archive locked until the owner loads its key: a page
 // after 10 minutes, as does a dataset that is unlocked but not mounted.
 func TestBackupArchiveLockedEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-locked")
 	key := archiveHealthSeries("urnetwork_backup_archive_zfs_dataset_key_loaded", `dataset="tank/archive"`)
@@ -157,6 +159,7 @@ func TestBackupArchiveLockedEvaluate(t *testing.T) {
 // generations the archive host has not pulled (about 7 days). It counts only
 // while the dataset is locked, and names it for the unlock.
 func TestBackupArchiveLockedFiveDaysEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-locked-5d")
 	for _, text := range []string{"5+ days", "off-site copies at risk", "zfs load-key {{ $labels.dataset }}", "zfs mount {{ $labels.dataset }}", "7 days"} {
@@ -200,6 +203,7 @@ func TestBackupArchiveLockedFiveDaysEvaluate(t *testing.T) {
 }
 
 func TestBackupArchivePoolDegradedEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-pool-degraded")
 	online := func(state string) string {
@@ -216,6 +220,7 @@ func TestBackupArchivePoolDegradedEvaluate(t *testing.T) {
 }
 
 func TestBackupArchivePoolErrorsEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-pool-errors")
 	errorsOf := func(read, write, cksum, data float64) map[string]string {
@@ -243,6 +248,7 @@ func TestBackupArchivePoolErrorsEvaluate(t *testing.T) {
 }
 
 func TestBackupArchiveScrubEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	scrubErrors := provisionedAlertRuleByUID(t, group, "backup-archive-scrub-errors")
 	scrubOld := provisionedAlertRuleByUID(t, group, "backup-archive-scrub-old")
@@ -267,6 +273,7 @@ func TestBackupArchiveScrubEvaluate(t *testing.T) {
 
 // The archive keeps at least 20% free (owner, 2026-12-16).
 func TestBackupArchiveFreeSpaceLowEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-free-space-low")
 	space := func(available, used float64) map[string]string {
@@ -286,6 +293,7 @@ func TestBackupArchiveFreeSpaceLowEvaluate(t *testing.T) {
 }
 
 func TestBackupArchiveJobFailedEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-job-failed")
 	failed := func(job string) string {
@@ -307,6 +315,7 @@ func TestBackupArchiveJobFailedEvaluate(t *testing.T) {
 // The daily self-verify's result for each archive's newest copy, and the
 // jobs' own check when they published it; the SN25 exports have their own.
 func TestBackupArchiveNewestUnverifiedEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-newest-unverified")
 	verifyOk := func(archive string) string {
@@ -341,6 +350,7 @@ func TestBackupArchiveNewestUnverifiedEvaluate(t *testing.T) {
 }
 
 func TestBackupArchiveVerifyStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-verify-stale")
 	run := archiveHealthSeries("urnetwork_backup_archive_verify_run_timestamp_seconds", "")
@@ -498,6 +508,7 @@ func archiveLockHistory(stopHour float64, locked bool, silentHour float64) map[s
 // unlocked archive page as before, and a host that stops pushing pages its
 // missing heartbeat, with nothing held: the lock it last reported is gone.
 func TestBackupArchiveLockedIsTheOneSignalEvaluate(t *testing.T) {
+	t.Parallel()
 	health := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	archives := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")["planetoid-backup-archives"]
 	stale := []string{
@@ -563,6 +574,7 @@ func TestBackupArchiveLockedIsTheOneSignalEvaluate(t *testing.T) {
 // on the stage until its end), and so does the lock (BackupArchiveLocked).
 // A missing job_active series counts as idle; partial transfers do not count.
 func TestBackupArchiveStageNotMovedEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-stage-not-moved")
 	const hours = 6
@@ -615,6 +627,7 @@ func TestBackupArchiveStageNotMovedEvaluate(t *testing.T) {
 // The pull stops and waits while the stage's free space is below its floor,
 // 15% of the stage pool.
 func TestBackupArchiveStageLowEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-stage-low")
 	space := func(free float64) map[string]string {
@@ -642,6 +655,7 @@ func TestBackupArchiveStageLowEvaluate(t *testing.T) {
 
 // Without the SSD stage the pulls write straight to the archive's HDDs.
 func TestBackupArchiveStageUnavailableEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-stage-unavailable")
 	ready := archiveHealthSeries("urnetwork_backup_archive_stage_ready", "")
@@ -660,6 +674,7 @@ func TestBackupArchiveStageUnavailableEvaluate(t *testing.T) {
 // to the archive's HDDs; nothing is lost, so it only warns (owner,
 // 2026-12-17: info only).
 func TestBackupArchiveVaultUnavailableEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, backupArchiveHealthAlertsFile)["backup-archive-health"]
 	rule := provisionedAlertRuleByUID(t, group, "backup-archive-vault-unavailable")
 	ready := archiveHealthSeries("urnetwork_backup_archive_vault_ready", "")

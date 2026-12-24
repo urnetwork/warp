@@ -120,6 +120,7 @@ func mergeSiteWatchSeries(seriesMaps ...map[string]string) map[string]string {
 // stopped with the target failing, still exports. An older view that saw the
 // target failing does not hold a newer pass.
 func TestSiteDownEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/site-watch.yml")["site-watch"], "site-down")
 	checkTimestamp := func(instance string) string {
 		return siteWatchAlertSeries("urnetwork_taskworker_site_watch_check_timestamp_seconds", instance, "www.example")
@@ -185,6 +186,7 @@ func TestSiteDownEvaluate(t *testing.T) {
 // stopped with the target failing for 10 minutes never pages, since the time
 // without a success is read at the last check.
 func TestSiteDownCriticalEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/site-watch.yml")["site-watch"], "site-down-critical")
 	cases := []promtoolAlertCase{
 		{name: "passing", series: siteWatchDownSeries("i-1", 59, 59), evalTime: "44m"},
@@ -201,6 +203,7 @@ func TestSiteDownCriticalEvaluate(t *testing.T) {
 // expired certificate. A renewed certificate is read from the newest view,
 // though an older one still holds the old certificate.
 func TestSiteCertExpiringEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/site-watch.yml")["site-watch"], "site-cert-expiring")
 	days := siteWatchAlertSeries("urnetwork_taskworker_site_watch_certificate_expiry_days", "i-1", "www.example")
 	otherDays := siteWatchAlertSeries("urnetwork_taskworker_site_watch_certificate_expiry_days", "i-2", "www.example")
@@ -220,6 +223,7 @@ func TestSiteCertExpiringEvaluate(t *testing.T) {
 // ago and for one unchecked for 18, past the line for less than five minutes;
 // warning for one unchecked for 25.
 func TestSiteWatchStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/site-watch.yml")["site-watch"], "site-watch-stale")
 	checkTimestamp := siteWatchAlertSeries("urnetwork_taskworker_site_watch_check_timestamp_seconds", "i-1", "www.example")
 	// evaluated at 10 hours, from 600 minute samples
@@ -237,6 +241,7 @@ func TestSiteWatchStaleEvaluate(t *testing.T) {
 
 // SiteWatchStopped warns once main has had no run exported for 30 minutes.
 func TestSiteWatchStoppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/site-watch.yml")["site-watch"], "site-watch-stopped")
 	runTimestamp := siteWatchAlertSeries("urnetwork_taskworker_site_watch_run_timestamp_seconds", "i-1", "")
 	cases := []promtoolAlertCase{

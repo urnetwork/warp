@@ -211,6 +211,7 @@ func TestRecordingRulesAreBoundedAggregationsNamedForTheirLabels(t *testing.T) {
 
 // promtool parses and checks the rule files as Prometheus would.
 func TestRecordingRulesPassPromtoolCheck(t *testing.T) {
+	t.Parallel()
 	promtool := testPromtool(t)
 	directory := t.TempDir()
 	if err := writeMimirRecordingRules(directory); err != nil {
@@ -218,7 +219,7 @@ func TestRecordingRulesPassPromtoolCheck(t *testing.T) {
 	}
 	for name := range readRecordingRuleFiles(t) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		output, err := exec.CommandContext(ctx, promtool, "check", "rules", filepath.Join(directory, mimirNoAuthTenant, name)).CombinedOutput()
+		output, err := promtoolCommand(ctx, promtool, directory, "check", "rules", filepath.Join(directory, mimirNoAuthTenant, name)).CombinedOutput()
 		cancel()
 		if err != nil {
 			t.Fatalf("promtool check rules %s: %v\n%s", name, err, output)
@@ -422,6 +423,7 @@ func recordedPanelInputSeries() []map[string]string {
 // the recorded samples' times do on Mimir, and past the hour the hourly rule
 // needs.
 func TestRecordedDashboardPanelsMatchTheirRawQueries(t *testing.T) {
+	t.Parallel()
 	promtool := testPromtool(t)
 	directory := t.TempDir()
 	if err := writeMimirRecordingRules(directory); err != nil {
@@ -481,8 +483,7 @@ func TestRecordedDashboardPanelsMatchTheirRawQueries(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, promtool, "test", "rules", "tests.yml")
-	command.Dir = directory
+	command := promtoolCommand(ctx, promtool, directory, "test", "rules", "tests.yml")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("promtool: %v\n%s", err, output)
 	}

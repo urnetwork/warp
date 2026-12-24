@@ -51,6 +51,7 @@ func freeGrantCompleteDays(completeAt int) string {
 // was complete in time, when any process knows it is complete, and with no
 // series.
 func TestFreeGrantLateEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/free-grant.yml")
 	rule := provisionedAlertRuleByUID(t, groups["free-grant"], "free-grant-late")
 	series := func(instance string) string {

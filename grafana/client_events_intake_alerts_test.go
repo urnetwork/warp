@@ -109,6 +109,7 @@ func TestClientEventsIntakeRulesShape(t *testing.T) {
 // rejections are a new process's first counts, which a plain increase reads as
 // none. A series without a per-process instance is not read.
 func TestClientEventsRefusedShareEvaluates(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/client-events-intake.yml")
 	rule := provisionedAlertRuleByUID(t, groups["client-events-intake"], "client-events-refused-share")
 	acceptedWindows := clientEventsSeries("i-1", "windows", "connect.first", "accepted", "none")
@@ -141,6 +142,7 @@ func TestClientEventsRefusedShareEvaluates(t *testing.T) {
 // (a plain increase reads none); firing when a platform with 288 a day
 // stopped 8 hours ago, and when its events are all rejected now.
 func TestClientEventsIntakeStoppedEvaluates(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/client-events-intake.yml")
 	rule := provisionedAlertRuleByUID(t, groups["client-events-intake"], "client-events-intake-stopped")
 	accepted := clientEventsSeries("i-1", "android", "onboarding.step.shown", "accepted", "none")
@@ -168,6 +170,7 @@ func TestClientEventsIntakeStoppedEvaluates(t *testing.T) {
 // for a name only half rejected, and when the whole platform is over the
 // share rule's threshold, which already warns.
 func TestClientEventsNameRefusedEvaluates(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/client-events-intake.yml")
 	rule := provisionedAlertRuleByUID(t, groups["client-events-intake"], "client-events-name-refused")
 	acceptedAndroid := clientEventsSeries("i-1", "android", "onboarding.step.shown", "accepted", "none")

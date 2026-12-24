@@ -143,6 +143,7 @@ func counterSamples(segments ...counterSegment) string {
 // minutes, through an api process restart, or in the other partition, it
 // does not.
 func TestContractMissingCompanionOriginAlertsEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, "alerting/contract-failures.yml")["contract-failures"]
 	split := func(counter func(instance string) string, segments ...counterSegment) map[string]string {
 		halves := make([]counterSegment, len(segments))
@@ -272,6 +273,7 @@ func TestContractInsufficientBalanceRuleShape(t *testing.T) {
 // background of out-of-data users stays quiet, and a release without the
 // bucket counter fires on the failures alone.
 func TestContractInsufficientBalanceAlertEvaluates(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, "alerting/contract-failures.yml")["contract-failures"]
 	split := func(counter func(instance string) string, segments ...counterSegment) map[string]string {
 		halves := make([]counterSegment, len(segments))

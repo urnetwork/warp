@@ -63,6 +63,7 @@ func platformAuthAlertSeries(name string, labels string) string {
 // The unscheduled rule pages once an unscheduled issue is held for a minute,
 // and is quiet with none and without the watch.
 func TestPlatformAuthUnscheduledIssueEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/platform-auth.yml")["platform-auth"], "platform-auth-unscheduled-issue")
 	unscheduled := platformAuthAlertSeries("urnetwork_taskworker_platform_auth_unscheduled_issues", "")
 	cases := []promtoolAlertCase{
@@ -77,6 +78,7 @@ func TestPlatformAuthUnscheduledIssueEvaluate(t *testing.T) {
 // half an hour; a host with two days left, and a host with no key (0), are
 // quiet.
 func TestPlatformAuthKeyEndingEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/platform-auth.yml")["platform-auth"], "platform-auth-key-ending")
 	keyEnd := platformAuthAlertSeries("urnetwork_taskworker_platform_auth_key_end_timestamp_seconds", `front_host="test-edge-1"`)
 	// evaluated at 10 hours, from 600 minute samples
@@ -94,6 +96,7 @@ func TestPlatformAuthKeyEndingEvaluate(t *testing.T) {
 
 // The stopped rule warns once main has had no run for an hour.
 func TestPlatformAuthWatchStoppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/platform-auth.yml")["platform-auth"], "platform-auth-watch-stopped")
 	runTimestamp := platformAuthAlertSeries("urnetwork_taskworker_platform_auth_watch_run_timestamp_seconds", "")
 	cases := []promtoolAlertCase{
