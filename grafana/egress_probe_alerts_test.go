@@ -204,6 +204,17 @@ func TestEgressProbeRulesShape(t *testing.T) {
 				},
 			},
 			{
+				uid: "extender-probe-no-results", title: "ExtenderProbeNoResults", service: "extender", severity: "warn",
+				forPeriod: "15m", comparison: "lt", threshold: 1,
+				exprParts: []string{
+					`sum by (env, ip_version) (increase(urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active"}[30m]))`,
+					// a counter that ended is at 0, not missing
+					`or 0 * sum by (env, ip_version) (last_over_time(`, `[7d])))`,
+					// an env without extenders has nothing to check
+					`unless on (env) (max by (env) (max_over_time(urnetwork_stats_online_extenders{job="taskworker"}[30m])) == 0)`,
+				},
+			},
+			{
 				uid: "extenders-online-dropped", title: "ExtendersOnlineDropped", service: "extender", severity: "warn",
 				forPeriod: "30m", comparison: "gt", threshold: 0.25,
 				exprParts: []string{
@@ -588,6 +599,69 @@ func TestExtenderProbeFailuresHighEvaluate(t *testing.T) {
 		{name: "a near-idle prober failing", series: checks(0.05, []egressStretch{{3, 0.6}}, 0.2), evalTime: "3h"},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main"}, cases)
+}
+
+// The missing extender results on 6 hours of checks of both families. Every
+// history starts with 4 usual hours. A prober that stopped warns whether its
+// counters stand still or are gone, and so does one family alone; a roll, a
+// pass whose failures are held and an env without extenders are quiet.
+func TestExtenderProbeNoResultsEvaluate(t *testing.T) {
+	t.Parallel()
+	rule := egressProbeRule(t, "extender-probe", "extender-probe-no-results")
+	// checks a second in process instance, after its first hours without a
+	// series; the series ends with the last stretch
+	results := func(instance string, ipVersion string, set string, result string, missingHours float64, stretches ...egressStretch) map[string]string {
+		values := egressCounter(stretches...)
+		if 0 < missingHours {
+			values = fmt.Sprintf("_x%d ", int(math.Round(missingHours*3600/egressProbeSampleSeconds))) + values
+		}
+		return map[string]string{
+			`urnetwork_taskworker_extender_probe_results_total{env="main",job="taskworker",instance="` + instance + `",ip_version="` + ipVersion + `",set="` + set + `",result="` + result + `"}`: values,
+		}
+	}
+	both := func(stretches ...egressStretch) map[string]string {
+		return egressMerge(
+			results("192.0.2.11", "4", "active", "ok", 0, stretches...),
+			results("192.0.2.11", "6", "active", "ok", 0, stretches...),
+		)
+	}
+	online := func(stretches ...egressStretch) map[string]string {
+		return egressStatsGauge("urnetwork_stats_online_extenders", "", stretches...)
+	}
+	usual := online(egressStretch{6, 100})
+	family := func(ipVersion string) map[string]string {
+		return map[string]string{"env": "main", "ip_version": ipVersion}
+	}
+	bothFamilies := []map[string]string{family("4"), family("6")}
+	quiet := []map[string]string{}
+	cases := []promtoolAlertCase{
+		{name: "both families checked", series: egressMerge(usual, both(egressStretch{6, 1})), evalTime: "6h", alerts: quiet},
+		{name: "the counters stand still", series: egressMerge(usual, both(egressStretch{4, 1}, egressStretch{2, 0})), evalTime: "5h", evalTimes: []string{"6h"}, alerts: bothFamilies},
+		{name: "the counters are gone", series: egressMerge(usual, both(egressStretch{4, 1})), evalTime: "5h", evalTimes: []string{"6h"}, alerts: bothFamilies},
+		{name: "every series is gone", series: egressMerge(online(egressStretch{4, 100}), both(egressStretch{4, 1})), evalTime: "5h", evalTimes: []string{"6h"}, alerts: bothFamilies},
+		{name: "the last result is less than half an hour ago", series: egressMerge(usual, both(egressStretch{4, 1})), evalTime: "4h25m", alerts: quiet},
+		{name: "one family alone stops", series: egressMerge(usual,
+			results("192.0.2.11", "4", "active", "ok", 0, egressStretch{6, 1}),
+			results("192.0.2.11", "6", "active", "ok", 0, egressStretch{4, 1}),
+		), evalTime: "6h", alerts: []map[string]string{family("6")}},
+		{name: "only the recovery set is checked", series: egressMerge(usual,
+			results("192.0.2.11", "4", "active", "ok", 0, egressStretch{4, 1}),
+			results("192.0.2.11", "4", "recovery", "ok", 0, egressStretch{6, 1}),
+		), evalTime: "6h", alerts: []map[string]string{family("4")}},
+		{name: "a pass whose failures are held", series: egressMerge(usual,
+			results("192.0.2.11", "4", "active", "ok", 0, egressStretch{4, 1}, egressStretch{2, 0}),
+			results("192.0.2.11", "4", "active", "held", 0, egressStretch{4, 0}, egressStretch{2, 1}),
+		), evalTime: "6h", alerts: quiet},
+		// the old process ends, and the new one's first results come 20 minutes
+		// later
+		{name: "a roll", series: egressMerge(usual,
+			results("192.0.2.11", "4", "active", "ok", 0, egressStretch{4, 1}),
+			results("192.0.2.12", "4", "active", "ok", 4+1.0/3, egressStretch{5.0 / 3, 1}),
+		), evalTime: "4h20m", evalTimes: []string{"4h25m", "4h30m", "4h35m", "4h40m", "5h", "6h"}, alerts: quiet},
+		{name: "no extender is online", series: egressMerge(online(egressStretch{4, 100}, egressStretch{2, 0}), both(egressStretch{4, 1}, egressStretch{2, 0})), evalTime: "6h", alerts: quiet},
+		{name: "an env that never checked one", series: usual, evalTime: "6h", alerts: quiet},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, nil, cases)
 }
 
 // One stats gauge as three taskworkers publish it: identical copies.
