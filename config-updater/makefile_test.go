@@ -246,3 +246,28 @@ func TestWarpConfigTreeMovesModelsToShared(t *testing.T) {
 	}
 	checkTestTree(t, sharedDir, map[string]testFile{})
 }
+
+func TestWarpConfigTreeLeavesModelsOutOfCommunity(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("make is not installed")
+	}
+	makefile, err := filepath.Abs("Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, configHome := t.TempDir(), t.TempDir()
+	files := map[string]testFile{"settings.yml": {"community: true\n", 0644}, "shared.yml": {"shared: true\n", 0644}}
+	writeTestTree(t, filepath.Join(configHome, "community"), map[string]testFile{"settings.yml": files["settings.yml"]})
+	writeTestTree(t, filepath.Join(configHome, "all"), map[string]testFile{
+		"shared.yml":              files["shared.yml"],
+		"models/1.0.0/a.litertlm": {"model bytes", 0644},
+	})
+	cmd := exec.Command("make", "-C", work, "-f", makefile, "warp_config_tree")
+	cmd.Env = append(os.Environ(), "WARP_ENV=community", "WARP_VERSION=1.0.0", "WARP_CONFIG_HOME="+configHome, "WARP_CONFIG_RESTART=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("make: %v\n%s", err, out)
+	}
+	checkTestTree(t, filepath.Join(work, "build/community/config/1.0.0"), files)
+	// the image copies this folder, so it stays, empty
+	checkTestTree(t, filepath.Join(work, "build/community/shared"), map[string]testFile{})
+}

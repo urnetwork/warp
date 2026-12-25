@@ -48,6 +48,8 @@ warp_config_tree:
 	if [ -d build/${WARP_ENV}/config/${WARP_VERSION}/models ]; then \
 		mv build/${WARP_ENV}/config/${WARP_VERSION}/models build/${WARP_ENV}/shared/models; \
 	fi
+	# the community hosts run providers, and nothing there serves the models
+	if [ "${WARP_ENV}" = community ]; then rm -rf build/community/shared/models; fi
 	chmod 0755 build/${WARP_ENV}/shared
 	find build/${WARP_ENV}/shared -type f | while IFS= read -r path; do \
 		sum=$$(cksum < "$$path") && sum=$${sum%% *} && \
