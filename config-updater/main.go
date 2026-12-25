@@ -33,8 +33,10 @@ func init() {
 // worker mounts no such directory.
 const stagingSuffix = ".tmp"
 
-// The buffer of each of the two files that isSameFile compares.
-const compareByteCount = 64 * 1024
+// The most that isSameFile reads from one file before it turns to the other. A
+// hard disk moves its head at each turn, so a small buffer would make the
+// comparison of several GB slow.
+const compareByteCount = 4 * 1024 * 1024
 
 /*
 Puts every config version of the image, `<source_dir>/<version>`, on the host
@@ -337,8 +339,10 @@ func isSameFile(sourcePath string, previousPath string) bool {
 	}
 	defer previous.Close()
 
-	sourceBuffer := make([]byte, compareByteCount)
-	previousBuffer := make([]byte, compareByteCount)
+	// one byte more than the file, so that the first read of a small file finds its end
+	bufferByteCount := min(sourceInfo.Size()+1, compareByteCount)
+	sourceBuffer := make([]byte, bufferByteCount)
+	previousBuffer := make([]byte, bufferByteCount)
 	for {
 		sourceByteCount, sourceErr := io.ReadFull(source, sourceBuffer)
 		previousByteCount, previousErr := io.ReadFull(previous, previousBuffer)

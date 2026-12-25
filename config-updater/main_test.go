@@ -234,6 +234,26 @@ func TestUpdateConfigLeavesPublishedVersion(t *testing.T) {
 	checkTestMissing(t, filepath.Join(destDir, "1.0.0.tmp"))
 }
 
+// Around the ends of the buffer, where a comparison could stop too early.
+func TestIsSameFileComparesToLastByte(t *testing.T) {
+	dir := t.TempDir()
+	for _, byteCount := range []int{0, 1, compareByteCount - 1, compareByteCount, compareByteCount + 1, 2 * compareByteCount} {
+		content := bytes.Repeat([]byte("a"), byteCount)
+		writeTestTree(t, dir, map[string]testFile{"source": {string(content), 0644}, "previous": {string(content), 0644}})
+		if !isSameFile(filepath.Join(dir, "source"), filepath.Join(dir, "previous")) {
+			t.Errorf("%d equal bytes are not the same", byteCount)
+		}
+		if byteCount == 0 {
+			continue
+		}
+		content[byteCount-1] = 'b'
+		writeTestTree(t, dir, map[string]testFile{"previous": {string(content), 0644}})
+		if isSameFile(filepath.Join(dir, "source"), filepath.Join(dir, "previous")) {
+			t.Errorf("%d bytes with another last byte are the same", byteCount)
+		}
+	}
+}
+
 func TestNewestConfigPathIsNewestCompleteVersion(t *testing.T) {
 	destDir := t.TempDir()
 	if path := newestConfigPath(destDir); path != "" {
