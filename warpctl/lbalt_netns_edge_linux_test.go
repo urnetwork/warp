@@ -623,6 +623,9 @@ func (self *lbAltNetnsGeneration) answer(protocol string, local netip.AddrPort) 
 	return fmt.Sprintf("%s/%d %s %s", self.name, self.generation, protocol, local)
 }
 
+// the linux syscall package does not export SO_REUSEPORT for amd64
+const lbAltNetnsSoReusePort = 0xf
+
 // Listens on one (protocol, address, port) with count sockets, and serves
 // them. Returns their closers. The sockets share their port with
 // SO_REUSEPORT, as connect's public sockets do within a block (D10).
@@ -631,7 +634,7 @@ func (self *lbAltNetnsGeneration) listen(protocol string, address netip.Addr, po
 		Control: func(network string, address string, rawConn syscall.RawConn) error {
 			var socketErr error
 			if err := rawConn.Control(func(fd uintptr) {
-				socketErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEPORT, 1)
+				socketErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, lbAltNetnsSoReusePort, 1)
 			}); err != nil {
 				return err
 			}
