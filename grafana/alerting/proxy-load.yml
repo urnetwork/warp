@@ -1,0 +1,169 @@
+# The hosted proxies that run at once, and the rate of new accounts, each against
+# its own recent level. These rules see both rise.
+#
+# The live proxies are counted from the processes that reported in the last 45
+# seconds. A process that exits leaves its last value in queries for 5 minutes,
+# while its clients already start their proxies on another process: a plain sum
+# counts those proxies twice in every roll. While an old and a new process run
+# side by side, both are counted, because both hold proxies of their own.
+#
+# The factors come from a replay of the 15 days to 2026-12-23, with every roll of
+# the proxy in them.
+#
+# Each usual level has a low floor: in an environment with only a few proxies or
+# sign-ups, one more is already a large factor. Below the floor a rule is quiet.
+#
+# All quiet on missing data: the metrics' own rules see that.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: proxy-load
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # 8% more live proxies than the highest level of the last 14 days, for
+      # five minutes. the count moves fast in ordinary use, so a rise alone says
+      # little, and this rule compares with the highest level. two weeks, so that
+      # one quiet week does not make the ordinary level after it look high. the
+      # last 6 hours are left out, so that a rise does not lift its own limit.
+      - uid: hosted-proxies-live-high
+        title: HostedProxiesLiveHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (last_over_time(urnetwork_proxy_devices_live{job="proxy"}[45s]))
+                / (max_over_time(sum by (env) (last_over_time(urnetwork_proxy_devices_live{job="proxy"}[45s]))[14d:45m] offset 6h) > 200)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1.08], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: proxy, severity: page}
+        annotations:
+          summary: "Live hosted proxies in {{ $labels.env }} have been at {{ $values.A.Value | humanizePercentage }} of their highest level of the last 14 days for 5 minutes."
+          description: "Look first at live proxies by host (urnetwork_proxy_devices_live) and at new starts (urnetwork_proxy_device_builds_total): a rise on every host at once is many users starting together; a rise on one host is that host, or a roll. Then look at the api (ApiSlowRequests, ApiUnansweredRequests) and at the other alerts that fire. While the count is still rising, start no roll, migration or other heavy job. If the api gets slower, find out which accounts started the proxies and ask the owner before limiting any of them. The alert ends by itself about 6 hours after the rise, even if the count is still as high: look at the count, not at the alert, before calling it over."
+        isPaused: false
+
+      # 35% more live proxies than at any minute between 30 and 60 minutes ago,
+      # for five minutes. HostedProxiesLiveHigh is the first to see a rise near
+      # the highest level; this rule sees one that starts from a lower level. the
+      # comparison is with the highest of those 30 minutes, not with one moment:
+      # a pause in reporting, or the first minute after it, when only some
+      # processes report again, would else look like a rise.
+      - uid: hosted-proxies-live-rising
+        title: HostedProxiesLiveRising
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (last_over_time(urnetwork_proxy_devices_live{job="proxy"}[45s]))
+                / (max_over_time(sum by (env) (last_over_time(urnetwork_proxy_devices_live{job="proxy"}[45s]))[30m:1m] offset 30m) > 200)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1.35], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: proxy, severity: page}
+        annotations:
+          summary: "Live hosted proxies in {{ $labels.env }} are at {{ $values.A.Value | humanizePercentage }} of their highest level between 30 and 60 minutes ago."
+          description: "Look first at live proxies by host (urnetwork_proxy_devices_live) and at new starts (urnetwork_proxy_device_builds_total): a rise on every host at once is many users starting together. If the proxies were down for more than 30 minutes before, this is only their return. Then look at the api (ApiSlowRequests, ApiUnansweredRequests) and at the other alerts that fire. While the count is still rising, start no roll, migration or other heavy job, and ask the owner before limiting any accounts. The alert ends by itself 30 to 60 minutes after the rise, even if the count is still as high."
+        isPaused: false
+
+      # five times the usual rate of sign-ups with a recovery phrase, for ten
+      # minutes. the rate is measured over 30 minutes, and the usual rate is the
+      # median of the same time on the 7 days before, so one or two unusual days
+      # do not change it. every outcome that lets a sign-up through counts, not
+      # "allowed" alone. the seven days are read as seven short windows, which
+      # is cheaper than reading the whole week. a warning, not a page: the
+      # sign-ups themselves are little work.
+      - uid: seedphrase-signups-high
+        title: SeedphraseSignupsHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (rate(urnetwork_seedphrase_signup_admissions_total{job="api",outcome!~"limited_.*"}[30m]))
+                / (quantile by (env) (0.5, label_replace(sum by (env) (rate(urnetwork_seedphrase_signup_admissions_total{job="api",outcome!~"limited_.*"}[30m] offset 1d)), "day", "1", "", "")
+                or label_replace(sum by (env) (rate(urnetwork_seedphrase_signup_admissions_total{job="api",outcome!~"limited_.*"}[30m] offset 2d)), "day", "2", "", "")
+                or label_replace(sum by (env) (rate(urnetwork_seedphrase_signup_admissions_total{job="api",outcome!~"limited_.*"}[30m] offset 3d)), "day", "3", "", "")
+                or label_replace(sum by (env) (rate(urnetwork_seedphrase_signup_admissions_total{job="api",outcome!~"limited_.*"}[30m] offset 4d)), "day", "4", "", "")
+                or label_replace(sum by (env) (rate(urnetwork_seedphrase_signup_admissions_total{job="api",outcome!~"limited_.*"}[30m] offset 5d)), "day", "5", "", "")
+                or label_replace(sum by (env) (rate(urnetwork_seedphrase_signup_admissions_total{job="api",outcome!~"limited_.*"}[30m] offset 6d)), "day", "6", "", "")
+                or label_replace(sum by (env) (rate(urnetwork_seedphrase_signup_admissions_total{job="api",outcome!~"limited_.*"}[30m] offset 7d)), "day", "7", "", "")) > 0.01)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: api, severity: warn}
+        annotations:
+          summary: "Accounts with a recovery phrase are being made in {{ $labels.env }} at {{ $values.A.Value | humanize }} times the usual rate for this time of day."
+          description: "Look first at urnetwork_seedphrase_signup_admissions_total by outcome: how many sign-ups are let through, and how many are refused. Then find out what the new accounts do, and whether they use their hosted proxies (HostedProxiesLiveHigh). Note when the rise began and about how many accounts were made. Ask the owner before tightening the sign-up limits: they also apply to ordinary new users. The alert ends by itself after about four days at the new rate, because that rate is the usual one by then."
+        isPaused: false

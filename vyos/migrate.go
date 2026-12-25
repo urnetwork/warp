@@ -96,6 +96,38 @@ func (e *ProtectedPathError) Error() string {
 	return fmt.Sprintf("migration would delete a protected path (%d protected elements, delete depth %d)", len(e.Prefix), len(e.Command.Path))
 }
 
+// PhysicalPortError reports a migration that would delete a physical Ethernet
+// port. EdgeOS refuses that ("Interface 'eth6' can not be deleted") and then
+// fails the whole commit, so the plan is refused before it reaches a router.
+// The desired configuration must list the port, with only its own settings.
+type PhysicalPortError struct {
+	Port string
+}
+
+func (e *PhysicalPortError) Error() string {
+	return fmt.Sprintf("migration would delete the physical port %s, which the router refuses: list it in the desired configuration", e.Port)
+}
+
+// physicalPort returns the port of a path that names a whole Ethernet port, such
+// as `interfaces ethernet eth6`. A path below the port, or a virtual interface
+// (vif), is not one.
+func physicalPort(path []string) (string, bool) {
+	if len(path) != 3 || path[0] != "interfaces" || path[1] != "ethernet" {
+		return "", false
+	}
+	name := path[2]
+	digits := strings.TrimPrefix(name, "eth")
+	if digits == name || digits == "" {
+		return "", false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || '9' < digits[i] {
+			return "", false
+		}
+	}
+	return name, true
+}
+
 // Migrate computes the commands that change live into desired.
 //
 // A container present only in live is deleted with one command for the
@@ -112,6 +144,11 @@ func Migrate(live *Node, desired *Node, opts MigrateOptions) (*Migration, error)
 			if (hasPrefix(command.Path, prefix) || hasPrefix(prefix, command.Path)) && !replacesAddress(command.Path, live, desired) {
 				return nil, &ProtectedPathError{Command: command, Prefix: prefix}
 			}
+		}
+	}
+	for _, command := range migration.Deletes {
+		if port, ok := physicalPort(command.Path); ok {
+			return nil, &PhysicalPortError{Port: port}
 		}
 	}
 	return migration, nil
@@ -349,21 +386,39 @@ func (m *Migration) Script(opts ScriptOptions) string {
 	out.WriteString("# Run on the router as `vbash <this file>`. A rejected set/delete stops\n")
 	out.WriteString("# before commit. Commit or cleanup failure leaves the outcome unknown.\n")
 	out.WriteString("source /opt/vyatta/etc/functions/script-template || { echo \"warp migration could not load script template\" >&2; builtin exit 1; }\n")
+	if opts.CommitConfirmMinutes > 0 {
+		// VyOS: the template's session and its commit-confirm
+		out.WriteString("fail() {\n")
+		out.WriteString("    echo \"warp migration failed at line $1\" >&2\n")
+		out.WriteString("    eval \"$(vyatta_exit_configure)\"\n")
+		out.WriteString("    builtin exit 1\n")
+		out.WriteString("}\n")
+		out.WriteString("configure || { echo \"warp migration could not enter configure session\" >&2; builtin exit 1; }\n")
+		for _, command := range m.Commands() {
+			out.WriteString(command.String())
+			out.WriteString(" || fail $LINENO\n")
+		}
+		fmt.Fprintf(&out, "commit-confirm %d || fail $LINENO\n", opts.CommitConfirmMinutes)
+		out.WriteString("configure_exit\n")
+		return out.String()
+	}
+	// EdgeOS (v3.0.1): the session an interactive `configure` opens, keyed
+	// to this shell, and its `commit`, my_commit run directly from this shell.
+	// The template's configure keys the session to the parent shell and its
+	// commit alias runs my_commit under sg, and a commit made that way cannot
+	// create or reference firewall groups ("Updating non-exsistent group",
+	// "group [X] is of type [Invalid]") while the other subsystems commit.
 	out.WriteString("fail() {\n")
 	out.WriteString("    echo \"warp migration failed at line $1\" >&2\n")
-	out.WriteString("    eval \"$(vyatta_exit_configure)\"\n")
+	out.WriteString("    \"$API\" teardownSession\n")
 	out.WriteString("    builtin exit 1\n")
 	out.WriteString("}\n")
-	out.WriteString("configure || { echo \"warp migration could not enter configure session\" >&2; builtin exit 1; }\n")
+	out.WriteString("warp_session_env=$(\"$API\" getSessionEnv $$) && eval \"$warp_session_env\" && \"$API\" setupSession || { echo \"warp migration could not enter configure session\" >&2; builtin exit 1; }\n")
 	for _, command := range m.Commands() {
 		out.WriteString(command.String())
 		out.WriteString(" || fail $LINENO\n")
 	}
-	if opts.CommitConfirmMinutes > 0 {
-		fmt.Fprintf(&out, "commit-confirm %d || fail $LINENO\n", opts.CommitConfirmMinutes)
-	} else {
-		out.WriteString("commit || fail $LINENO\n")
-	}
-	out.WriteString("configure_exit\n")
+	out.WriteString("COMMIT_COMMENT=\"warpctl vyos migration\" COMMIT_VIA=cli \"$SBIN_PATH/my_commit\" || fail $LINENO\n")
+	out.WriteString("\"$API\" teardownSession\n")
 	return out.String()
 }

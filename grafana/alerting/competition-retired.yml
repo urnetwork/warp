@@ -1,0 +1,32 @@
+# The sim-latency competition ended on 2026-12-21 and its rule files
+# (competition.yml, competition-automation.yml) were removed. Grafana keeps a
+# file-provisioned rule whose file goes away, and its provisioning API refuses
+# to delete one ("cannot delete with provided provenance", 409), so these
+# deleteRules entries remove the eleven rules at the next start. Checked on a
+# local Grafana 13.2.0 (12-21): the rules were deleted, and a later start with
+# every uid already gone, or a uid that never existed, starts healthy, so the
+# entries are safe on every host and every restart.
+apiVersion: 1
+deleteRules:
+  - orgId: 1
+    uid: competition-artifact-archive-unready
+  - orgId: 1
+    uid: competition-runner-heartbeat-stale
+  - orgId: 1
+    uid: competition-worker-heartbeat-stale
+  - orgId: 1
+    uid: competition-grading-stalled
+  - orgId: 1
+    uid: competition-operational-errors
+  - orgId: 1
+    uid: competition-minio-capacity-warning
+  - orgId: 1
+    uid: competition-minio-capacity-critical
+  - orgId: 1
+    uid: competition-automation-closing-blocked
+  - orgId: 1
+    uid: competition-automation-receipt-lag
+  - orgId: 1
+    uid: competition-automation-capability-held
+  - orgId: 1
+    uid: competition-automation-supervisor-stale

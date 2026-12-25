@@ -165,10 +165,17 @@ func ParseServicesConfig(data []byte, servicesConfigPath string, env string) (*S
 		return nil, fmt.Errorf("services config %s: %w", servicesConfigPath, err)
 	}
 
+	if err := validateLbStatusTokens(&servicesConfig); err != nil {
+		return nil, fmt.Errorf("services config %s: %w", servicesConfigPath, err)
+	}
+
 	requestBodySettings := DefaultRequestBodySettings()
 	lbAltVersions := lbAltDeclaringVersions(&servicesConfig)
 	for versionIndex, version := range servicesConfig.Versions {
 		if err := validateTransparentInterfaces(version); err != nil {
+			return nil, fmt.Errorf("services config %s version %d: %w", servicesConfigPath, versionIndex, err)
+		}
+		if err := validateHostOverrides(version); err != nil {
 			return nil, fmt.Errorf("services config %s version %d: %w", servicesConfigPath, versionIndex, err)
 		}
 		if err := validateForwardPorts(version); err != nil {
@@ -418,6 +425,114 @@ func validateExternalUdpForwardPorts(version *ServicesConfigVersion) error {
 // lb runs on a transparent interface (LbBlock.Transparent), so such a setting
 // would apply to nothing. The forced external ports and the stream port
 // services would also still take ports from the allocation.
+// Checks the services' `host_overrides` (server proxy/UNIFYPROXY.md):
+//   - an entry names one of its service's `hosts` and sets at least one
+//     setting, with no negative cores and a memory limit that parses; a cores
+//     override is refused while the service's env_vars set GOMAXPROCS, as for
+//     block overrides;
+//   - an `interface` is a non-transparent lb interface of that host, on a host
+//     with no transparent interface (every service there already sits behind
+//     it), and the service is not the lb_alt service, which fronts those
+//     interfaces itself. Every override on one host names the same interface,
+//     since the host's expose aliases resolve to it;
+//   - a host-pinned service with public_ports placed on a host whose lb
+//     interfaces all run a front names an interface there. Without one it
+//     would get plain units, which bind the services network: no router port
+//     opens its ports and no policy route answers from it.
+func validateHostOverrides(version *ServicesConfigVersion) error {
+	if version == nil {
+		return nil
+	}
+	lbInterfaces := func(host string) map[string]*LbBlock {
+		if version.Lb == nil {
+			return nil
+		}
+		return version.Lb.Interfaces[host]
+	}
+	hasTransparent := func(host string) (string, bool) {
+		interfaceNames := maps.Keys(lbInterfaces(host))
+		sort.Strings(interfaceNames)
+		for _, interfaceName := range interfaceNames {
+			if lbBlock := lbInterfaces(host)[interfaceName]; lbBlock != nil && lbBlock.Transparent {
+				return interfaceName, true
+			}
+		}
+		return "", false
+	}
+	besideInterfaces := map[string]string{}
+	besideServices := map[string]string{}
+	orderedServices := maps.Keys(version.Services)
+	sort.Strings(orderedServices)
+	for _, service := range orderedServices {
+		serviceConfig := version.Services[service]
+		if serviceConfig == nil {
+			continue
+		}
+		hosts := maps.Keys(serviceConfig.HostOverrides)
+		sort.Strings(hosts)
+		if 0 < len(hosts) && len(serviceConfig.Hosts) == 0 {
+			return fmt.Errorf("service %q declares host_overrides without a hosts list", service)
+		}
+		for _, host := range hosts {
+			hostOverride := serviceConfig.HostOverrides[host]
+			if !slices.Contains(serviceConfig.Hosts, host) {
+				return fmt.Errorf("service %q host override %q names none of the service's hosts %v", service, host, serviceConfig.Hosts)
+			}
+			if hostOverride == nil || (hostOverride.Interface == "" && hostOverride.MemoryLimit == "" && hostOverride.Cores == 0) {
+				return fmt.Errorf("service %q host override %q sets nothing", service, host)
+			}
+			if hostOverride.Cores < 0 {
+				return fmt.Errorf("service %q host override %q has negative cores %d", service, host, hostOverride.Cores)
+			}
+			if 0 < hostOverride.Cores {
+				if _, ok := serviceConfig.EnvVars["GOMAXPROCS"]; ok {
+					return fmt.Errorf("service %q host override %q sets cores, but the service's env_vars set GOMAXPROCS, which the container takes over the core limit", service, host)
+				}
+			}
+			if hostOverride.MemoryLimit != "" {
+				if memoryLimit, err := warp.ParseByteCount(hostOverride.MemoryLimit); err != nil || memoryLimit <= 0 {
+					return fmt.Errorf("service %q host override %q memory_limit %q is not a positive byte count", service, host, hostOverride.MemoryLimit)
+				}
+			}
+			if hostOverride.Interface == "" {
+				continue
+			}
+			if serviceConfig.LbAlt != nil {
+				return fmt.Errorf("service %q declares lb_alt and fronts the lb interfaces itself, so its host override %q may not name an interface", service, host)
+			}
+			lbBlock, ok := lbInterfaces(host)[hostOverride.Interface]
+			if !ok {
+				return fmt.Errorf("service %q host override %q interface %q is not an lb interface of the host", service, host, hostOverride.Interface)
+			}
+			if lbBlock != nil && lbBlock.Transparent {
+				return fmt.Errorf("service %q host override %q interface %q is transparent; every service on the host already sits behind it", service, host, hostOverride.Interface)
+			}
+			if transparentInterface, ok := hasTransparent(host); ok {
+				return fmt.Errorf("service %q host override %q names interface %q, but the host has the transparent interface %q, which every service there sits behind", service, host, hostOverride.Interface, transparentInterface)
+			}
+			if other, ok := besideInterfaces[host]; ok && other != hostOverride.Interface {
+				return fmt.Errorf("services %q and %q sit beside different interfaces of %s (%s and %s); the host's expose aliases resolve to one", besideServices[host], service, host, other, hostOverride.Interface)
+			}
+			besideInterfaces[host] = hostOverride.Interface
+			besideServices[host] = service
+		}
+		if 0 < len(serviceConfig.PublicPorts) {
+			for _, host := range serviceConfig.Hosts {
+				if len(lbInterfaces(host)) == 0 {
+					continue
+				}
+				if _, ok := hasTransparent(host); ok {
+					continue
+				}
+				if serviceConfig.HostInterface(host) == "" {
+					return fmt.Errorf("service %q has public_ports and is placed on %s, whose lb interfaces all run a front; name the interface it sits beside (host_overrides.%s.interface)", service, host, host)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func validateTransparentInterfaces(version *ServicesConfigVersion) error {
 	if version == nil || version.Lb == nil {
 		return nil
@@ -1549,4 +1664,35 @@ func hasDuplicate(values []string) bool {
 		seen[value] = true
 	}
 	return false
+}
+
+// The bounds of an lb status token. The lower one keeps a token that is only
+// compared as a hash far from guessable; both fit a header line and an nginx
+// map key.
+const (
+	minLbStatusTokenBytes = 32
+	maxLbStatusTokenBytes = 96
+)
+
+// Checks the operator status tokens: each of letters, digits, '-' and '_',
+// which any header and nginx map key holds as written, within the bounds, and
+// listed once, compared without case, as nginx's map compares. A refusal
+// names the entry and never the token.
+func validateLbStatusTokens(servicesConfig *ServicesConfig) error {
+	tokenIndexes := map[string]int{}
+	for i, token := range servicesConfig.LbStatusTokens {
+		if len(token) < minLbStatusTokenBytes || maxLbStatusTokenBytes < len(token) {
+			return fmt.Errorf("lb_status_tokens[%d] must be %d to %d characters", i, minLbStatusTokenBytes, maxLbStatusTokenBytes)
+		}
+		for _, r := range token {
+			if !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '-' || r == '_') {
+				return fmt.Errorf("lb_status_tokens[%d] may hold only letters, digits, '-' and '_'", i)
+			}
+		}
+		if firstIndex, ok := tokenIndexes[strings.ToLower(token)]; ok {
+			return fmt.Errorf("lb_status_tokens[%d] duplicates lb_status_tokens[%d]", i, firstIndex)
+		}
+		tokenIndexes[strings.ToLower(token)] = i
+	}
+	return nil
 }

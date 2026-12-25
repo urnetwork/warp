@@ -129,6 +129,7 @@ func TestDbDiskRunwayCriticalIsTheRunwayAndTheFloor(t *testing.T) {
 // DbDiskRunwayCritical, whose floor reads bytes, is in
 // TestDbDiskRunwayCriticalEvaluate.
 func TestDbDiskRunwayEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/db-disk.yml")
 	group := groups["db-disk"]
 	// a loss of perDay GiB a day from start, for 50 hours
@@ -173,6 +174,7 @@ func TestDbDiskRunwayEvaluate(t *testing.T) {
 // that the runway alone reads far past 10 days. On the calendar, at daily
 // samples, it pages on a short runway on 12-01, 2026-12-01 being day 20788.
 func TestDbDiskRunwayCriticalEvaluate(t *testing.T) {
+	t.Parallel()
 	group := loadProvisionedAlertGroups(t, "alerting/db-disk.yml")["db-disk"]
 	critical := provisionedAlertRuleByUID(t, group, "db-disk-runway-critical")
 	host := map[string]string{"host": "by-us-fmt-5-edge-2"}

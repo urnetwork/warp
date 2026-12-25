@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -210,6 +211,16 @@ func TestMimirRejectionReasonAcceptsCanonicalDistributorContext(t *testing.T) {
 	}
 }
 
+// The ingester samples its series-limit errors and appends the sample rate to
+// the error it returns, so the body Mimir sends ends in "(sampled 1/10)". With
+// the suffix unaccepted, every series-limit refusal counted as other-client.
+func TestMimirRejectionReasonAcceptsSampledSeriesLimit(t *testing.T) {
+	body := "send data to ingesters: failed pushing to ingester ingester.synthetic.example.test: user=synthetic-tenant: " + mimirSeriesLimitFixture + " (sampled 1/10)"
+	if got := mimirRejectionReason(http.StatusBadRequest, []byte(body)); got != "series-limit" {
+		t.Fatalf("reason=%q, want series-limit", got)
+	}
+}
+
 // Arbitrary response labels, request-rate errors and incompatible status codes
 // cannot claim the tenant-series or sample-ingestion mechanism.
 func TestMimirRejectionReasonRejectsSpoofedOrIncompatibleBodies(t *testing.T) {
@@ -231,6 +242,11 @@ func TestMimirRejectionReasonRejectsSpoofedOrIncompatibleBodies(t *testing.T) {
 		{name: "request rate", status: 429, body: "the request has been rejected because the tenant exceeded the request rate limit, set to 2 requests/s across all distributors with a maximum allowed burst of 7 (err-mimir-tenant-max-request-rate).", want: "other-client"},
 		{name: "unknown rate", status: 429, body: "synthetic rate limit", want: "other-client"},
 		{name: "extra private suffix", status: 400, body: mimirSeriesLimitFixture + " series={private=fixture}", want: "other-client"},
+		{name: "sampled suffix then private text", status: 400, body: mimirSeriesLimitFixture + " (sampled 1/10) series={private=fixture}", want: "other-client"},
+		{name: "sampled suffix with a zero rate", status: 400, body: mimirSeriesLimitFixture + " (sampled 1/0)", want: "other-client"},
+		{name: "sampled suffix not one in n", status: 400, body: mimirSeriesLimitFixture + " (sampled 2/10)", want: "other-client"},
+		{name: "sampled wrong series ID", status: 400, body: strings.Replace(mimirSeriesLimitFixture, "err-mimir-max-series-per-user", "err-mimir-max-series-per-metric", 1) + " (sampled 1/10)", want: "other-client"},
+		{name: "sampled series on a server status", status: 503, body: mimirSeriesLimitFixture + " (sampled 1/10)", want: "server"},
 		{name: "oversize", status: 400, body: mimirSeriesLimitFixture + strings.Repeat(" ", maxMimirRejectionBodyBytes), want: "other-client"},
 	} {
 		if got := mimirRejectionReason(test.status, []byte(test.body)); got != test.want {
@@ -256,7 +272,7 @@ func TestStatsPushRejectionDiagnosticIsBoundedAndPrivate(t *testing.T) {
 	warp.Err = log.New(&diagnostic, "", 0)
 	t.Cleanup(func() { warp.Err = previousLogger })
 
-	handler := &statsPushHandler{mimirPushUrl: mimir.URL, httpClient: mimir.Client()}
+	handler := newTestStatsPushHandler(t, mimir.URL, mimir.Client())
 	exposition := fmt.Sprintf(`# TYPE redis_commands_latencies_usec gauge
 redis_commands_latencies_usec{command="fixture"} 1
 # TYPE %s gauge
@@ -296,6 +312,18 @@ redis_commands_latencies_usec{command="fixture"} 1
 			t.Errorf("diagnostic leaked %q: %q", forbidden, logged)
 		}
 	}
+}
+
+// A stats push handler that forwards to mimirUrl with httpClient.
+func newTestStatsPushHandler(t *testing.T, mimirUrl string, httpClient *http.Client) *statsPushHandler {
+	t.Helper()
+	parsedUrl, err := url.Parse(mimirUrl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newStatsPushHandler(parsedUrl)
+	handler.httpClient = httpClient
+	return handler
 }
 
 // operator-proxy is retired (taskworker runs the egress prober now), so its job
@@ -339,12 +367,9 @@ func TestStatsPushRejectionTruncatedOrFailedBodyCannotClaimTypedReason(t *testin
 		var diagnostic bytes.Buffer
 		previousLogger := warp.Err
 		warp.Err = log.New(&diagnostic, "", 0)
-		handler := &statsPushHandler{
-			mimirPushUrl: "http://mimir.example.test/api/v1/push",
-			httpClient: &http.Client{Transport: statsPushRoundTripperFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(test.body)}, nil
-			})},
-		}
+		handler := newTestStatsPushHandler(t, "http://mimir.example.test", &http.Client{Transport: statsPushRoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(test.body)}, nil
+		})})
 		request := httptest.NewRequest(http.MethodPost, "/metrics/job/api", strings.NewReader("# TYPE process_cpu_seconds_total counter\nprocess_cpu_seconds_total 1\n"))
 		request.Header.Set("Content-Type", "text/plain")
 		response := httptest.NewRecorder()
@@ -370,7 +395,7 @@ func TestSuccessfulStatsPushEmitsNoRejectionDiagnostic(t *testing.T) {
 	warp.Err = log.New(&diagnostic, "", 0)
 	t.Cleanup(func() { warp.Err = previousLogger })
 
-	handler := &statsPushHandler{mimirPushUrl: mimir.URL, httpClient: mimir.Client()}
+	handler := newTestStatsPushHandler(t, mimir.URL, mimir.Client())
 	request := httptest.NewRequest(
 		http.MethodPost,
 		"/metrics/job/api",

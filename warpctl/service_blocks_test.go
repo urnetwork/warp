@@ -367,7 +367,7 @@ func TestTaskworkerUnitMountsTheMailBreakersCredentials(t *testing.T) {
 		writeSecretFile(secretFile)
 	}
 	vaultHome := filepath.Dir(vaultDir)
-	mountArgs, err := scopedSecretMountArgs(vaultHome, env, secretFiles)
+	mountArgs, err := scopedSecretMountArgs("", vaultHome, env, secretFiles)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestTaskworkerUnitMountsTheMailBreakersCredentials(t *testing.T) {
 		if err := os.Remove(filepath.Join(vaultDir, credentialFile)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := scopedSecretMountArgs(vaultHome, env, secretFiles); err == nil || !strings.Contains(err.Error(), credentialFile) {
+		if _, err := scopedSecretMountArgs("", vaultHome, env, secretFiles); err == nil || !strings.Contains(err.Error(), credentialFile) {
 			t.Errorf("with no %s, run's mounts answer %v", credentialFile, err)
 		}
 		writeSecretFile(credentialFile)
@@ -441,7 +441,7 @@ func TestApiAndTaskworkerUnitsMountTheNoticePagersFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		mountArgs, err := scopedSecretMountArgs(vaultHome, env, secretFiles)
+		mountArgs, err := scopedSecretMountArgs("", vaultHome, env, secretFiles)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -454,7 +454,7 @@ func TestApiAndTaskworkerUnitsMountTheNoticePagersFile(t *testing.T) {
 		if err := os.Remove(filepath.Join(vaultDir, noticePagerSecretFile)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := scopedSecretMountArgs(vaultHome, env, secretFiles); err == nil || !strings.Contains(err.Error(), noticePagerSecretFile) {
+		if _, err := scopedSecretMountArgs("", vaultHome, env, secretFiles); err == nil || !strings.Contains(err.Error(), noticePagerSecretFile) {
 			t.Errorf("with no %s, run's mounts for %s answer %v", noticePagerSecretFile, service, err)
 		}
 	}

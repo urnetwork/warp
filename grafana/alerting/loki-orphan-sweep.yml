@@ -1,0 +1,123 @@
+# Loki chunk retention rules: the orphan chunk sweeper on edge-5 (xops
+# main/ansible/files/minio/loki-orphan-sweep.py, installed by
+# playbook-minio-clusters.yml), file provisioned into grafana unified alerting
+# (written to <runDir>/provisioning/alerting by main.go at container start).
+#
+# Loki's compactor deletes a chunk past retention (grafana.yml loki.retention,
+# 168h) only when an index table lists it. Chunks that no index lists stay in
+# the loki bucket forever: before the 11-06 deletion-mark fix (main.go,
+# compactor.deletion_marker_object_store_prefix) every compactor restart lost
+# its pending marks, and their chunks stayed unindexed. Every 6 hours the
+# sweeper lists the bucket's index tables and the tenant's chunks (fake/), and
+# deletes the chunks older than the retention plus one index period whose
+# every period has no index table: a TSDB chunk is listed only in the tables
+# of the 24h periods its time range spans. After each sweep without an error
+# it writes /var/lib/loki-orphan-sweep/loki-orphan-sweep.prom, which the
+# host's Fluent Bit ships with job node:
+#   - urnetwork_loki_orphan_sweep_last_success_timestamp_seconds;
+#   - urnetwork_loki_orphan_sweep_oldest_chunk_age_seconds: the oldest object
+#     left under fake/, by its write time;
+#   - urnetwork_loki_orphan_sweep_retention_seconds: the retention it applied;
+#   - urnetwork_loki_orphan_sweep_chunks, _orphan_chunks, _deleted_chunks and
+#     _index_tables: what it listed, found and deleted.
+#
+# LokiChunksPastRetention warns when the oldest chunk object is more than 48
+# hours past the retention. After a sweep a chunk can be up to about 28 hours
+# past it: the index period an orphan waits for its table to go, and the
+# compactor's few hours. Past 48 hours either the sweeper does not delete
+# orphans, or the compactor does not delete indexed chunks (the sweeper never
+# deletes a chunk an index period still holds); either way logs older than the
+# retention are kept.
+#
+# LokiOrphanSweepStale warns when no sweep has succeeded for 30 hours, five
+# runs: the sweeper refuses (an index layout it does not know, an index that
+# looks stale) or fails. `journalctl -u loki-orphan-sweep` on edge-5 says why.
+#
+# Both read only series the sweeper wrote, so they stay quiet until the
+# playbook installs it and its first sweep succeeds.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: loki-orphan-sweep
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      - uid: loki-chunks-past-retention
+        title: LokiChunksPastRetention
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env) (urnetwork_loki_orphan_sweep_oldest_chunk_age_seconds{env="main"} - urnetwork_loki_orphan_sweep_retention_seconds{env="main"}) / 3600'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [48], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: loki-orphan-sweep, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the loki bucket holds a chunk {{ $values.A }} hours past Loki's retention, so service logs are kept longer than we say. Run `sudo loki-orphan-sweep-run` on edge-5, a dry run, for the sweeper's report: orphans it should delete, or chunks an index period still holds, which are the compactor's to delete (its log lines on the grafana hosts)."
+        isPaused: false
+
+      - uid: loki-orphan-sweep-stale
+        title: LokiOrphanSweepStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(time() - max by (env) (urnetwork_loki_orphan_sweep_last_success_timestamp_seconds{env="main"})) / 3600'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [30], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: loki-orphan-sweep, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the Loki orphan chunk sweeper on edge-5 has not succeeded for {{ $values.A }} hours, so orphan chunks past the retention are not deleted. `journalctl -u loki-orphan-sweep` on edge-5 says whether it refused (an unknown index entry, a stale index) or failed."
+        isPaused: false

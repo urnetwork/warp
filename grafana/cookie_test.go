@@ -36,7 +36,7 @@ func parseIni(t *testing.T, ini string) map[string]map[string]string {
 // (Grafana's security hardening guide): no other primary.example host, an
 // extender's among them, can set, overwrite or receive it.
 func TestGrafanaSessionCookieIsHardened(t *testing.T) {
-	ini := parseIni(t, renderGrafanaIni(3000, "main-grafana.primary.example", "[database]\ntype = sqlite3", "", "", "password", ""))
+	ini := parseIni(t, renderGrafanaIni(3000, "main-grafana.primary.example", "[database]\ntype = sqlite3", "", "", "password", "", ""))
 	for _, setting := range []struct{ section, key, want string }{
 		{"auth", "login_cookie_name", "__Host-grafana_session"},
 		{"security", "cookie_secure", "true"},
@@ -60,9 +60,11 @@ func TestGrafanaSessionCookieIsHardened(t *testing.T) {
 	if err != nil || rootUrl.Scheme != "https" || rootUrl.Path != "/" {
 		t.Errorf("root_url %q must be https at the host's root for a __Host- cookie", ini["server"]["root_url"])
 	}
-	// OAuth and SAML logins need SameSite=lax; this Grafana has its own form only
+	// OAuth and SAML logins need SameSite=lax; this Grafana has its own form only.
+	// [auth.anonymous] is no external login: it only hides the version, with
+	// anonymous access off (TestRenderGrafanaIniHidesVersionFromAnonymous)
 	for section := range ini {
-		if strings.HasPrefix(section, "auth.") {
+		if strings.HasPrefix(section, "auth.") && section != "auth.anonymous" {
 			t.Errorf("[%s] configures an external login, which cookie_samesite = strict breaks", section)
 		}
 	}

@@ -9,6 +9,8 @@
 package services
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -31,6 +33,13 @@ type ServicesConfig struct {
 	ExposeAliases    []string          `yaml:"expose_aliases,omitempty"`
 	HiddenPrefixes   []string          `yaml:"hidden_prefixes,omitempty"`
 	LbHiddenPrefixes []string          `yaml:"lb_hidden_prefixes,omitempty"`
+	// Secret: the operator status tokens of the lb's hidden `/by/` routes.
+	// With any set, the lb fronts answer those routes only to a request that
+	// carries one over TLS, so the hidden prefix alone opens nothing. The
+	// fronts take every listed token; warpctl and the monitor send the first.
+	// To replace one, put the new token first and keep the old one listed
+	// until every front has started with both.
+	LbStatusTokens []string `yaml:"lb_status_tokens,omitempty"`
 	// The document-level limits the lb blocks alias. Parsed so a service that
 	// runs without an lb in front of it can apply the same limits itself.
 	DefaultRateLimit *RateLimit `yaml:"default_rate_limit,omitempty"`
@@ -147,6 +156,22 @@ type DnsConfig struct {
 	// `domains` other than the primary one; a domain not listed keeps being
 	// reconciled
 	SelfHosted []string `yaml:"self_hosted,omitempty"`
+	// the names whose HTTPS record publishes the edge's encrypted client
+	// hello configs (server nginx/ech.go, connect/ECH.md §4), such as the
+	// api and connect names: each a name the derivation produces on a
+	// route53 or cloudflare domain that resolves to the lb set. The configs
+	// are the advertised keys of the vault's ech/ech.yml. While it
+	// advertises none, or an lb set member is not lb_alt (nginx serves no
+	// ECH), no name carries a record, and a sync removes the ones there. On
+	// cloudflare a name that is proxied carries none either: cloudflare
+	// answers its own HTTPS record for a proxied name.
+	EchNames []string `yaml:"ech_names,omitempty"`
+	// dns-only names, under any registrar domain, that carry the IPv4
+	// addresses of the env's lb set: A records only, never proxied, with no
+	// certificate or server name, such as the H3DnsPump hosts (connect
+	// transport.go), whose pump is IPv4 only. On route53 each is an A alias
+	// of `<env>-lb.<domain>`; on cloudflare, the lb set's IPv4 addresses.
+	LbIpv4Names []string `yaml:"lb_ipv4_names,omitempty"`
 }
 
 // The self-hosted domains, spelled as NoAccessLogHosts spells its hosts:
@@ -224,6 +249,34 @@ func (self *ServicesConfig) DnsRecords() []*DnsRecord {
 		return nil
 	}
 	return self.Dns.Records
+}
+
+// DnsLbIpv4Names returns the dns-only names of the lb set's IPv4
+// addresses, lowercase without a trailing dot, sorted and without repeats.
+func (self *ServicesConfig) DnsLbIpv4Names() []string {
+	if self.Dns == nil {
+		return nil
+	}
+	names := []string{}
+	for _, name := range self.Dns.LbIpv4Names {
+		names = append(names, strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), "."))
+	}
+	sort.Strings(names)
+	return slices.Compact(names)
+}
+
+// DnsEchNames returns the names whose HTTPS record publishes the edge's ECH
+// configs, lowercase without a trailing dot, sorted and without repeats.
+func (self *ServicesConfig) DnsEchNames() []string {
+	if self.Dns == nil {
+		return nil
+	}
+	names := []string{}
+	for _, name := range self.Dns.EchNames {
+		names = append(names, strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), "."))
+	}
+	sort.Strings(names)
+	return slices.Compact(names)
 }
 
 // DnsOtherDomainServices returns the services whose aliases the other
@@ -365,6 +418,14 @@ type RouterConfig struct {
 	// the ports bridged into the management bridge (a lan router's lan; on
 	// a gateway the management port, eth2 by convention)
 	BridgeInterfaces []string `yaml:"bridge_interfaces,omitempty"`
+	// lan class only: the single port that carries the router's lan when it
+	// is not bridged, i.e. the hosts are on a hardware switch behind it and
+	// the router bridges no host-to-host traffic. It wins over
+	// bridge_interfaces, which stays listed: it names the router's other
+	// ports, which stay in the configuration unused (EdgeOS does not delete a
+	// physical port), and a warpctl that predates lan_port renders the bridge
+	// from it.
+	LanPort string `yaml:"lan_port,omitempty"`
 	// overrides the 192.168.nm.1/24 management bridge address. A gateway has
 	// no router id and a router whose m is a letter has no decimal one, so
 	// their management bridges need it: by convention gateway k uses
@@ -487,6 +548,12 @@ func (self *RouterLogin) GetLevel() string {
 type RouterPublicKey struct {
 	Type string `yaml:"type"`
 	Key  string `yaml:"key"`
+	// Options are authorized_keys options the router writes before the key,
+	// comma separated, e.g. restrict for a key that only reads the
+	// configuration. EdgeOS refuses a double quote, a single quote or a
+	// newline in any value, so only bare options can be set; options with a
+	// quoted value (command="...", from="...") cannot.
+	Options string `yaml:"options,omitempty"`
 }
 
 // DefaultRouterNameServers are the resolvers a router uses when the config
@@ -633,6 +700,26 @@ func (self *ServicesConfig) GetLbHiddenPrefix() string {
 		return prefixes[0]
 	}
 	return ""
+}
+
+// The operator status token warpctl's status polls send, or "" for none.
+func (self *ServicesConfig) GetLbStatusToken() string {
+	if len(self.LbStatusTokens) == 0 {
+		return ""
+	}
+	return self.LbStatusTokens[0]
+}
+
+// The lowercase hex sha256 of each operator status token, sorted: what a
+// front is given in place of the tokens. Empty without tokens.
+func (self *ServicesConfig) LbStatusTokenSha256s() []string {
+	tokenSha256s := []string{}
+	for _, token := range self.LbStatusTokens {
+		tokenHash := sha256.Sum256([]byte(token))
+		tokenSha256s = append(tokenSha256s, hex.EncodeToString(tokenHash[:]))
+	}
+	slices.Sort(tokenSha256s)
+	return tokenSha256s
 }
 
 func (self *ServicesConfig) GetLbHiddenPrefixes() []string {
@@ -1108,7 +1195,13 @@ type ServiceConfig struct {
 	// block, e.g. a GOMAXPROCS a/b on one block (`g4: {cores: 10}`). A block
 	// without an entry keeps every service setting. See BlockOverride.
 	BlockOverrides map[string]*BlockOverride `yaml:"block_overrides,omitempty"`
-	RateLimit      *RateLimit                `yaml:"rate_limit,omitempty"`
+	// settings of single hosts that replace the service's own, keyed by the
+	// host as `hosts` lists it, e.g. a host-pinned service placed beside one
+	// lb interface of an edge with more memory there
+	// (`edge-7.example.com: {interface: eno2np1, memory_limit: 28GiB}`). A host
+	// without an entry keeps every service setting. See HostOverride.
+	HostOverrides map[string]*HostOverride `yaml:"host_overrides,omitempty"`
+	RateLimit     *RateLimit               `yaml:"rate_limit,omitempty"`
 	// exact routes of the service that the lb limits with a per-address
 	// zone of their own instead of its interface's shared `rate_limit`.
 	// See RouteRateLimit.
@@ -1117,9 +1210,9 @@ type ServiceConfig struct {
 	// a zone of its own instead of its interface's shared `rate_limit`. See
 	// ServiceRateLimit.
 	ServiceRateLimit *ServiceRateLimit `yaml:"service_rate_limit,omitempty"`
-	// the lb logs a request to this service by its method, path and protocol,
-	// never its query string, on every name the service is served by, the lb
-	// hosts' /by/ routes included. Those lb hosts then log every service so.
+	// no log may hold the query string of a request to this service. The lb
+	// logs every request, on every host, by its method, path and protocol
+	// alone, so this changes nothing in its config.
 	LogUri bool `yaml:"log_uri,omitempty"`
 	// path prefixes of the service the lb serves only to the sources it
 	// lists, answering every other source 403. See InternalRoutes.
@@ -1161,6 +1254,90 @@ func (self *ServiceConfig) GetBlockCores(block string) int {
 		return blockOverride.Cores
 	}
 	return self.Cores
+}
+
+// One host's replacements for its service's settings (server
+// proxy/UNIFYPROXY.md). A setting the entry leaves unset keeps the service's
+// value. As with block overrides, warpctl applies them when it generates the
+// host's units, and an entry must set at least one setting.
+type HostOverride struct {
+	// the lb interface of the host the service's units sit behind, beside
+	// the interface's front rather than behind it. On that host the service
+	// gets the units of the interface (`<service>-<interface>`), with its
+	// routing table, docker network and fwmark, exactly as on a transparent
+	// interface, and no plain units. The host's lb fronts (nginx and lb_alt)
+	// leave the service out, the router in front opens its public_ports on
+	// the interface, and the host's top level expose aliases resolve to the
+	// interface's addresses only. It must be a non-transparent lb interface
+	// of a host with no transparent interface.
+	Interface string `yaml:"interface,omitempty"`
+	// the container memory limit on this host (`--memory-limit`), in place
+	// of the service's `memory_limit`
+	MemoryLimit string `yaml:"memory_limit,omitempty"`
+	// the core limit on this host (`--core-limit`), in place of the
+	// service's `cores`. A block's override of cores still wins for that
+	// block.
+	Cores int `yaml:"cores,omitempty"`
+}
+
+// The host's override of the service's settings, or nil.
+func (self *ServiceConfig) GetHostOverride(host string) *HostOverride {
+	if self == nil {
+		return nil
+	}
+	return self.HostOverrides[host]
+}
+
+// The lb interface of the host the service's units sit beside
+// (HostOverride.Interface), or "" when the host has none for the service.
+func (self *ServiceConfig) HostInterface(host string) string {
+	if hostOverride := self.GetHostOverride(host); hostOverride != nil {
+		return hostOverride.Interface
+	}
+	return ""
+}
+
+// The memory limit of the service's containers on the host: the host's
+// override when it sets one, else the service's. 0 means no limit.
+func (self *ServiceConfig) HostMemoryLimitBytes(host string) int64 {
+	if hostOverride := self.GetHostOverride(host); hostOverride != nil && hostOverride.MemoryLimit != "" {
+		memoryLimit, err := warp.ParseByteCount(hostOverride.MemoryLimit)
+		if err != nil {
+			panic(err)
+		}
+		return memoryLimit
+	}
+	return self.MemoryLimitBytes()
+}
+
+// The core limit the block's unit carries on the host: the block's override
+// when it sets one, else the host's, else the service's cores. 0 means no
+// limit.
+func (self *ServiceConfig) GetHostBlockCores(host string, block string) int {
+	if blockOverride := self.BlockOverrides[block]; blockOverride != nil && 0 < blockOverride.Cores {
+		return blockOverride.Cores
+	}
+	if hostOverride := self.GetHostOverride(host); hostOverride != nil && 0 < hostOverride.Cores {
+		return hostOverride.Cores
+	}
+	return self.Cores
+}
+
+// The lb interface of the host that a service's host override places the
+// service beside, or "" when no service has one there. Validation keeps every
+// such override on one host to the same interface (validateHostOverrides).
+func HostBesideInterface(version *ServicesConfigVersion, host string) string {
+	if version == nil {
+		return ""
+	}
+	orderedServices := maps.Keys(version.Services)
+	sort.Strings(orderedServices)
+	for _, service := range orderedServices {
+		if interfaceName := version.Services[service].HostInterface(host); interfaceName != "" {
+			return interfaceName
+		}
+	}
+	return ""
 }
 
 // Checks a service's `block_overrides`: each names one of the service's

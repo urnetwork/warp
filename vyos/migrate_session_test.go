@@ -18,14 +18,33 @@ func runSyntheticMigrationSession(t *testing.T, configureStatus int, sourceStatu
 	directory := t.TempDir()
 	recordPath := filepath.Join(directory, "commands")
 	templatePath := filepath.Join(directory, "synthetic-template")
-	template := fmt.Sprintf(`configure() { printf 'configure\n' >> %s; return %d; }
+	// the device's cli-shell-api ($API) and my_commit ($SBIN_PATH/my_commit),
+	// which the EdgeOS session calls directly, record their steps
+	apiPath := filepath.Join(directory, "cli-shell-api")
+	api := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+getSessionEnv) exit 0 ;;
+setupSession) printf 'configure\n' >> %s; exit %d ;;
+teardownSession) printf 'cleanup\n' >> %s ;;
+esac
+`, ShellQuote(recordPath), configureStatus, ShellQuote(recordPath))
+	if err := os.WriteFile(apiPath, []byte(api), 0700); err != nil {
+		t.Fatal(err)
+	}
+	sbinPath := filepath.Join(directory, "sbin")
+	if err := os.MkdirAll(sbinPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	commit := fmt.Sprintf("#!/bin/sh\nprintf 'commit\\n' >> %s\n", ShellQuote(recordPath))
+	if err := os.WriteFile(filepath.Join(sbinPath, "my_commit"), []byte(commit), 0700); err != nil {
+		t.Fatal(err)
+	}
+	template := fmt.Sprintf(`API=%s
+SBIN_PATH=%s
 set() { printf 'set\n' >> %s; }
 delete() { printf 'delete\n' >> %s; }
-commit() { printf 'commit\n' >> %s; }
-configure_exit() { printf 'cleanup\n' >> %s; }
-vyatta_exit_configure() { printf ':\n'; }
 return %d
-`, ShellQuote(recordPath), configureStatus, ShellQuote(recordPath), ShellQuote(recordPath), ShellQuote(recordPath), ShellQuote(recordPath), sourceStatus)
+`, ShellQuote(apiPath), ShellQuote(sbinPath), ShellQuote(recordPath), ShellQuote(recordPath), sourceStatus)
 	if err := os.WriteFile(templatePath, []byte(template), 0600); err != nil {
 		t.Fatal(err)
 	}

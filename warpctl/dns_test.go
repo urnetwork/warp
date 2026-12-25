@@ -386,6 +386,13 @@ type fakeRoute53 struct {
 	inUse string
 	// the writes in order: create, change and delete
 	writes []string
+	// like route53, refuse an alias whose target this zone does not hold
+	// before the batch (InvalidChangeBatch)
+	checkAliasTargets bool
+	// the batches as sent, the change ids handed out and the GetChange calls
+	batches      [][]types.Change
+	nextChangeId int
+	getChanges   []string
 }
 
 func (f *fakeRoute53) ListHostedZones(ctx context.Context, params *route53.ListHostedZonesInput, optFns ...func(*route53.Options)) (*route53.ListHostedZonesOutput, error) {
@@ -415,26 +422,62 @@ func (f *fakeRoute53) ChangeResourceRecordSets(ctx context.Context, params *rout
 			return nil, fmt.Errorf("empty health check id on %s", aws.ToString(change.ResourceRecordSet.Name))
 		}
 	}
-	f.changes = append(f.changes, params.ChangeBatch.Changes...)
-	f.writes = append(f.writes, "change")
-	// apply them, so a later sync reads what this one left
-	same := func(a *types.ResourceRecordSet, b *types.ResourceRecordSet) bool {
-		return aws.ToString(a.Name) == aws.ToString(b.Name) && a.Type == b.Type && aws.ToString(a.SetIdentifier) == aws.ToString(b.SetIdentifier)
-	}
-	for _, change := range params.ChangeBatch.Changes {
-		set := change.ResourceRecordSet
-		kept := []types.ResourceRecordSet{}
-		for _, existing := range f.rrsets {
-			if !same(&existing, set) {
-				kept = append(kept, existing)
+	if f.checkAliasTargets {
+		missing := []string{}
+		for _, change := range params.ChangeBatch.Changes {
+			set := change.ResourceRecordSet
+			if change.Action == types.ChangeActionDelete || set.AliasTarget == nil || aws.ToString(set.AliasTarget.HostedZoneId) != f.zone {
+				continue
+			}
+			if !f.holds(aws.ToString(set.AliasTarget.DNSName), set.Type) {
+				missing = append(missing, fmt.Sprintf("Tried to create an alias that targets %s, type %s in zone %s, but that target was not found", aws.ToString(set.AliasTarget.DNSName), set.Type, f.zone))
 			}
 		}
-		if change.Action == types.ChangeActionUpsert || change.Action == types.ChangeActionCreate {
-			kept = append(kept, *set)
+		if 0 < len(missing) {
+			return nil, &types.InvalidChangeBatch{Message: aws.String("[" + strings.Join(missing, ", ") + "]"), Messages: missing}
+		}
+	}
+	f.changes = append(f.changes, params.ChangeBatch.Changes...)
+	f.writes = append(f.writes, "change")
+	f.batches = append(f.batches, params.ChangeBatch.Changes)
+	// apply them, so a later batch or sync reads what this one left
+	f.apply(params.ChangeBatch.Changes)
+	f.nextChangeId++
+	return &route53.ChangeResourceRecordSetsOutput{ChangeInfo: &types.ChangeInfo{Id: aws.String(fmt.Sprintf("/change/C%d", f.nextChangeId)), Status: types.ChangeStatusPending}}, nil
+}
+
+// holds reports whether the zone has a set of the type at the name.
+func (f *fakeRoute53) holds(name string, rrType types.RRType) bool {
+	for _, set := range f.rrsets {
+		if aws.ToString(set.Name) == name && set.Type == rrType {
+			return true
+		}
+	}
+	return false
+}
+
+// apply writes an accepted batch into the zone.
+func (f *fakeRoute53) apply(changes []types.Change) {
+	same := func(a types.ResourceRecordSet, b *types.ResourceRecordSet) bool {
+		return aws.ToString(a.Name) == aws.ToString(b.Name) && a.Type == b.Type && aws.ToString(a.SetIdentifier) == aws.ToString(b.SetIdentifier)
+	}
+	for _, change := range changes {
+		kept := []types.ResourceRecordSet{}
+		for _, set := range f.rrsets {
+			if !same(set, change.ResourceRecordSet) {
+				kept = append(kept, set)
+			}
+		}
+		if change.Action != types.ChangeActionDelete {
+			kept = append(kept, *change.ResourceRecordSet)
 		}
 		f.rrsets = kept
 	}
-	return &route53.ChangeResourceRecordSetsOutput{}, nil
+}
+
+func (f *fakeRoute53) GetChange(ctx context.Context, params *route53.GetChangeInput, optFns ...func(*route53.Options)) (*route53.GetChangeOutput, error) {
+	f.getChanges = append(f.getChanges, aws.ToString(params.Id))
+	return &route53.GetChangeOutput{ChangeInfo: &types.ChangeInfo{Id: params.Id, Status: types.ChangeStatusInsync}}, nil
 }
 
 func (f *fakeRoute53) ListHealthChecks(ctx context.Context, params *route53.ListHealthChecksInput, optFns ...func(*route53.Options)) (*route53.ListHealthChecksOutput, error) {
@@ -807,6 +850,12 @@ func TestDnsCloudflareReconciles(t *testing.T) {
 			t.Errorf("plan lacks %q:\n%s", want, planText)
 		}
 	}
+	// what the sync publishes for the first time, for its preflight: the
+	// members the zone holds in no record, not the one it holds
+	published := dnsPublishedAddresses(planned)
+	if !slices.Contains(published, "203.0.113.85") || !slices.Contains(published, "2001:db8:a0:5880:200:5eff:fe00:5320") || slices.Contains(published, "203.0.113.84") {
+		t.Errorf("published = %v", published)
+	}
 	// names outside the pattern stay, however they look
 	for _, absent := range []string{"other.example.net", env + "-web.example.net", "203.0.113.84 ttl=120 (was"} {
 		if strings.Contains(planText, absent) {
@@ -1169,6 +1218,38 @@ func TestDnsRoute53DrainKeepsTheHealthCheck(t *testing.T) {
 	}
 	if replanned, err := provider.Plan(domains[0], input); err != nil || len(replanned) != 0 {
 		t.Fatalf("a rerun of the rejoin plans %v, %v", replanned, err)
+	}
+}
+
+// A --host run deletes only an AAAA set whose A set stays, so of a drained
+// member of the host it deletes neither set: taking its AAAA alone would
+// drain the interface by half. The full sync drains it.
+func TestDnsRoute53HostRunLeavesADrainedMemberWhole(t *testing.T) {
+	input := newDnsTestInput(t, dnsFixtureWithDns)
+	domains, err := dnsDerive(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeRoute53{zone: "Z1"}
+	provider := &route53Provider{api: fake, ctx: context.Background()}
+	if _, err := provider.Apply(domains[0], input); err != nil {
+		t.Fatal(err)
+	}
+
+	input.Drained = []string{"edge-3-ens1np0"}
+	input.OnlyHost = "edge-3"
+	if domains, err = dnsDerive(input); err != nil {
+		t.Fatal(err)
+	}
+	planned, err := provider.Plan(domains[0], input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planned) != 0 {
+		t.Errorf("--host=edge-3 plans %v", planned)
+	}
+	if notes := strings.Join(domains[0].Notes, "\n"); !strings.Contains(notes, "--host=edge-3: 2 other changes held back") {
+		t.Errorf("the drain's two deletes are not held: %s", notes)
 	}
 }
 
@@ -1557,21 +1638,27 @@ func (self *recordingDnsProvider) Apply(domain *dnsDomain, input dnsPlanInput) (
 	return nil, nil
 }
 
-// Runs a plan and a sync of domains through recorder, returning what they
-// printed and the registrars a provider was made for.
-func dnsReconcileRecorded(t *testing.T, domains []*dnsDomain, input dnsPlanInput, recorder *recordingDnsProvider) (string, []string) {
+// Runs a plan and a sync of every domain through recorder, returning what they
+// printed and the registrars a provider was asked for.
+func dnsRunRecorded(t *testing.T, input dnsPlanInput, recorder *recordingDnsProvider) (string, []string) {
 	t.Helper()
 	previousOutput := Out.Writer()
 	output := &strings.Builder{}
 	Out.SetOutput(output)
 	t.Cleanup(func() { Out.SetOutput(previousOutput) })
 	registrars := []string{}
-	provider := func(registrar string) (dnsProvider, error) {
-		registrars = append(registrars, registrar)
-		return recorder, nil
+	runner := &dnsRunner{
+		input: input,
+		provider: func(registrar string) (dnsProvider, error) {
+			registrars = append(registrars, registrar)
+			return recorder, nil
+		},
+		edges: func() (dnsEdgeVaults, error) {
+			return nil, fmt.Errorf("a run that publishes nothing read the lb hosts")
+		},
 	}
 	for _, apply := range []bool{false, true} {
-		if err := dnsReconcile(domains, input, provider, apply); err != nil {
+		if err := runner.run(apply); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1611,11 +1698,10 @@ func TestDnsSelfHostedDomainPlansNoChange(t *testing.T) {
 	}
 
 	recorder := &recordingDnsProvider{}
-	output, registrars := dnsReconcileRecorded(t, domains, input, recorder)
-	for _, asked := range [][]string{recorder.planned, recorder.applied} {
-		if !slices.Equal(asked, []string{"example.com", "example.net"}) {
-			t.Errorf("the provider was asked about %v", asked)
-		}
+	output, registrars := dnsRunRecorded(t, input, recorder)
+	// the sync plans every domain before it applies any
+	if !slices.Equal(recorder.planned, []string{"example.com", "example.net", "example.com", "example.net"}) || !slices.Equal(recorder.applied, []string{"example.com", "example.net"}) {
+		t.Errorf("the provider was asked to plan %v and to apply %v", recorder.planned, recorder.applied)
 	}
 	// a provider for each of the two other domains, in each run
 	if len(registrars) != 4 {
@@ -1654,7 +1740,7 @@ func TestDnsWithoutSelfHostedTheRootIsPlanned(t *testing.T) {
 	findDnsName(t, root, input.Env+"-lb.example.org")
 	findDnsName(t, root, "api.example.org")
 	recorder := &recordingDnsProvider{}
-	dnsReconcileRecorded(t, domains, input, recorder)
+	dnsRunRecorded(t, input, recorder)
 	if !slices.Contains(recorder.planned, "example.org") || !slices.Contains(recorder.applied, "example.org") {
 		t.Errorf("planned %v, synced %v", recorder.planned, recorder.applied)
 	}
@@ -1662,8 +1748,8 @@ func TestDnsWithoutSelfHostedTheRootIsPlanned(t *testing.T) {
 
 // The list refuses the primary domain, whose records the sync derives, a name
 // that is no registrar domain, which a typo would otherwise leave reconciled,
-// and a declared record under a self-hosted domain, which the sync could no
-// longer publish.
+// and a declared record, an ech name and an lb IPv4 name under a self-hosted
+// domain, which the sync could no longer publish.
 func TestDnsSelfHostedRefusesWhatItCannotLeaveAlone(t *testing.T) {
 	for _, test := range []struct {
 		mutate func(string) string
@@ -1687,6 +1773,20 @@ func TestDnsSelfHostedRefusesWhatItCannotLeaveAlone(t *testing.T) {
 					"    other_domain_services:\n        - web\n    records:\n        -   name: _dmarc.example.org\n            txt:\n                - v=DMARC1\n", 1)
 			},
 			"dns record _dmarc.example.org is under example.org",
+		},
+		{
+			func(servicesYaml string) string {
+				return strings.Replace(dnsFixtureWithSelfHosted(servicesYaml, true), "    other_domain_services:\n        - web\n",
+					"    other_domain_services:\n        - web\n    ech_names:\n        - api.example.org\n", 1)
+			},
+			"dns ech_names: api.example.org is under example.org, which the dns edges serve",
+		},
+		{
+			func(servicesYaml string) string {
+				return strings.Replace(dnsFixtureWithSelfHosted(servicesYaml, true), "    other_domain_services:\n        - web\n",
+					"    other_domain_services:\n        - web\n    lb_ipv4_names:\n        - whodis.example.org\n", 1)
+			},
+			"dns lb_ipv4_names: whodis.example.org is under example.org, which the dns edges serve",
 		},
 	} {
 		if _, err := dnsDerive(newDnsTestInput(t, test.mutate)); err == nil || !strings.Contains(err.Error(), test.want) {

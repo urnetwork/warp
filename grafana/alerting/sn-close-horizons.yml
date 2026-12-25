@@ -1,0 +1,325 @@
+# SN25 settlement close horizons (server controller/st_close_horizon_metrics.go;
+# owner 2026-12-15: "we need each epoch to be able to close itself without
+# requiring a deploy or any config/vault update"). The close depends on standing
+# authorities that a person renews every so many epochs, and when one lapses the
+# close stops with nothing said:
+#   - the operator gas policy (st.yml operator_gas_policy), signed by an
+#     independent approver: past its valid_until_unix, or with its lifetime
+#     liability or signing-count cap spent, no deposit, v2 close, commit or
+#     finalize can be signed;
+#   - the coordinator's campaign deposit cap, the lifetime limit on every
+#     deposit: a deposit past it reverts, so the pool has no weight that epoch,
+#     until the governance Safe raises it with schedulePolicy.
+#
+# Each taskworker reports at most every 10 minutes, each process its last
+# report, dated by urnetwork_st_close_horizon_sample_timestamp_seconds, so every
+# rule reads the newest report (topk(1, sample)):
+#   urnetwork_st_close_horizon_timestamp_seconds{authority}: when it lapses
+#     (operator_gas_policy);
+#   urnetwork_st_close_horizon_remaining_ratio{authority}: the unspent fraction
+#     of a lifetime cap (operator_gas_lifetime_liability,
+#     operator_gas_lifetime_attempts);
+#   urnetwork_st_close_horizon_remaining_epochs{authority}: the epoch-cap
+#     deposits a cumulative cap still admits (campaign_deposit_cap).
+#
+# The same report serves the runway of each wallet the close spends from
+# (server controller/st_close_runway.go):
+#   urnetwork_st_close_runway_epochs{wallet}: how many more epochs it pays for
+#     at the current burn (funder_usdc, funder_sol, root_signer_tao,
+#     deposit_signer_tao).
+#
+# A renewal takes days: a signature off the operator host, then a vault or Safe
+# step and a restart. So the warning comes 60 days, a quarter of a cap or 8
+# epochs ahead, and the page 14 days, a twentieth or 2 epochs ahead. A refill is
+# one transfer, and the owner pre-funds four epochs at a time (owner decision
+# D7), so a runway warns below 3 epochs and pages below 1.5: a full prefund
+# reads 4 or more and is green.
+#
+# Runbook: funder_usdc counts the alpha already staked first, so the real
+# deadline is the first deposit past it. As of 2026-12-15 the first conversion
+# need is epoch 13's deposit (~01-01 18:37Z); epochs 11-12 are covered by
+# staked alpha. Pages take
+# the settlement page route (service sn-settlement: Slack with a channel
+# mention, repeated hourly, and email; server grafana/alert_routing.go); the
+# warnings go to the default receiver. Every rule is quiet on missing data
+# (noDataState OK), so none fires before a taskworker serves these series: the
+# epoch step report's stale rule (sn-epoch-steps.yml) covers a taskworker that
+# stopped reporting, and SnCloseRunwayUnread a wallet the report stopped reading. Remedies: sn EPOCH-CLOSE-AUTONOMY.md.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: sn-close-horizons
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # One authority the close depends on is within 60 days of lapsing, has a
+      # quarter or less of a lifetime cap left, or admits 8 or fewer more
+      # epoch-cap deposits.
+      - uid: sn-close-horizon-near
+        title: SnCloseHorizonNear
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_timestamp_seconds{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) - time() < 5184000
+                  )
+                  or
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_remaining_ratio{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) <= 0.25
+                  )
+                  or
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_remaining_epochs{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) <= 8
+                  )
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'The SN25 settlement close authority {{ $labels.authority }} is within 60 days of lapsing, has a quarter or less of its lifetime cap left, or admits 8 or fewer more epoch deposits (taskworker dashboard, settlement close horizons). When it lapses the close stops: operator_gas_* means no deposit, v2 close, commit or finalize can be signed until the independent approver signs a new operator gas policy revision; campaign_deposit_cap means deposits revert until the governance Safe raises the campaign cap with schedulePolicy. Start the renewal now (sn EPOCH-CLOSE-AUTONOMY.md).'
+        isPaused: false
+
+      # The same at 14 days, a twentieth of a cap, or 2 epoch-cap deposits.
+      - uid: sn-close-horizon-critical
+        title: SnCloseHorizonCritical
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_timestamp_seconds{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) - time() < 1209600
+                  )
+                  or
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_remaining_ratio{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) <= 0.05
+                  )
+                  or
+                  (
+                    max by (authority) (
+                      urnetwork_st_close_horizon_remaining_epochs{env="main",service="taskworker"}
+                      and on (env, service, block, host, instance)
+                      topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                    ) <= 2
+                  )
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'URGENT: the SN25 settlement close authority {{ $labels.authority }} lapses within 14 days, has a twentieth or less of its lifetime cap left, or admits 2 or fewer more epoch deposits. When it lapses the close stops with nothing else said: operator_gas_* stops every deposit, v2 close, commit and finalize signature until the independent approver signs a new operator gas policy revision; campaign_deposit_cap makes the next deposits revert, so the pool loses its weight, until the governance Safe raises the campaign cap with schedulePolicy (sn EPOCH-CLOSE-AUTONOMY.md).'
+        isPaused: false
+
+      # A wallet the close spends from pays for fewer than 3 more epochs at the
+      # current burn.
+      - uid: sn-close-runway-low
+        title: SnCloseRunwayLow
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  max by (wallet) (
+                    urnetwork_st_close_runway_epochs{env="main",service="taskworker"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                  ) < 3
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'The SN25 settlement close wallet {{ $labels.wallet }} pays for fewer than 3 more epochs at the current burn (taskworker dashboard, settlement close runway). When it runs dry the deposit is refused, so the pool has no weight that epoch, or the signer signs no close, commit, finalize or deposit. Refill it this week, sized for 4 epochs (owner decision D7, sn EPOCH-CLOSE-AUTONOMY.md): funder_usdc: USDC to the funder''s Solana wallet (or alpha staked by its alpha wallet on the deposit hotkey); funder_sol: SOL to the funder''s Solana wallet; root_signer_tao or deposit_signer_tao: TAO to that signer. A full prefund reads 4 epochs or more. funder_usdc counts the alpha already staked first, so the real deadline is the first deposit past it: as of 2026-12-15 the first conversion need is epoch 13''s deposit (~01-01 18:37Z), with epochs 11-12 covered by staked alpha.'
+        isPaused: false
+
+      # The same below one and a half epochs.
+      - uid: sn-close-runway-critical
+        title: SnCloseRunwayCritical
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  max by (wallet) (
+                    urnetwork_st_close_runway_epochs{env="main",service="taskworker"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                  ) < 1.5
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'URGENT: the SN25 settlement close wallet {{ $labels.wallet }} pays for fewer than 1.5 more epochs at the current burn. When it runs dry the deposit is refused, so the pool has no weight that epoch, or the signer signs no close, commit, finalize or deposit, with nothing else said. Refill it now, sized for 4 epochs (owner decision D7, sn EPOCH-CLOSE-AUTONOMY.md): funder_usdc: USDC to the funder''s Solana wallet (or alpha staked by its alpha wallet on the deposit hotkey); funder_sol: SOL to the funder''s Solana wallet; root_signer_tao or deposit_signer_tao: TAO to that signer. funder_usdc counts the alpha already staked first, so the real deadline is the first deposit past it: as of 2026-12-15 the first conversion need is epoch 13''s deposit (~01-01 18:37Z), with epochs 11-12 covered by staked alpha.'
+        isPaused: false
+
+      # A wallet whose runway was read in the last 3 days is missing from the
+      # newest report, so it could run dry with no warning.
+      - uid: sn-close-runway-unread
+        title: SnCloseRunwayUnread
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (
+                  max by (wallet) (max_over_time(urnetwork_st_close_runway_epochs{env="main",service="taskworker"}[3d]))
+                  unless
+                  max by (wallet) (
+                    urnetwork_st_close_runway_epochs{env="main",service="taskworker"}
+                    and on (env, service, block, host, instance)
+                    topk(1, urnetwork_st_close_horizon_sample_timestamp_seconds{env="main",service="taskworker"})
+                  )
+                ) * 0 + 1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 6h
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'The settlement close runway of the wallet {{ $labels.wallet }} has not been read for 6 hours although it was in the last 3 days, or no taskworker reports, so a wallet running dry would not warn. The taskworker logs why at Error ([st]close horizons were not all reported): the funder''s Solana or Bittensor reads, a signer''s balance, or the gas journal.'
+        isPaused: false

@@ -71,6 +71,10 @@ const lbAltNetnsCounterCommentPrefix = "lbalt-netns-"
 // edge's kernel refuses the dial.
 const lbAltNetnsRefusedPort = 9
 
+// SO_REUSEPORT. The frozen syscall package defines it for linux/arm64 but not
+// for linux/amd64; it is 0xf on both, as warp's supervise_linux.go has it.
+const lbAltNetnsSoReusePort = 0xf
+
 // One flow the client agent makes: a dial from a source address to a public
 // address and port, with one exchange, kept open for later exchanges when Keep
 // is set.
@@ -622,9 +626,6 @@ type lbAltNetnsSocket struct {
 func (self *lbAltNetnsGeneration) answer(protocol string, local netip.AddrPort) string {
 	return fmt.Sprintf("%s/%d %s %s", self.name, self.generation, protocol, local)
 }
-
-// the linux syscall package does not export SO_REUSEPORT for amd64
-const lbAltNetnsSoReusePort = 0xf
 
 // Listens on one (protocol, address, port) with count sockets, and serves
 // them. Returns their closers. The sockets share their port with

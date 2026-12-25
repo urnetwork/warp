@@ -50,12 +50,18 @@ import (
 // (front.api_service).
 const lbAltApiService = "api"
 
-// The whodis tld connect's trusted h3dns listener decodes today, hard-coded in
-// the server repo's connect/transport.go. It is the one source of the route
-// file's front.whodis_tlds (server/LBALT-IMPL.md §7): services.yml has no
-// key for it, and the worker names no tld, so every file it renders carries
-// this one, and the front decodes what that listener does.
-const lbAltDefaultWhodisTld = "ur.xyz."
+// The whodis tlds connect's h3dns listener decodes, the server repo's
+// connect.DefaultDnsListenerTlds (ConnectHandlerSettings.DnsTlds). They are
+// the one source of the route file's front.whodis_tlds (server/LBALT-IMPL.md
+// §7): services.yml has no key for them, and the worker names no tld, so
+// every file it renders carries these, and the front decodes what that
+// listener does: ur.xyz., which every client build decodes and one from
+// before 2026-12-16 alone encodes with, and ww.dev., which a client since
+// encodes with (owner, 2026-12-16). The order is the listener's too: the
+// front names a reply to a client it has no query from under the first tld,
+// which must be one every client decodes, and the table's sorted order keeps
+// ur.xyz. first.
+var lbAltDefaultWhodisTlds = []string{"ur.xyz.", "ww.dev."}
 
 // The mode of <warpHome>/lbalt and of each generation's route directory in
 // it. The route file holds the lb's hidden route prefixes, so only the worker
@@ -70,6 +76,9 @@ const (
 	lbAltRouteMaxNameBytes  = 253
 	lbAltRouteMaxLabelBytes = 63
 )
+
+// A sha256 as the route file writes it.
+var lbAltRouteSha256Regexp = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // One lb interface of the host as the worker sees it when it starts a connect
 // generation: its name, whether lb_alt is effective on it (informational for
@@ -97,7 +106,7 @@ type lbAltRouteInputs struct {
 	// the warpservices bridge address the upstream blocks listen on
 	upstreamIpv4 string
 	// the whodis tlds to render, each ending in "."; none, as the worker
-	// gives, renders lbAltDefaultWhodisTld. The shared example names its own.
+	// gives, renders lbAltDefaultWhodisTlds. The shared example names its own.
 	whodisTlds []string
 }
 
@@ -535,7 +544,7 @@ func renderLbAltRouteTable(inputs *lbAltRouteInputs) (*LbAltRouteTable, error) {
 
 	whodisTlds := lbAltSortedUnique(inputs.whodisTlds)
 	if len(whodisTlds) == 0 {
-		whodisTlds = []string{lbAltDefaultWhodisTld}
+		whodisTlds = lbAltSortedUnique(lbAltDefaultWhodisTlds)
 	}
 
 	table := &LbAltRouteTable{
@@ -551,6 +560,9 @@ func renderLbAltRouteTable(inputs *lbAltRouteInputs) (*LbAltRouteTable, error) {
 		Lb: LbAltRouteLb{
 			Names:         lbNames,
 			RoutePrefixes: lbAltSortedUnique(nginxConfig.getLbRoutePrefixes()),
+			// hashes, never the tokens: the file is world-readable at its
+			// mount in the container
+			StatusTokenSha256: servicesConfig.LbStatusTokenSha256s(),
 		},
 		NoAccessLog: lbAltSortedUnique(noAccessLog),
 		Interfaces:  routeInterfaces,
@@ -772,6 +784,14 @@ func validateLbAltRouteTable(table *LbAltRouteTable) error {
 		}
 	}
 	if err := checkPrefixes("lb.route_prefixes", table.Lb.RoutePrefixes); err != nil {
+		return err
+	}
+	for i, tokenSha256 := range table.Lb.StatusTokenSha256 {
+		if !lbAltRouteSha256Regexp.MatchString(tokenSha256) {
+			return fieldErrorf(fmt.Sprintf("lb.status_token_sha256[%d]", i), "must be 64 lowercase hex digits")
+		}
+	}
+	if err := checkUnique("lb.status_token_sha256", table.Lb.StatusTokenSha256); err != nil {
 		return err
 	}
 	for i, name := range table.NoAccessLog {

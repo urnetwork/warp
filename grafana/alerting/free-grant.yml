@@ -1,0 +1,68 @@
+# The daily free grant (server model/free_grant_day_model.go) gives every
+# network its free data for one UTC day. A taskworker task grants a page of
+# networks at a time from 00:00Z and then reads every network again; only then
+# is the day complete. The previous day's grant ends at 01:00Z, so a day that is
+# not complete by then leaves networks that live on the free grant without data.
+#
+# FreeGrantLate pages when no taskworker knows of a complete day newer than one
+# that started 24 hours and 45 minutes ago
+# (urnetwork_free_grant_complete_day_start_timestamp_seconds): from 00:45Z, 15
+# minutes before the previous day's grant ends, until the day is complete. The
+# subscriptions snapshot that carries the series is refreshed every 15 minutes,
+# so a day complete at 00:30Z is seen in time.
+#
+# The rule reads the newest day any process exports, not the newest snapshot
+# alone: a complete day stays complete. A snapshot that stopped refreshing
+# therefore fires it too, since nothing then shows that the day was granted.
+# With no series at all (before the first complete day of a release that has
+# it) it is quiet.
+#
+# Server: the task's own check at 00:30Z finishes a day whose run ended early.
+# `bringyourctl refresh-transfer-balances` goes on with a day that no task is
+# working on, and never grants a network twice. The day's row in
+# transfer_balance_grant_progress shows how far it is.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: free-grant
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: free-grant-late
+        title: FreeGrantLate
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                time() - max(urnetwork_free_grant_complete_day_start_timestamp_seconds{env="main",service="taskworker"})
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [89100], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: free-grant, severity: page}
+        annotations:
+          summary: 'The daily free grant of this UTC day is not known to be complete. The previous day''s grant ends at 01:00Z: after that, networks not yet granted have no free data. See the pending task refresh_free_transfer_balances and the day''s row in transfer_balance_grant_progress (pass 1 grants, 2 reads again, 3 is done; the cursor moves with every page). If the row moves, the run is working. If no task is working on it, `bringyourctl refresh-transfer-balances` goes on from the cursor and never grants a network twice. If the day is complete, the subscriptions snapshot has stopped refreshing.'
+        isPaused: false

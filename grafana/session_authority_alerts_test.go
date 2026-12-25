@@ -60,6 +60,7 @@ func TestSessionAuthorityRulesShape(t *testing.T) {
 // A counter that every process exports from 0: quiet while it stays 0, after
 // a restart, and 10 minutes after an increase; firing at once on an increase.
 func TestSessionAuthorityIncidentRulesEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/session-authority.yml")
 	for _, c := range []struct {
 		uid, metric string
@@ -83,6 +84,7 @@ func TestSessionAuthorityIncidentRulesEvaluate(t *testing.T) {
 // The gauge each mint samples: 10 seconds held 2 minutes warns, before the
 // 15-second refusal; a moment above it or the week's 0 does not.
 func TestSessionClockDisagreementEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/session-authority.yml")
 	gauge := `urnetwork_session_clock_disagreement_seconds{env="main",service="api",block="g1",host="h1",instance="i1",job="api"}`
 	evaluateAlertRuleWithPromtool(t, provisionedAlertRuleByUID(t, groups["session-authority"], "session-clock-disagreement"), "1m", map[string]string{"env": "main", "service": "api", "host": "h1"}, []promtoolAlertCase{
@@ -98,6 +100,7 @@ func TestSessionClockDisagreementEvaluate(t *testing.T) {
 // ages at every observation, so a rising series fires; a stale copy that stays
 // flat, or the week's index repair that drained within 32 seconds, does not.
 func TestSessionJournalStuckEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/session-authority.yml")
 	gauge := func(state, instance string) string {
 		return `urnetwork_session_journal_oldest_seconds{env="main",service="taskworker",block="g1",host="h1",instance="` + instance + `",job="taskworker",state="` + state + `"}`
@@ -127,6 +130,7 @@ func TestSessionJournalStuckEvaluate(t *testing.T) {
 // in 5 minutes on api and proxy in the week. Projection failures only cost a
 // later SQL fallback and are left out.
 func TestSessionRevocationWritesFailingEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/session-authority.yml")
 	const process = `env="main",service="api",block="g1",host="h1",instance="i1",job="api"`
 	counter := func(kind, outcome string) string {
@@ -147,6 +151,7 @@ func TestSessionRevocationWritesFailingEvaluate(t *testing.T) {
 // MaintainNetworkSessions succeeds about 62 times a minute; rolls dipped it for
 // at most 5 minutes, and it failed 7 times in the week.
 func TestSessionMaintenanceRulesEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/session-authority.yml")
 	counter := func(instance, outcome string) string {
 		return `urnetwork_taskworker_executions_total{env="main",service="taskworker",block="g1",host="h1",instance="` + instance + `",job="taskworker",task="work.MaintainNetworkSessions",outcome="` + outcome + `"}`

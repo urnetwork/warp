@@ -77,18 +77,42 @@ func provisionedAlertRuleByUID(t *testing.T, group provisionedAlertGroup, uid st
 	return provisionedAlertRule{}
 }
 
-// One synthetic history and whether the rule fires at evalTime.
+// One synthetic history and whether the rule fires at evalTime. The series'
+// samples are seriesInterval apart, or the rule's evaluation interval apart
+// when it is empty.
 type promtoolAlertCase struct {
-	name     string
-	series   map[string]string
-	evalTime string
-	fires    bool
+	name           string
+	series         map[string]string
+	evalTime       string
+	fires          bool
+	seriesInterval string
+	// more times the same expectation holds at, in one evaluation of the
+	// history
+	evalTimes []string
+	// when set, the alerts expected instead of the one with firingLabels, by
+	// their labels; empty, none
+	alerts []map[string]string
+}
+
+// The processors that one promtool run may use. It computes one evaluation after
+// another, and a second or fourth processor makes no run faster.
+const promtoolMaxProcs = 1
+
+// One promtool run in directory. The tests that start one are parallel, so up
+// to the test's own GOMAXPROCS (go test -parallel) of them run at once, and
+// promtoolMaxProcs keeps each from taking the machine from the others.
+func promtoolCommand(ctx context.Context, promtool, directory string, args ...string) *exec.Cmd {
+	command := exec.CommandContext(ctx, promtool, args...)
+	command.Dir = directory
+	command.Env = append(os.Environ(), fmt.Sprintf("GOMAXPROCS=%d", promtoolMaxProcs))
+	return command
 }
 
 // Evaluates a rule whose noDataState is OK through promtool, the official
 // evaluator: the query, then its threshold, held for the rule's for. Grafana's
 // empty result and promtool's are both quiet, so the rule translates as is.
-// A case that fires expects one alert with firingLabels, the query's labels.
+// A case that fires expects one alert with firingLabels, the query's labels,
+// unless it names its alerts.
 // Run it with URNETWORK_PROMTOOL naming promtool 3.5.0 (server
 // grafana/promtool.sh prints one); the structure tests run without it.
 func evaluateAlertRuleWithPromtool(t *testing.T, rule provisionedAlertRule, interval string, firingLabels map[string]string, cases []promtoolAlertCase) {
@@ -131,18 +155,33 @@ func evaluateAlertRuleWithPromtool(t *testing.T, rule provisionedAlertRule, inte
 			inputSeries = append(inputSeries, map[string]string{"series": series, "values": values})
 		}
 		expected := []map[string]any{}
-		if testCase.fires {
+		if testCase.alerts != nil {
+			for _, labels := range testCase.alerts {
+				expected = append(expected, map[string]any{"exp_labels": labels})
+			}
+		} else if testCase.fires {
 			expected = append(expected, map[string]any{"exp_labels": firingLabels})
 		}
-		tests = append(tests, map[string]any{
-			"name":         testCase.name,
-			"interval":     interval,
-			"input_series": inputSeries,
-			"alert_rule_test": []map[string]any{{
-				"eval_time":  testCase.evalTime,
+		seriesInterval := interval
+		if testCase.seriesInterval != "" {
+			seriesInterval = testCase.seriesInterval
+		}
+		alertRuleTests := []map[string]any{}
+		for _, evalTime := range append([]string{testCase.evalTime}, testCase.evalTimes...) {
+			if evalTime == "" {
+				continue
+			}
+			alertRuleTests = append(alertRuleTests, map[string]any{
+				"eval_time":  evalTime,
 				"alertname":  rule.Title,
 				"exp_alerts": expected,
-			}},
+			})
+		}
+		tests = append(tests, map[string]any{
+			"name":            testCase.name,
+			"interval":        seriesInterval,
+			"input_series":    inputSeries,
+			"alert_rule_test": alertRuleTests,
 		})
 	}
 	encoded, err := yaml.Marshal(map[string]any{
@@ -162,8 +201,7 @@ func evaluateAlertRuleWithPromtool(t *testing.T, rule provisionedAlertRule, inte
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, promtool, "test", "rules", "tests.yml")
-	command.Dir = directory
+	command := promtoolCommand(ctx, promtool, directory, "test", "rules", "tests.yml")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("promtool: %v\n%s", err, output)
 	}

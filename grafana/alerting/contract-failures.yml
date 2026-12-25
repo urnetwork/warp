@@ -8,6 +8,17 @@ groups:
     folder: urnetwork alerts
     interval: 1m
     rules:
+      # Insufficient-balance failures count refusals, not payers, and one
+      # payer's clients can make thousands a minute: from 2026-12-13 one free
+      # provider network whose own open contracts held its whole daily grant
+      # drew up to about 11,000 a minute at the api, and this rule read it as
+      # a fleet problem. Exhaustion refusals are also counted by a fixed hash
+      # bucket of their payer (server urnetwork_contract_exhausted_payer_refusals_total,
+      # 32 buckets): out-of-data users spread over the buckets, one payer
+      # fills one. The rule discounts the largest bucket's share, so it fires
+      # on what the other 31 buckets' payers make. Without the bucket counter
+      # (a release before it, or no exhaustion refusals in the window) it
+      # reads the failures as before.
       - uid: contract-insufficient-balance-spike
         title: ContractInsufficientBalanceSpike
         condition: B
@@ -19,7 +30,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: sum by (env, companion) (rate(urnetwork_connect_contract_failures_total{cause="insufficient_balance"}[5m])) * 60
+              expr: sum by (env) (rate(urnetwork_connect_contract_failures_total{cause="insufficient_balance"}[5m])) * 60 * on (env) (1 - max by (env) (sum by (env, payer_bucket) (rate(urnetwork_contract_exhausted_payer_refusals_total[5m]))) / (sum by (env) (rate(urnetwork_contract_exhausted_payer_refusals_total[5m])) > 0)) or sum by (env) (rate(urnetwork_connect_contract_failures_total{cause="insufficient_balance"}[5m])) * 60
               instant: true
               range: false
               intervalMs: 1000
@@ -60,7 +71,7 @@ groups:
         labels:
           severity: warn
         annotations:
-          summary: Contract insufficient-balance failures in {{ $labels.env }} companion={{ $labels.companion }} exceed 4000/min ({{ $values.A }}).
+          summary: Contract insufficient-balance failures in {{ $labels.env }} beyond the largest payer bucket's share exceed 4000/min ({{ $values.A }}); one payer's refusals alone do not fire this (signals dashboard, exhaustion refusals by payer bucket).
         isPaused: false
       # Missing companion-origin failures come in two partitions with their
       # own baselines, so each has its rule. Measured as evaluated (the
@@ -73,8 +84,8 @@ groups:
       #   12,000-25,400/min; before, it grew without bound, to 247,000/min.
       #   40000 sits above that level and below that growth.
       # - companion=true: a requested companion whose origin did not appear
-      #   within its wait, at most 2,550/min (p99 1,850). 4000 keeps the same
-      #   margin over its maximum.
+      #   within its wait. Its rule compares a share of the frames, not a
+      #   fixed rate (below).
       - uid: contract-missing-companion-origin-spike
         title: ContractMissingCompanionOriginSpike
         condition: B
@@ -127,6 +138,27 @@ groups:
         annotations:
           summary: Missing companion-origin contract failures in {{ $labels.env }} companion={{ $labels.companion }} exceed 40000/min ({{ $values.A }}).
         isPaused: false
+      # A requested companion's origin is any open or lingering contract in
+      # the reverse direction, so this partition moves with the contracts the
+      # platform creates, and with clients that ask for a companion where the
+      # other side has no contract open. Measured as evaluated (the 5-minute
+      # rate, 1-minute steps) over 2026-09-27..12-10, by period:
+      # - 09-27..10-28: p99 158/min, 0.20% of the api's create_contract
+      #   frames (about 200,000/min).
+      # - 10-29..11-19: p99 2,075/min, 1.10% (about 300,000/min).
+      # - 11-20..12-09 01:00Z: p99 3,176/min, 3.75% (about 100,000/min).
+      # - since 12-09 01:00Z: p50 3,542/min, 3.64%; p99 5,469/min, 6.36%.
+      #   One provider fleet's update left fewer return contracts open, and
+      #   idle window clients' network-quality hints asked for companions
+      #   with no origin (connect fixes the hints). The highest 5-minute
+      #   holds are 5,635/min (12-09 02:30Z) and 6.44% (12-09 02:32Z).
+      # The fixed 4000/min fired 21 times from 12-03, 19 of them since 12-09.
+      # The rule now compares each job's share of its own create_contract
+      # frames with 10%, about 1.6 times the highest hold, the margin the
+      # fixed rule kept over its maximum, and fires only above 6000/min as
+      # well: a share raised by fewer frames alone cannot fire it, and
+      # neither can a rate that grows with the frames. Replayed over the 74
+      # days, it never fires.
       - uid: contract-missing-origin-requested-spike
         title: ContractMissingCompanionOriginRequestedSpike
         condition: B
@@ -138,7 +170,7 @@ groups:
             datasourceUid: warp-mimir
             model:
               editorMode: code
-              expr: sum by (env, companion) (rate(urnetwork_connect_contract_failures_total{cause="missing_companion_origin",companion="true"}[5m])) * 60
+              expr: 100 * sum by (env, job) (rate(urnetwork_connect_contract_failures_total{cause="missing_companion_origin",companion="true"}[5m])) / sum by (env, job) (rate(urnetwork_connect_control_frames_total{message="create_contract"}[5m])) and on (env, job) (sum by (env, job) (rate(urnetwork_connect_contract_failures_total{cause="missing_companion_origin",companion="true"}[5m])) * 60 > 6000)
               instant: true
               range: false
               intervalMs: 1000
@@ -160,7 +192,7 @@ groups:
               conditions:
                 - evaluator:
                     params:
-                      - 4000
+                      - 10
                     type: gt
                   operator:
                     type: and
@@ -177,5 +209,5 @@ groups:
         labels:
           severity: warn
         annotations:
-          summary: Missing companion-origin contract failures in {{ $labels.env }} companion={{ $labels.companion }} exceed 4000/min ({{ $values.A }}).
+          summary: Missing companion-origin contract failures in {{ $labels.env }} {{ $labels.job }} companion=true are {{ $values.A }}% of its create_contract frames, over 10% and 6000/min.
         isPaused: false

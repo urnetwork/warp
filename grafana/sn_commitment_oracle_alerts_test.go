@@ -28,6 +28,9 @@ var snCommitmentOracleGauges = map[string]bool{
 	"evm_finalized_block":             true,
 	"native_finalized_block":          true,
 	"native_lag_blocks":               true,
+	"substrate_endpoints":             true,
+	"substrate_source_endpoint":       true,
+	"substrate_cross_checks_skipped":  true,
 	"commitments":                     true,
 	"fleet_commitments":               true,
 	"fleet_commitments_mirrored":      true,
@@ -137,6 +140,8 @@ func TestSnCommitmentOracleAlertsCoverEachFailureMode(t *testing.T) {
 		"sn-commitment-oracle-paused":           {"coordinator_paused", "gt", 0, "warn", "1m"},
 		"sn-commitment-oracle-records-disagree": {"fleet_commitments_inconsistent", "gt", 0, "warn", "1h"},
 		"sn-commitment-oracle-native-lag":       {"native_lag_blocks", "gt", 50, "warn", "5m"},
+		"sn-commitment-oracle-reading-fallback": {"substrate_source_endpoint", "gt", 1, "warn", "15m"},
+		"sn-commitment-oracle-no-cross-check":   {"substrate_cross_checks_skipped", "lt", 1, "warn", "1h"},
 		"sn-commitment-oracle-restarting":       {"process_start_timestamp_seconds", "gt", 2, "warn", "0s"},
 	}
 	rules := loadSnCommitmentOracleRules(t)
@@ -281,6 +286,7 @@ func snOracleSeries(replacements map[string]string) map[string]string {
 // evaluator. Run it with URNETWORK_PROMTOOL naming promtool 3.5.0 (server
 // grafana/promtool.sh prints one); the structure tests above run without it.
 func TestSnCommitmentOracleAlertsEvaluate(t *testing.T) {
+	t.Parallel()
 	promtool := os.Getenv("URNETWORK_PROMTOOL")
 	if promtool == "" {
 		var err error
@@ -596,8 +602,7 @@ func TestSnCommitmentOracleAlertsEvaluate(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, promtool, "test", "rules", "tests.yml")
-	command.Dir = directory
+	command := promtoolCommand(ctx, promtool, directory, "test", "rules", "tests.yml")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("promtool: %v\n%s", err, output)
 	}

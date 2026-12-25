@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/urnetwork/warp"
+	"github.com/urnetwork/warp/nginxlog"
 )
 
 // Where a block's nginx configs are, one <block>.conf each.
@@ -113,6 +114,10 @@ func main() {
 		panic(err)
 	}
 
+	if err := writeStatusTokenMap(warp.VaultHomeRoot(), os.Getenv("WARP_ENV"), statusTokenMapPath); err != nil {
+		warp.Err.Printf("No operator status tokens, so the lb's hidden routes stay shut: %s\n", err)
+	}
+
 	stop := warp.NewEvent()
 	closeSignals := stop.SetOnSignals(syscall.SIGQUIT, syscall.SIGTERM)
 
@@ -120,7 +125,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	nginx := warp.NewNginxProcess(runConfigPath, warp.DefaultNginxSettings())
+	nginx := warp.NewNginxProcess(runConfigPath, nginxlog.New, warp.DefaultNginxSettings())
 
 	// lbmap's context ends at the stop signal, before nginx's drain starts
 	lbMap := newLbMap(stop.Ctx, block, runConfigPath, nginx, environment)

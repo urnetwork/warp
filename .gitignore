@@ -5,3 +5,4 @@
 warpctl/warpctl
 config-updater/config-updater
 lb/lb
+grafana/grafana

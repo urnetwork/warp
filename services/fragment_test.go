@@ -51,7 +51,7 @@ versions:
             cors_origins:
                 - https://www.example.com
             hidden_prefixes:
-                - api-hidden
+                - hidden-one
             secret_files:
                 - api-extra.yml
             ports:
@@ -702,7 +702,7 @@ func TestApplyFragmentRefusesAChangeOrAReuse(t *testing.T) {
 		},
 		{
 			label:    "a list replaced",
-			fragment: "version:\n    services:\n        api:\n            hidden_prefixes:\n                - other\n",
+			fragment: "version:\n    services:\n        api:\n            hidden_prefixes:\n                - hidden-two\n",
 			want:     "services.api.hidden_prefixes differs",
 		},
 		{

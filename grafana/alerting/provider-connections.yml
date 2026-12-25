@@ -1,0 +1,112 @@
+# a sudden loss of connected providers, file provisioned into grafana unified
+# alerting (written to <runDir>/provisioning/alerting by main.go at container
+# start).
+#
+# urnetwork_connect_provider_connections is each connect process's own count
+# of the providers connected to it, reported every 15 seconds. it is the
+# measure for when providers leave or come back. the online provider count
+# (urnetwork_stats_online_providers) moves only when a taskworker job
+# finishes and can lag by an hour or more, so it says nothing about timing.
+#
+# neighbours: ProviderPoolCollapsed (egress-probe.yml) pages when half of a
+# provider pool has been gone for 30 minutes. this rule warns within minutes,
+# on a smaller loss. ConnectClientsDropped (api-user-impact.yml) watches the
+# users' connections and ConnectHostClientsDropped a single connect host.
+#
+# a missing series is not this rule's to report (noDataState OK): a grafana
+# roll leaves recent data unreadable for minutes. the expression carries no
+# env filter, so each env is judged by itself.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: provider-connections
+    folder: urnetwork alerts
+    interval: 30s
+    rules:
+      # the connected providers now against their level of 5 to 60 minutes ago.
+      #
+      # a process counts while it reported within 45 seconds, three reports,
+      # now and in the level alike. a plain lookup keeps a stopped process's
+      # last value for 5 minutes and hides a loss that long.
+      #
+      # the level is the 20th percentile, not the median: providers also
+      # arrive in passing rises, and the end of one is no loss. an env with
+      # 1,000 connections or fewer is not judged: there a few machines are
+      # already a tenth of all.
+      #
+      # for 20 minutes after a connect process starts only a fall above 40%
+      # counts. in a roll the providers of the old processes reconnect to the
+      # new ones and are missing in between, most of all when every process
+      # restarts at once. process_start_time_seconds is read over 2 minutes, so
+      # one late report does not end the quiet time. a process that keeps
+      # restarting keeps its whole env at 40%.
+      #
+      # by the end of that quiet time the level has followed a loss that began
+      # in the roll. so for the next 20 minutes the connections are also
+      # compared with the level of 40 to 95 minutes ago, all of it from before
+      # the last start: providers that cannot come back to a new release warn
+      # about 22 minutes after its last process started. that part stands
+      # first and carries the limit itself, because `or` takes the first part
+      # that has a value for an env.
+      #
+      # the limits come from a replay over two weeks of history: rolls stay
+      # quiet. a shorter hold also warns on dips that are over within 2
+      # minutes, and a limit of 8%, or the median in place of the 20th
+      # percentile, warns about three times as often. a group that evaluates
+      # once a minute can miss a loss of two and a half minutes, so this one
+      # evaluates every 30 seconds.
+      #
+      # the level follows a lasting loss after about 16 minutes, and the rule
+      # resolves then.
+      - uid: provider-connections-dropped
+        title: ProviderConnectionsDropped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 6000, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                ((1 - sum by (env) (last_over_time(urnetwork_connect_provider_connections{job="connect"}[45s]))
+                / (quantile_over_time(0.2, sum by (env) (last_over_time(urnetwork_connect_provider_connections{job="connect"}[45s]))[55m:1m] offset 40m) > 1000)
+                and on (env) count by (env) (last_over_time(process_start_time_seconds{job="connect"}[2m]) > time() - 2400)
+                unless on (env) count by (env) (last_over_time(process_start_time_seconds{job="connect"}[2m]) > time() - 1200)) > 0.1)
+                or (1 - sum by (env) (last_over_time(urnetwork_connect_provider_connections{job="connect"}[45s]))
+                / (quantile_over_time(0.2, sum by (env) (last_over_time(urnetwork_connect_provider_connections{job="connect"}[45s]))[55m:1m] offset 5m) > 1000)
+                unless on (env) count by (env) (last_over_time(process_start_time_seconds{job="connect"}[2m]) > time() - 1200))
+                or (1 - sum by (env) (last_over_time(urnetwork_connect_provider_connections{job="connect"}[45s]))
+                / (quantile_over_time(0.2, sum by (env) (last_over_time(urnetwork_connect_provider_connections{job="connect"}[45s]))[55m:1m] offset 5m) > 1000)
+                > 0.4)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.1], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        labels: {service: provider-connections, severity: warn}
+        annotations:
+          summary: "Connected providers in {{ $labels.env }} fell more than 10% below their level of the hour before and stayed down for 2 minutes (fall {{ $values.A }})."
+          description: "Look first at urnetwork_connect_provider_connections by app_version, then by host and block. One version alone: that release, or the machines of a few networks that run it. One host or block alone: that connect process or its address (ConnectHostClientsDropped). Every version and host: the path to us or the api; compare the users' connections (ConnectClientsDropped) and the edges' TCP retransmits (EdgeTcpRetransmitsHigh). Take times from this metric, not from the online provider count (urnetwork_stats_online_providers), which can lag by an hour or more. ProviderPoolCollapsed pages when half of a pool has been gone for 30 minutes; this warning comes earlier and on a smaller loss. For 20 minutes after a connect process starts it warns only above 40%, so a loss that began in a roll is reported about 22 minutes after the last start; a process that keeps restarting keeps the limit at 40%. It ends by itself about 16 minutes after a fall (after a roll, 40 minutes after the last start), also when the providers are still gone: check the connections before you call it over."
+        isPaused: false

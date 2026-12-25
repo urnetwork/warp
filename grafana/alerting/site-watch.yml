@@ -1,0 +1,251 @@
+# Site watch rules (server taskworker/work/site_watch.go; CLOUDFLARE.md G14's
+# outside probe, in the xops repo), file provisioned into grafana unified
+# alerting (written to <runDir>/provisioning/alerting by main.go at container
+# start).
+#
+# Every 5 minutes one taskworker checks the key URL of each of our public
+# sites over HTTPS (server sitewatch.DefaultTargets): ur.io and ur.xyz (the
+# web fronts, Cloudflare to main-lb), apt.ur.io/dists/stable/InRelease and
+# altstore.ur.io/source.json (R2 behind Cloudflare, no other origin),
+# status.ur.io (UptimeRobot) and api.bringyour.com/health (main-lb). A check
+# passes when the URL answers 200, without a redirect followed, within 15
+# seconds, and for the InRelease with a cleartext-signed release file. The
+# checks run from our own hosts, so they see a site, its vendor or Cloudflare
+# failing, not our own network being down. The process that ran a run exports
+# for 30 minutes, each by target:
+#   - urnetwork_taskworker_site_watch_check_timestamp_seconds: the last check;
+#   - urnetwork_taskworker_site_watch_success_timestamp_seconds: the last check
+#     that passed (before the first, when the watch began checking the target);
+#   - urnetwork_taskworker_site_watch_certificate_expiry_days: days until the
+#     leaf certificate the target last presented expires, negative once it
+#     has;
+#   - urnetwork_taskworker_site_watch_up, _status_code and _latency_seconds:
+#     the last check's outcome, status (0 when nothing answered) and latency;
+#   - urnetwork_taskworker_site_watch_run_timestamp_seconds: the last run.
+# The taskworker's [sitewatch] log lines name each failed check: its outcome
+# (status, body, timeout, tls or network), status, latency and detail.
+#
+# How long a target has gone without a success is its newest check's time
+# less its newest success's, each the max over the taskworkers still
+# exporting: the newest run carries the largest of both, so an older view
+# neither hides a failure nor holds a recovery. Read at the last check, it
+# stops growing when the watch stops, which SiteWatchStale and
+# SiteWatchStopped report instead.
+#
+# SiteDown warns when a target has had no success for 10 minutes as of its
+# last check: two failed checks in a row at the 5-minute cadence.
+# SiteDownCritical pages at 30 minutes. The comparison is in the query, so a
+# time exactly on the line alerts.
+#
+# SiteCertExpiring warns when a target's certificate expires within 14 days,
+# or has expired (its checks then fail as tls, and SiteDown follows). Our own
+# certificate on api.bringyour.com is renewed by warpctl certs (CLOUDFLARE.md
+# G10); Cloudflare, R2's custom domains and UptimeRobot renew theirs.
+#
+# SiteWatchStale warns when a target's newest check is more than 15 minutes
+# old for 5 minutes: runs come late, or not at all. SiteWatchStopped warns
+# when no taskworker has exported a run for 30 minutes: the chain stopped, or
+# every run fails before it exports.
+#
+# The site, certificate and stale rules are quiet on missing data, so they
+# stay quiet in an env without the watch; SiteWatchStopped names env main.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: site-watch
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: site-down
+        title: SiteDown
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(max by (env, target) (urnetwork_taskworker_site_watch_check_timestamp_seconds) - max by (env, target) (urnetwork_taskworker_site_watch_success_timestamp_seconds)) / 60 >= 10'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: site-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: {{ $labels.target }} has failed every check for {{ $values.A }} minutes, as of its last check. The taskworker log's [sitewatch] lines name each failure (status, body, timeout, tls or network) and its detail; the urnetwork / domains dashboard has the history. Cloudflare 5xx on ur.io and ur.xyz is CLOUDFLARE.md scenario A (R1 serves them from main-lb); apt and AltStore have no other origin (G16); status.ur.io is UptimeRobot's; api.bringyour.com is main-lb's. SiteDownCritical pages at 30 minutes."
+        isPaused: false
+
+      - uid: site-down-critical
+        title: SiteDownCritical
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(max by (env, target) (urnetwork_taskworker_site_watch_check_timestamp_seconds) - max by (env, target) (urnetwork_taskworker_site_watch_success_timestamp_seconds)) / 60 >= 30'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: site-watch, severity: page}
+        annotations:
+          summary: "{{ $labels.env }}: {{ $labels.target }} has failed every check for {{ $values.A }} minutes, as of its last check, so it has been down for at least half an hour from our hosts. The taskworker log's [sitewatch] lines say how it fails. For ur.io and ur.xyz behind a Cloudflare outage, CLOUDFLARE.md R1 switches the web names to DNS-only so main-lb serves them; apt.ur.io and altstore.ur.io have no other origin (G16); for api.bringyour.com check the lb and the api."
+        isPaused: false
+
+      - uid: site-cert-expiring
+        title: SiteCertExpiring
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (env, target) (urnetwork_taskworker_site_watch_certificate_expiry_days)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [14], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: site-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: the certificate {{ $labels.target }} presents expires in {{ $values.A }} days (negative: it has expired, and every check fails). api.bringyour.com's is ours: renew it with warpctl certs (CLOUDFLARE.md G10). ur.io, ur.xyz, apt.ur.io and altstore.ur.io get theirs from Cloudflare (SSL/TLS, Edge Certificates); status.ur.io's comes from UptimeRobot."
+        isPaused: false
+
+      - uid: site-watch-stale
+        title: SiteWatchStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: '(time() - max by (env, target) (urnetwork_taskworker_site_watch_check_timestamp_seconds)) / 60'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [15], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: site-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: {{ $labels.target }} was last checked {{ $values.A }} minutes ago, though the watch runs every 5 minutes, so SiteDown cannot see it fail. The site_watch task (pending_task, run_once_key site_watch) runs late or not at all; the taskworker log's [sitewatch] lines show the last runs."
+        isPaused: false
+
+      - uid: site-watch-stopped
+        title: SiteWatchStopped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'absent(urnetwork_taskworker_site_watch_run_timestamp_seconds{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: site-watch, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: no taskworker has exported a site watch run for 30 minutes, so nothing watches ur.io, ur.xyz, apt, AltStore, status.ur.io and the api front from outside. Look for the site_watch task (pending_task, run_once_key site_watch) and the taskworker log's [sitewatch] lines; a taskworker restart schedules the chain again."
+        isPaused: false

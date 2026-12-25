@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"net/netip"
@@ -559,6 +560,63 @@ func vyosRuleSummary(chain *vyos.Node) []string {
 	return summary
 }
 
+// A second key on a router's admin login with bare authorized_keys options
+// (restrict: a key that only reads the configuration) renders its options
+// leaf in device order; keys without options render none.
+func TestVyosRouterPublicKeyOptions(t *testing.T) {
+	fleetKey := "                    fleet-2025.7.28:\n                        type: ecdsa-sha2-nistp521\n                        key: AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAEtest\n"
+	generator := newVyosTestGeneratorWith(t, func(servicesYaml string) string {
+		if !strings.Contains(servicesYaml, "    r-us-tst-5-8:\n        management_ipv4") {
+			t.Fatal("fixture lacks r-us-tst-5-8")
+		}
+		at := strings.Index(servicesYaml, "    r-us-tst-5-8:\n        management_ipv4")
+		keyAt := strings.Index(servicesYaml[at:], fleetKey)
+		if keyAt < 0 {
+			t.Fatal("fixture lacks r-us-tst-5-8's fleet key")
+		}
+		keyAt += at + len(fleetKey)
+		return servicesYaml[:keyAt] + "                    archive-reader:\n                        type: ecdsa-sha2-nistp521\n                        key: AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAFreader\n                        options: restrict\n" + servicesYaml[keyAt:]
+	})
+	configs, err := generator.GenerateAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := configs["r-us-tst-5-8"].Root
+	keys := []string{"system", "login", "user", "ubnt", "authentication", "public-keys"}
+	if got := root.LeafValues(append(keys, "archive-reader", "options")...); !reflect.DeepEqual(got, []string{"restrict"}) {
+		t.Fatalf("archive-reader options = %v", got)
+	}
+	if got := root.LeafValues(append(keys, "archive-reader", "type")...); !reflect.DeepEqual(got, []string{"ecdsa-sha2-nistp521"}) {
+		t.Fatalf("archive-reader type = %v", got)
+	}
+	for router, config := range configs {
+		if config.Root.HasLeaf(append(keys, "fleet-2025.7.28", "options")...) {
+			t.Errorf("%s: the fleet key has an options leaf", router)
+		}
+		if router != "r-us-tst-5-8" && config.Root.Lookup(append(keys, "archive-reader")...) != nil {
+			t.Errorf("%s: has the archive-reader key", router)
+		}
+	}
+	rendered := configs["r-us-tst-5-8"].String()
+	if !strings.Contains(rendered, "                public-keys archive-reader {\n                    key AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAFreader\n                    options restrict\n                    type ecdsa-sha2-nistp521\n                }\n") {
+		t.Fatalf("archive-reader block not rendered in device order:\n%s", rendered)
+	}
+	parsed, err := vyos.Parse(rendered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.String() != rendered {
+		t.Fatal("rendered config is not in device order")
+	}
+	migration, err := vyos.Migrate(parsed.Root, configs["r-us-tst-5-8"].Root, vyos.MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !migration.Empty() {
+		t.Fatalf("self migration has %d commands", len(migration.Commands()))
+	}
+}
+
 // The golden files are the complete generated config.boot of both routers.
 // Set WARP_UPDATE_GOLDEN=1 to rewrite them after an intentional change.
 func TestVyosGoldenConfigs(t *testing.T) {
@@ -821,6 +879,129 @@ func TestVyosLanRouter(t *testing.T) {
 	}
 	if !reflect.DeepEqual(mappings, []string{"birch", "edge-2", "edge-3", "edge-6", "fern"}) {
 		t.Fatalf("static mappings = %v", mappings)
+	}
+}
+
+// A lan router on one port (lan_port): the lan's addresses and adverts are on
+// that port, no bridge exists and no port is a bridge member; the resolver
+// listens on the port. The rest of the router is the bridged lan router's.
+func TestVyosLanRouterOnOnePort(t *testing.T) {
+	bridged := newVyosTestGenerator(t)
+	single := newVyosTestGeneratorWith(t, func(servicesYaml string) string {
+		out := strings.Replace(servicesYaml, "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n", "        lan_port: eth7\n", 1)
+		if out == servicesYaml {
+			t.Fatal("the lan router fixture has changed: no bridge_interfaces list to replace")
+		}
+		return out
+	})
+	bridgedConfig, err := bridged.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := single.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := config.Root
+	cases := []struct {
+		path []string
+		want []string
+	}{
+		{[]string{"interfaces", "ethernet", "eth7", "address"}, []string{"192.168.51.1/24", "2001:db8:a0:5100::1/64"}},
+		{[]string{"interfaces", "ethernet", "eth7", "description"}, []string{"Local LAN"}},
+		{[]string{"interfaces", "ethernet", "eth7", "ipv6", "router-advert", "prefix", "2001:db8:a0:5100::/64", "valid-lifetime"}, []string{"2592000"}},
+		{[]string{"interfaces", "ethernet", "eth7", "ipv6", "router-advert", "name-server"}, []string{"2001:db8:a0:5100::1"}},
+		{[]string{"interfaces", "ethernet", "eth1", "address"}, []string{"203.0.113.73/27", "2001:db8:a0::51/64"}},
+		{[]string{"service", "dns", "forwarding", "listen-on"}, []string{"eth7"}},
+		{[]string{"service", "dhcp-server", "shared-network-name", "LAN_BR", "subnet", "192.168.51.0/24", "default-router"}, []string{"192.168.51.1"}},
+		{[]string{"service", "dhcp-server", "shared-network-name", "LAN_BR", "subnet", "192.168.51.0/24", "static-mapping", "edge-2", "ip-address"}, []string{"192.168.51.43"}},
+		{[]string{"service", "nat", "rule", "100", "inside-address", "address"}, []string{"192.168.51.43"}},
+		{[]string{"service", "nat", "rule", "5001", "type"}, []string{"masquerade"}},
+	}
+	for _, c := range cases {
+		if got := root.LeafValues(c.path...); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%v = %v, want %v", c.path, got, c.want)
+		}
+	}
+	if root.Lookup("interfaces", "bridge") != nil {
+		t.Error("a lan router on one port has a bridge")
+	}
+	for _, port := range []string{"eth0", "eth2", "eth3", "eth4", "eth5", "eth6", "eth7", "eth8"} {
+		if got := root.LeafValues("interfaces", "ethernet", port, "bridge-group", "bridge"); got != nil {
+			t.Errorf("%s is a bridge member of %v", port, got)
+		}
+	}
+	// with both, lan_port wins and the bridge list names the other ports, which
+	// stay in the configuration, unused
+	both := newVyosTestGeneratorWith(t, func(servicesYaml string) string {
+		out := strings.Replace(servicesYaml, "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n", "        bridge_interfaces: [eth0, eth2, eth3, eth4, eth5, eth6, eth7, eth8]\n        lan_port: eth7\n", 1)
+		if out == servicesYaml {
+			t.Fatal("the lan router fixture has changed: no bridge_interfaces list to replace")
+		}
+		return out
+	})
+	bothConfig, err := both.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(bothConfig.String(), "ethernet eth7") || bothConfig.Root.LeafValues("interfaces", "bridge") != nil || bothConfig.Root.Lookup("interfaces", "bridge") != nil {
+		t.Error("with bridge_interfaces also listed, lan_port does not win")
+	}
+	for _, port := range []string{"eth0", "eth2", "eth3", "eth4", "eth5", "eth6", "eth8"} {
+		unused := bothConfig.Root.Lookup("interfaces", "ethernet", port)
+		if unused == nil {
+			t.Errorf("%s is missing from the configuration: the router cannot delete it", port)
+			continue
+		}
+		if got := unused.LeafNames(); !reflect.DeepEqual(got, []string{"duplex", "speed"}) || len(unused.ContainerKeys()) != 0 {
+			t.Errorf("%s has %v and %v", port, got, unused.ContainerKeys())
+		}
+	}
+	// only the LAN port carries the LAN, and every other listed port is bare
+	if got := bothConfig.Root.LeafValues("interfaces", "ethernet", "eth7", "duplex"); !reflect.DeepEqual(got, []string{"auto"}) {
+		t.Errorf("eth7 duplex = %v", got)
+	}
+	// a plan from a live router that lists the same ports does not delete one
+	liveText := bothConfig.Root.String()
+	liveConfig, err := vyos.Parse(liveText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []string{"eth0", "eth2", "eth3"} {
+		liveConfig.Root.Child("interfaces").Tag("ethernet", port).SetLeaf("description", "Local")
+	}
+	migration, err := vyos.Migrate(liveConfig.Root, bothConfig.Root, vyos.MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range migration.Commands() {
+		if !strings.Contains(command.String(), "description") {
+			t.Errorf("command = %s", command)
+		}
+	}
+	// without the list the other ports are not known, and a plan that would
+	// delete them is refused rather than sent to a router
+	onlyPort, err := single.Generate("r-us-tst-5-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var portErr *vyos.PhysicalPortError
+	if _, err := vyos.Migrate(liveConfig.Root, onlyPort.Root, vyos.MigrateOptions{}); !errors.As(err, &portErr) {
+		t.Errorf("err = %v, want a PhysicalPortError", err)
+	}
+	// everything but the lan's port and the resolver's interface is the bridged
+	// router's: its firewall, dhcp, nat, adverts and system
+	for _, section := range [][]string{{"firewall"}, {"service", "dhcp-server"}, {"service", "nat"}, {"protocols"}, {"system"}} {
+		got, want := root.Lookup(section...), bridgedConfig.Root.Lookup(section...)
+		if got == nil || want == nil {
+			t.Fatalf("%v is missing", section)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%v differs from the bridged lan router's", section)
+		}
+	}
+	if got, want := root.Lookup("interfaces", "ethernet", "eth7", "ipv6"), bridgedConfig.Root.Lookup("interfaces", "bridge", "br0", "ipv6"); !reflect.DeepEqual(got, want) {
+		t.Error("the port's adverts differ from the bridge's")
 	}
 }
 

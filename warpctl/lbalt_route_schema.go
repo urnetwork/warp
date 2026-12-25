@@ -118,6 +118,13 @@ type LbAltRouteLb struct {
 	Names []string `json:"names"`
 	// "/" + each hidden prefix, or [""] when there is none
 	RoutePrefixes []string `json:"route_prefixes"`
+	// Optional: the lowercase hex sha256 of each services.yml lb_status_tokens
+	// entry, sorted. With any, connect's front answers the hidden `/by/`
+	// routes only to a request that carries one of the tokens
+	// (lbStatusTokenHeader). Left out when there is none, so such a file keeps
+	// the bytes and the revision it had before the field, and a connect from
+	// before the field still parses it.
+	StatusTokenSha256 []string `json:"status_token_sha256,omitempty"`
 }
 
 // One lb interface of the host.

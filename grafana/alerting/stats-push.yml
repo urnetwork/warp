@@ -1,0 +1,218 @@
+# stats push rules: processes that run and whose metrics do not reach mimir,
+# file provisioned into grafana unified alerting (written to
+# <runDir>/provisioning/alerting by main.go at container start).
+#
+# a service process pushes its whole prometheus registry to the front on its
+# host every 15 seconds (push.go; server grafana.go). a push is all or nothing:
+# a refused one is every metric of the process, and the process says so only in
+# its own log. on 2026-12-03 nine of ten taskworkers had no metrics from about
+# 23:06Z on 2026-12-02, and the last from 01:24Z: their registries had grown
+# past the 4 MiB the front then admitted. for three days before that mimir's
+# tenant ingestion rate limit had refused pushes of every service, at the end
+# about 60% of the taskworkers'. no rule fired: a rule that reads a taskworker's
+# series says nothing when they are missing, and the monitor counts the fleet's
+# build_info as a whole, which ten processes of 150 do not empty.
+#
+# the first three rules read the front's own metrics (push_metrics.go), which
+# are the only ones of a process that runs and is blind. the last reads the
+# services' build_info. alert exprs carry no env filter, as in
+# redis-cluster.yml, so each env is judged by itself. a missing series is not
+# these rules' to report (noDataState OK): a grafana roll leaves recent data
+# unreadable for minutes, and the rule that reads an absence says what it
+# compares it with.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: stats-push
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # pushes refused for what they cost, not for what they say: a body over
+      # the front's limit (body-too-large, 413), too many bodies in progress at
+      # this front (busy, 503), and mimir's tenant limits (rate-limit and
+      # series-limit, 502). refusals at least every 2 minutes for 5 minutes.
+      # one refused push costs its process 15 seconds of metrics, so a short
+      # burst, as in a deploy, stays quiet.
+      - uid: stats-push-rejected
+        title: StatsPushRejected
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, job_class, reason)
+                (increase(urnetwork_stats_push_rejected_total{reason=~"body-too-large|busy|rate-limit|series-limit"}[2m]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: stats-push, severity: warn}
+        annotations:
+          summary: 'Stats pushes of {{ $labels.job_class }} in {{ $labels.env }} have been refused for 5 minutes with reason {{ $labels.reason }} ({{ $values.A }} in the last 2 minutes). Each is every metric of its process for 15 seconds.'
+          description: 'body-too-large: the registry of a process is over the front''s limit (urnetwork_stats_push_body_bytes against urnetwork_stats_push_body_limit_bytes); find the family that grew and cut its series, or raise statsPushSettings.MaxBodyBytes (warp grafana/push.go). rate-limit: mimir''s tenant ingestion rate (config grafana.yml mimir.ingestion_rate, divided by the running distributors; it takes a grafana roll). series-limit: mimir.max_global_series_per_user. busy: statsPushSettings.MaxInflightBodyBytes.'
+        isPaused: false
+
+      # processes that push and had none accepted for 5 minutes, for 5 minutes
+      # more: they run and they have no metrics. every alert and dashboard that
+      # reads them is blind, so it pages. it counts processes by the block they
+      # push under, so one blind process of ten shows; a process refused now
+      # and then (rate-limit) does not.
+      - uid: stats-push-refused-sources
+        title: StatsPushRefusedSources
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: sum by (env, job_class, source_block) (urnetwork_stats_push_refused_sources)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: stats-push, severity: page}
+        annotations:
+          summary: '{{ $values.A }} {{ $labels.job_class }} processes of block {{ $labels.source_block }} in {{ $labels.env }} run and have had no metrics for 10 minutes: every push of theirs is refused. The alerts and dashboards that read them are blind.'
+          description: 'The process logs the refusal every 10 minutes ("[stats]push error"); the front logs each one ("Stats push refused", "Stats push rejected") and counts it by reason in urnetwork_stats_push_rejected_total. body-too-large does not clear by itself: the registry only grows until the process restarts.'
+        isPaused: false
+
+      # a job class whose largest push is over half of the limit: a warning
+      # while there is still a process to read the cause from.
+      - uid: stats-push-near-limit
+        title: StatsPushNearLimit
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env, job_class) (urnetwork_stats_push_body_bytes)
+                / on (env) group_left () min by (env) (urnetwork_stats_push_body_limit_bytes)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.5], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: stats-push, severity: warn}
+        annotations:
+          summary: 'The largest stats push of {{ $labels.job_class }} in {{ $labels.env }} is a share of {{ $values.A }} (of 1) of the front''s limit. Over the limit the process loses every metric. Find the family that grew (urnetwork_metrics_registry_series, and count by (__name__) of one instance) and cut its series.'
+        isPaused: false
+
+      # the processes a service block has, from its own build_info: every host
+      # that reported the block within the last day, less the hosts that report
+      # it now. the instant read reaches 5 minutes back and the rule holds 5
+      # more, so a block is named 10 minutes after its last sample. a restart
+      # is the same host and block and stays quiet. it also covers a process
+      # whose pushes never reach a front (the push client refuses a registry it
+      # cannot send, as it did in front of the lb_alt labels), which the rules
+      # above cannot see. it cannot tell that from a host that is down or a
+      # block that was taken away on purpose, so it warns: silence it for a
+      # planned removal, which it names for a day.
+      - uid: service-metrics-missing
+        title: ServiceMetricsMissing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 86400, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                count by (env, service, block) (
+                group by (env, service, block, host) (last_over_time(urnetwork_build_info{instance!=""}[1d]))
+                unless on (env, service, block, host)
+                group by (env, service, block, host) (urnetwork_build_info{instance!=""}))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: 'Block {{ $labels.block }} of {{ $labels.service }} in {{ $labels.env }} has sent no metrics from {{ $values.A }} of its hosts for 10 minutes, though each reported within the last day. If the processes run, their alerts and dashboards are blind.'
+          description: 'Check that the processes run (their logs still arrive) and read their "[stats]push error" lines, which name the reason every 10 minutes while a push fails. StatsPushRefusedSources says whether the front refuses them. A host that is down or a block removed on purpose reads the same here.'
+        isPaused: false

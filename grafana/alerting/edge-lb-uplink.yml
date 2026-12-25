@@ -1,0 +1,184 @@
+# edge lb uplink rules (owner, 2026-12-14: "Add the page"): each public lb
+# interface of each edge must keep receiving, file provisioned into grafana
+# unified alerting (written to <runDir>/provisioning/alerting by main.go at
+# container start).
+#
+# from 2026-12-14 05:38:52 to 05:46:34Z the HE uplink of by-us-fmt-5-a, the
+# gateway edge router in front of edge-7, delivered nothing while its link
+# stayed up. both of edge-7's lb interfaces, eno2np1 and eno3np2, fell from
+# about 55k received packets a second to about 2: every client and provider
+# on their addresses dropped, about 9k providers and 30k clients redialed
+# the other edges (edge-4 ran 0.95-0.98 busy), and nothing paged. the router
+# ships no metrics, so the edge's own receive counters are the signal: a
+# received packet counts at the nic whether or not the host's lb or rules
+# take it, so a block restart, a rule flush or a reconnect wave does not
+# empty it; only an upstream that delivers nothing, or a dead link, does.
+#
+# the rules read node_network_receive_packets_total, which every host's
+# Fluent Bit (node_exporter_metrics) remote-writes every 15 seconds with
+# env/host/job=node and device, the kernel's interface name. the lb
+# interfaces are services.yml's, which the hosts' warp-runner lb blocks are
+# named for (lb-eno2np1 and so on; 2026-12-14): listed per host in both rules
+# below, and in edge_lb_uplink_alerts_test.go. a new lb interface or host, or
+# a renamed nic (eno3 became eno3np2 on ubuntu 24.04), needs an edit of both
+# lists; the telemetry rule warns about a listed interface that no longer
+# reports.
+#
+# crisp and fireside (eno1np0) are not watched: they are retiring as proxy
+# hosts (2026-12-15). their names move to edge-3 and edge-7 by weighted dns,
+# and their proxy blocks stop once their clients are gone, so their receive
+# rate falls to scan noise by design and their uplink no longer carries the
+# data path. edge_lb_uplink_alerts_test.go keeps them out of both lists.
+#
+# levels from Mimir, 2026-12-07 06:00Z to 12-14 06:40Z at 1-minute steps,
+# outside the outage: the lb interfaces ran 2.5k to 347k packets a second
+# (the lightest, edge-0's eno2np1 and eno3np2 and edge-1's eno3 and eno4,
+# about 7k at their medians and 2.5k at their quietest), and no 1-minute
+# rate fell below 0.10 of its own 1-hour median. that 0.10 was edge-0's
+# eno3np2 at 2026-12-13 05:39Z, for one minute, as every nic of edge-0, its
+# lan included, dipped and skipped samples for 75 seconds at the end of a
+# router trial (eno4np3 0.18, eno2np1 0.46); every other interface stayed
+# above 0.38 of its median, quiet hours included, since the median follows
+# the day. at 0.05 for 1 minute the rule fires only on edge-7's outage in
+# those 7 days. edge_lb_uplink_alerts_test.go replays these shapes.
+#
+# on 12-14 the page goes out between 05:40:36 and 05:41:36Z, depending on
+# where grafana's 1-minute evaluations fall: the ratio first falls under
+# 0.05 at 05:39:36Z, the rule is pending from its next evaluation, and fires
+# a minute later. this query read on Mimir afterwards gives 0.015 at
+# 05:39:37Z, 0 to 05:46:30Z and 0.06 at 05:46:52Z, on both interfaces. a
+# dark spell shorter than about 105 seconds cannot page, nor can one at
+# more than 5% of the median.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: edge-lb-uplink
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # each lb interface's 1-minute receive rate against the median of the
+      # last hour's 1-minute rates above 1,000 a second. only those minutes
+      # count, so a dark spell does not pull its own baseline down: the page
+      # holds for the first hour of an outage, and after it the interface's
+      # 6-hour mean, also above 1,000 a second, keeps it firing for about 5
+      # more hours. an interface that never carries 1,000 packets a second
+      # has no baseline and is not judged, so neither an idle nic nor one
+      # whose clients a dns move drained can page on scan noise. a host's
+      # missing counters are the telemetry rule's.
+      - uid: edge-lb-rx-collapse
+        title: EdgeLbReceiveCollapsed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 21600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-0",device=~"eno2np1|eno3np2|eno4np3"}[1m])
+                / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-0",device=~"eno2np1|eno3np2|eno4np3"}[1m]) > 1000)[1h:1m])
+                or rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-0",device=~"eno2np1|eno3np2|eno4np3"}[6h]) > 1000))
+                or (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-1",device=~"eno2np1|eno3|eno4"}[1m])
+                / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-1",device=~"eno2np1|eno3|eno4"}[1m]) > 1000)[1h:1m])
+                or rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-1",device=~"eno2np1|eno3|eno4"}[6h]) > 1000))
+                or (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-3",device=~"eno1np0|eno2np1"}[1m])
+                / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-3",device=~"eno1np0|eno2np1"}[1m]) > 1000)[1h:1m])
+                or rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-3",device=~"eno1np0|eno2np1"}[6h]) > 1000))
+                or (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-4",device=~"eno3np2|eno4np3"}[1m])
+                / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-4",device=~"eno3np2|eno4np3"}[1m]) > 1000)[1h:1m])
+                or rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-4",device=~"eno3np2|eno4np3"}[6h]) > 1000))
+                or (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device=~"eno2np1|eno3np2"}[1m])
+                / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device=~"eno2np1|eno3np2"}[1m]) > 1000)[1h:1m])
+                or rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device=~"eno2np1|eno3np2"}[6h]) > 1000))
+                or (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-8",device=~"eno2|eno3"}[1m])
+                / (quantile_over_time(0.5, (rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-8",device=~"eno2|eno3"}[1m]) > 1000)[1h:1m])
+                or rate(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-8",device=~"eno2|eno3"}[6h]) > 1000))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.05], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: {service: edge-uplink, severity: page}
+        annotations:
+          summary: '{{ $labels.host }} {{ $labels.device }}, a public lb interface, has received under 5% of its usual packets for over a minute ({{ $values.A }} of its 1-hour median, or of its 6-hour mean once dark for an hour): the ISP link in front of it delivers nothing, so clients and providers cannot reach this edge on its addresses and redial the other edges. A planned move of the interface gets a silence with an end and a reason.'
+          description: 'As on 2026-12-14 05:38:52-05:46:34Z, when both of edge-7''s lb interfaces fell from about 55k packets a second to 2 while their links stayed up. 1. On the router in front of the interface (services.yml routers; by-us-fmt-5-a for edge-7), check its HE uplink: link state and receive counters; its management VPN log (ping-restart, then TLS failures every minute, means nothing arrives from HE); its firewall drop log (Internet scans of the block log every minute, so silence means nothing arrives). Other routers'' HE uplinks still logging, and other edges'' lb interfaces still receiving, put the fault on that one HE link. 2. If the HE link stayed up and received nothing, the HE account holder opens a ticket with HE: our WAN address and MAC on the router, HE''s gateway on the block, the window in UTC, and a request for their port and VLAN logs (errors, STP or MAC moves, ARP/ND, maintenance). 3. Meanwhile the dark addresses'' clients load the other edges: watch their connect busy and Redis pool timeouts. A page that resolved by itself was a short outage: read the same logs for its window.'
+        isPaused: false
+
+      # the collapse rule judges only the interfaces that report, so a host
+      # whose Fluent Bit stops, or a nic renamed or removed, leaves its lb
+      # interfaces unwatched. each listed interface must have a counter:
+      # absent() holds 5 minutes after the last sample, and the rule warns
+      # after 10 more, past a reboot.
+      - uid: edge-lb-rx-telemetry-missing
+        title: EdgeLbReceiveTelemetryMissing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-0",device="eno2np1"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-0",device="eno3np2"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-0",device="eno4np3"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-1",device="eno2np1"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-1",device="eno3"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-1",device="eno4"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-3",device="eno1np0"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-3",device="eno2np1"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-4",device="eno3np2"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-4",device="eno4np3"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device="eno2np1"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-7",device="eno3np2"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-8",device="eno2"})
+                or absent(node_network_receive_packets_total{env="main",job="node",host="by-us-fmt-5-edge-8",device="eno3"})
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: edge-uplink, severity: warn}
+        annotations:
+          summary: '{{ $labels.host }} has shipped no receive counter for its lb interface {{ $labels.device }} for 15 minutes: its Fluent Bit or the host is down, or the nic was renamed or removed. EdgeLbReceiveCollapsed cannot see the interface until it reports again; a renamed or moved interface needs both lists in alerting/edge-lb-uplink.yml updated.'
+        isPaused: false
