@@ -1,0 +1,67 @@
+# The connect service's minimum version (server connect/
+# transport_key_exchange.go), file provisioned into grafana unified alerting
+# (written to <runDir>/provisioning/alerting by main.go at container start).
+#
+# The minimum version is set in the code, and the field keyExchangeMinVersion of
+# the Redis control {connect_move}control can move it later or turn it off.
+# Each connect process exports
+# urnetwork_connect_key_exchange_refusal_enabled: 1 while it has a minimum, 0
+# while it has none.
+#
+# ConnectMinimumVersionOff warns when a connect process has run without a
+# minimum for 30 minutes: it reports 0, or it reports nothing while its other
+# metrics arrive. The field is off or misspelled, or the process runs a build
+# that does not know the metric. The connect dashboard's key exchange row shows
+# the processes with a minimum beside all that report.
+#
+# The rule compares counts of processes rather than the count of what the
+# minimum applies to, which is rightly zero for days. It is quiet on missing
+# data: no connect process at all is another rule's to report.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: connect-minimum-version
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: connect-minimum-version-off
+        title: ConnectMinimumVersionOff
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'count by (env) (process_start_time_seconds{job="connect",instance!=""}) - (sum by (env) (urnetwork_connect_key_exchange_refusal_enabled{job="connect",instance!=""}) or (0 * count by (env) (process_start_time_seconds{job="connect",instance!=""})))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: connect, severity: warn}
+        annotations:
+          summary: "{{ $labels.env }}: {{ $values.A }} connect processes have run without a minimum version for 30 minutes. Check the field keyExchangeMinVersion of the Redis control: delete it, or set a release, unless it is off on purpose."
+        isPaused: false
