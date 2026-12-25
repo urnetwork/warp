@@ -109,6 +109,35 @@ func checkTestMissing(t *testing.T, path string) {
 	}
 }
 
+// Fails unless `update` ends exactly these versions, each with the line that a
+// release waits for: complete, or failed with a reason that has these words.
+func checkTestResults(t *testing.T, update func() error, versionReasons map[string]string) {
+	t.Helper()
+	var log bytes.Buffer
+	Err.SetOutput(&log)
+	defer Err.SetOutput(os.Stderr)
+	if err := update(); err != nil {
+		t.Fatal(err)
+	}
+	resultCount := 0
+	for _, line := range strings.Split(log.String(), "\n") {
+		_, result, found := strings.Cut(line, ": Config version ")
+		if !found {
+			continue
+		}
+		resultCount += 1
+		version, _, _ := strings.Cut(result, " ")
+		reason, ok := versionReasons[version]
+		if !ok || reason == "" && result != version+" is complete." ||
+			reason != "" && (!strings.HasPrefix(result, version+" failed: ") || !strings.Contains(result, reason)) {
+			t.Errorf("result %q, want reason %q", result, reason)
+		}
+	}
+	if resultCount != len(versionReasons) {
+		t.Errorf("%d results for %d versions:\n%s", resultCount, len(versionReasons), &log)
+	}
+}
+
 func startTestProcess(t *testing.T, args ...string) (*exec.Cmd, *bufio.Reader) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], args...)
@@ -227,9 +256,7 @@ func TestUpdateConfigLeavesPublishedVersion(t *testing.T) {
 	published := map[string]testFile{"a.yml": {"host\n", 0644}}
 	writeTestTree(t, filepath.Join(destDir, "1.0.0"), published)
 
-	if err := updateConfig(sourceDir, destDir, ""); err != nil {
-		t.Fatal(err)
-	}
+	checkTestResults(t, func() error { return updateConfig(sourceDir, destDir, "") }, map[string]string{"1.0.0": ""})
 	checkTestTree(t, filepath.Join(destDir, "1.0.0"), published)
 	checkTestMissing(t, filepath.Join(destDir, "1.0.0.tmp"))
 }
@@ -377,13 +404,44 @@ func TestUpdateConfigRemovesVersionThatFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := updateConfig(sourceDir, destDir, ""); err != nil {
-		t.Fatal(err)
-	}
+	checkTestResults(t, func() error { return updateConfig(sourceDir, destDir, "") }, map[string]string{
+		"1.0.0": "",
+		"2.0.0": "is a directory",
+		"3.0.0": "",
+	})
 	checkTestTree(t, filepath.Join(destDir, "1.0.0"), files)
 	checkTestTree(t, filepath.Join(destDir, "3.0.0"), files)
 	checkTestMissing(t, filepath.Join(destDir, "2.0.0"))
 	checkTestMissing(t, filepath.Join(destDir, "2.0.0.tmp"))
+}
+
+// Only what has to be copied counts, and a version that doesn't fit is not
+// started. It goes in once there is space.
+func TestUpdateConfigSaysHowMuchSpaceIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	sourceDir, destDir := filepath.Join(dir, "source"), filepath.Join(dir, "dest")
+	previousFiles := map[string]testFile{"model": {strings.Repeat("m", 1000), 0644}, "a.yml": {"a1\n", 0644}}
+	files := map[string]testFile{"model": previousFiles["model"], "a.yml": {"a2\n", 0644}, "b.yml": {"1234567", 0644}}
+	writeTestTree(t, filepath.Join(destDir, "1.0.0"), previousFiles)
+	writeTestTree(t, filepath.Join(sourceDir, "2.0.0"), files)
+	availableByteCount := int64(6)
+	defer func(previous func(string) (int64, error)) { freeByteCount = previous }(freeByteCount)
+	freeByteCount = func(dir string) (int64, error) {
+		if dir != filepath.Join(destDir, "2.0.0.tmp") {
+			t.Errorf("free space of %s", dir)
+		}
+		return availableByteCount, nil
+	}
+
+	update := func() error { return updateConfig(sourceDir, destDir, "") }
+	checkTestResults(t, update, map[string]string{"2.0.0": "4 bytes of disk space are missing"})
+	checkTestMissing(t, filepath.Join(destDir, "2.0.0"))
+	checkTestMissing(t, filepath.Join(destDir, "2.0.0.tmp"))
+	checkTestTree(t, filepath.Join(destDir, "1.0.0"), previousFiles)
+
+	availableByteCount = 10
+	checkTestResults(t, update, map[string]string{"2.0.0": ""})
+	checkTestTree(t, filepath.Join(destDir, "2.0.0"), files)
 }
 
 // Two sources with the same file fail, and never write through a link into the

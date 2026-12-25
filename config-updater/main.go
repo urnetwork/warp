@@ -58,6 +58,13 @@ Removing a version is safe: a file stays until its last version goes.
 
 A run that was killed leaves its `<version>.tmp`, which can hold several GB. The
 next run removes it, whatever version that run is for.
+
+Each run ends each of its versions with exactly one of these lines in its log. A
+release waits for them, so their words must stay (all/deploy-rollout.zsh in the
+build repository):
+
+	Config version <version> is complete.
+	Config version <version> failed: <reason>
 */
 func main() {
 	usage := `Warp control. Fluid iteration and zero downtime continuous release.
@@ -113,37 +120,49 @@ func updateConfig(sourceDir string, destDir string, sharedDir string) error {
 			sourceRootPaths = append(sourceRootPaths, sharedDir)
 		}
 
-		targetRootPath := filepath.Join(destDir, version.String())
-		if _, err := os.Stat(targetRootPath); !errors.Is(err, os.ErrNotExist) {
-			Err.Printf("Target path already exists. Will not copy. (%s)\n", targetRootPath)
-			continue
+		if err := installVersion(sourceRootPaths, destDir, version); err != nil {
+			Err.Printf("Config version %s failed: %s\n", version, err)
+		} else {
+			Err.Printf("Config version %s is complete.\n", version)
 		}
-		targetTempRootPath := targetRootPath + stagingSuffix
-		if _, err := os.Stat(targetTempRootPath); !errors.Is(err, os.ErrNotExist) {
-			Err.Printf("Removing existing partial directory. (%s)\n", targetTempRootPath)
-			if err := os.RemoveAll(targetTempRootPath); err != nil {
-				Err.Printf("Error removing partial directory. Version %s will not be deployed. (%s)\n", version.String(), err)
-				continue
-			}
-		}
+	}
+	return nil
+}
 
-		previousRootPath := newestConfigPath(destDir)
-		Err.Printf("Copy %s -> %s (previous version %q)\n", strings.Join(sourceRootPaths, ", "), targetTempRootPath, previousRootPath)
-		configCopy, err := copyConfig(sourceRootPaths, previousRootPath, targetTempRootPath)
-		if err != nil {
-			Err.Printf("Error during copy. Version %s will not be deployed. (%s)\n", version.String(), err)
-			// a later version has another name and would leave this one on what may be a full disk
-			if err := os.RemoveAll(targetTempRootPath); err != nil {
-				Err.Printf("Error removing partial directory. (%s)\n", err)
-			}
-			continue
+// Puts one version into `destDir`, unless it is there. After an error it is not
+// there, and the next run can try again.
+func installVersion(sourceRootPaths []string, destDir string, version *semver.Version) error {
+	targetRootPath := filepath.Join(destDir, version.String())
+	if info, err := os.Stat(targetRootPath); err == nil && info.IsDir() {
+		Err.Printf("Target path already exists. Will not copy. (%s)\n", targetRootPath)
+		return nil
+	} else if err == nil {
+		return fmt.Errorf("%s is not a directory", targetRootPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	targetTempRootPath := targetRootPath + stagingSuffix
+	if _, err := os.Stat(targetTempRootPath); !errors.Is(err, os.ErrNotExist) {
+		Err.Printf("Removing existing partial directory. (%s)\n", targetTempRootPath)
+		if err := os.RemoveAll(targetTempRootPath); err != nil {
+			return fmt.Errorf("remove partial directory: %w", err)
 		}
+	}
+
+	previousRootPath := newestConfigPath(destDir)
+	Err.Printf("Copy %s -> %s (previous version %q)\n", strings.Join(sourceRootPaths, ", "), targetTempRootPath, previousRootPath)
+	configCopy, err := copyConfig(sourceRootPaths, previousRootPath, targetTempRootPath)
+	if err == nil {
 		Err.Printf("%s\n", configCopy)
 		Err.Printf("Move %s -> %s\n", targetTempRootPath, targetRootPath)
 		err = os.Rename(targetTempRootPath, targetRootPath)
-		if err != nil {
-			Err.Printf("Error during move. Version %s will not be deployed. (%s)\n", version.String(), err)
+	}
+	if err != nil {
+		// several GB may be in it
+		if err := os.RemoveAll(targetTempRootPath); err != nil {
+			Err.Printf("Error removing partial directory. (%s)\n", err)
 		}
+		return err
 	}
 	return nil
 }
@@ -263,12 +282,33 @@ func (self *configCopy) String() string {
 	return summary
 }
 
+// One file of a version that is being built.
+type configFile struct {
+	sourcePath string
+	targetPath string
+	// the same file in the previous version, or empty where there is none
+	previousPath string
+	byteCount    int64
+}
+
+// The bytes that are free on the disk of `dir`. Tests replace it.
+var freeByteCount = func(dir string) (int64, error) {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(dir, &stat); err != nil {
+		return 0, err
+	}
+	return int64(stat.Bavail) * int64(stat.Bsize), nil
+}
+
 // Builds `targetRootPath` from the trees at `sourceRootPaths`. A file that is
 // the same at its path in `previousRootPath` becomes a hard link to that one.
 // Where a link is not possible, such as on another filesystem, it is copied. An
-// empty `previousRootPath` is none. No two sources may have the same file.
+// empty `previousRootPath` is none. No two sources may have the same file. It
+// copies nothing when the disk has no space for all of it, since a full disk
+// would hit every service on the host.
 func copyConfig(sourceRootPaths []string, previousRootPath string, targetRootPath string) (*configCopy, error) {
-	configCopy := &configCopy{}
+	files := []*configFile{}
+	neededByteCount := int64(0)
 	for _, sourceRootPath := range sourceRootPaths {
 		err := filepath.Walk(sourceRootPath, func(path string, info fs.FileInfo, err error) error {
 			if err != nil {
@@ -283,30 +323,53 @@ func copyConfig(sourceRootPaths []string, previousRootPath string, targetRootPat
 				return os.MkdirAll(targetPath, info.Mode())
 			}
 
+			file := &configFile{sourcePath: path, targetPath: targetPath, byteCount: info.Size()}
 			if previousRootPath != "" {
 				previousPath := filepath.Join(previousRootPath, relPath)
 				if isSameFile(path, previousPath) {
-					err := os.Link(previousPath, targetPath)
-					if err == nil {
-						configCopy.linkCount += 1
-						configCopy.linkByteCount += info.Size()
-						return nil
-					}
-					configCopy.linkErr = err
+					file.previousPath = previousPath
 				}
 			}
-
-			byteCount, err := copyFile(path, targetPath)
-			if err != nil {
-				return err
+			if file.previousPath == "" {
+				neededByteCount += file.byteCount
 			}
-			configCopy.copyCount += 1
-			configCopy.copyByteCount += byteCount
+			files = append(files, file)
 			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	if availableByteCount, err := freeByteCount(targetRootPath); err != nil {
+		Err.Printf("Cannot read the free space. (%s)\n", err)
+	} else if availableByteCount < neededByteCount {
+		return nil, fmt.Errorf(
+			"%d bytes of disk space are missing for %s: %d are needed and %d are free",
+			neededByteCount-availableByteCount,
+			targetRootPath,
+			neededByteCount,
+			availableByteCount,
+		)
+	}
+
+	configCopy := &configCopy{}
+	for _, file := range files {
+		if file.previousPath != "" {
+			err := os.Link(file.previousPath, file.targetPath)
+			if err == nil {
+				configCopy.linkCount += 1
+				configCopy.linkByteCount += file.byteCount
+				continue
+			}
+			configCopy.linkErr = err
+		}
+		byteCount, err := copyFile(file.sourcePath, file.targetPath)
+		if err != nil {
+			return nil, err
+		}
+		configCopy.copyCount += 1
+		configCopy.copyByteCount += byteCount
 	}
 	return configCopy, nil
 }
