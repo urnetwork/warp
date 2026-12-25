@@ -6,9 +6,10 @@
 # every lb interface (W7, owner decision 121), the lb's stream servers sending PROXY v1, and the routers' rules
 # follow the stream ports (TLS-M5-04 owns the render).
 #
-# Secrets: Redis ({tes_}, {vhk}), its own internal gate bearer for the quota surface (internal-gate-tlsedge.yml),
+# Secrets: Redis ({tes_}, {tcr_}, {vhk}), its own internal gate bearer for the quota surface (internal-gate-tlsedge.yml),
 # the edge bearer its K platform clients are minted on (internal-gate-edge.yml, QD-812), its push-only metrics
-# credential (QD-249), and the restricted Postgres role it reads the label map and kill rows under and writes its
+# credential (QD-249), its public charge grant verifier keys (oauth-jwks-chg.json, QD-1501), and the restricted
+# Postgres role it reads the label map and kill rows under and writes its
 # connection records with (QD-029, plan-TLS-edge-data-source), a vault file of its own, pg-tlsedge.yml, never the
 # platform's pg.yml: server's pool reads pg-<service>.yml first (QD-992), and db.yml gives it a pool of 2 (§19.7).
 #
@@ -37,6 +38,7 @@ version:
                 - grafana-push-tlsedge.yml
                 - internal-gate-edge.yml
                 - internal-gate-tlsedge.yml
+                - oauth-jwks-chg.json
                 - pg-tlsedge.yml
                 - redis.yml
             log_uri: true

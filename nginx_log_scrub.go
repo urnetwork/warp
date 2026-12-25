@@ -64,7 +64,7 @@ type NginxLogScrubberSettings struct {
 	// Bytes. An entry with no newline is flushed at this size, so a writer that
 	// never sends one cannot grow the buffer without bound. nginx caps an error
 	// entry at 2048 bytes (NGX_MAX_ERROR_STR) and a request line at
-	// large_client_header_buffers (8k in warpctl NginxConfig), so every real
+	// large_client_header_buffers (16k in warpctl NginxConfig), so every real
 	// entry is far below this and is matched whole.
 	MaxEntrySize int
 	// How many times percent-encoding is decoded, identifiers matched after

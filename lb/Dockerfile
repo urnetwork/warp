@@ -23,7 +23,8 @@ RUN apt-get update \
         libpcre2-dev \
         libssl-dev \
         zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && dpkg --compare-versions "$(dpkg-query --showformat='${Version}' --show libssl-dev)" ge 3.5
 
 # The amd64 stages run under emulation on an arm64 build machine, where Ubuntu
 # 26.04's GNU tar cannot extract ("Cannot mkdir: Function not implemented").
@@ -115,7 +116,9 @@ COPY --from=nginx-build /src/nginx/LICENSE /usr/share/doc/nginx/copyright
 # Fail the image build if the copied binary or its runtime linkage is broken,
 # and retain the exact build/module list in the build log for provenance.
 RUN ldd /usr/sbin/nginx \
-    && nginx -V
+    && nginx -V \
+    && openssl version \
+    && openssl version | awk '{ split($2, v, "."); exit !(3 < v[1] || (v[1] == 3 && 5 <= v[2])) }'
 
 # The generated config offers X25519MLKEM768 first. Fail the image build, not
 # the lb at start, if this nginx and its OpenSSL cannot load that group.

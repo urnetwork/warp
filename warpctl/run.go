@@ -218,8 +218,8 @@ func containerIsolationArgs(service string, capNetAdmin bool, containerUser stri
 // Resolves regular vault files into read-only mounts while independently
 // rejecting traversal and duplicate inputs from stale hand-written units. Each
 // file comes from the scoped vault home when it is there, else from the vault
-// home (resolveScopedSecretFile).
-func scopedSecretMountArgs(scopedVaultHome string, vaultHome string, env string, secretFiles []string) ([]string, error) {
+// home (resolveScopedSecretFile). An optional file is skipped only if absent.
+func scopedSecretMountArgs(scopedVaultHome string, vaultHome string, env string, secretFiles []string, optionalSecretFiles ...string) ([]string, error) {
 	args := []string{}
 	seenSecretFiles := map[string]bool{}
 	for _, secretFile := range secretFiles {
@@ -232,6 +232,9 @@ func scopedSecretMountArgs(scopedVaultHome string, vaultHome string, env string,
 		seenSecretFiles[secretFile] = true
 
 		secretPath, err := resolveScopedSecretFile(scopedVaultHome, vaultHome, env, secretFile)
+		if errors.Is(err, os.ErrNotExist) && slices.Contains(optionalSecretFiles, secretFile) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -277,8 +280,9 @@ func resolveScopedSecretFile(scopedVaultHome string, vaultHome string, env strin
 // The scoped secret mounts of a service's block. A dns signer's resolve from the
 // signer-only home, outside the vault tree, and every other service's from the scoped
 // vault home and the vault home (sidecar DESIGN §12.6's keys, owner decision 809), so
-// the current ZSK reaches no whole-vault mount. A ZSK file named by any service but a signer is refused, the
-// loader's rule again for a unit written by hand or left from an older config.
+// the current ZSK reaches no whole-vault mount. A ZSK file named by any service but a
+// signer is refused, the loader's rule again for a unit written by hand or left from an
+// older config. The tlsedge may start before its public charge keys are there.
 func serviceSecretMountArgs(warpSettings *WarpSettings, env string, service string, secretFiles []string) ([]string, error) {
 	for _, secretFile := range secretFiles {
 		if !services.MayMountSecretFile(service, secretFile) {
@@ -288,7 +292,11 @@ func serviceSecretMountArgs(warpSettings *WarpSettings, env string, service stri
 	if services.IsDnsSignerService(service) {
 		return scopedSecretMountArgs("", warpSettings.RequireSignerVaultHome(), env, secretFiles)
 	}
-	return scopedSecretMountArgs(warpSettings.RequireScopedVaultHome(), warpSettings.RequireVaultHome(), env, secretFiles)
+	optionalSecretFiles := []string{}
+	if service == "tlsedge" {
+		optionalSecretFiles = append(optionalSecretFiles, oauthChargePublicJwksFileName)
+	}
+	return scopedSecretMountArgs(warpSettings.RequireScopedVaultHome(), warpSettings.RequireVaultHome(), env, secretFiles, optionalSecretFiles...)
 }
 
 // The run mount of a service's block (sidecar DESIGN §19.5's W12): the host's run

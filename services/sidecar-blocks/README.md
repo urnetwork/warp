@@ -13,13 +13,13 @@ which runs the same merge on the real file.
 | `api.yml` | api's first-cluster credentials, W8's path-only access log, the key origin among its `cors_origins`, `monitor.yml` for §21.8's notice pager, `internal_routes` keeping `/internal/gate/` to the site's ranges (W8), and gkm's url, `UR_GKM_URL`, for the report intake's seal key | M2, M4, M5 |
 | `taskworker.yml` | taskworker's every-cluster credentials, the push sender's APNs and FCM keys, `wake-vendors.yml`, the mail breakers' Postmaster Tools and SNDS credentials, `abuse-postmaster-tools.yml` and `abuse-snds.yml`, and `monitor.yml` for §21.8's notice pager | M2, M5, M8, M9 |
 | `mmm.yml` | W10's `recurd.dev` and `www.recurd.dev`, which mmm forwards to https://ur.io/app, and the key origin `sidecar.ur.io`, as mmm's names; `recurd.dev` in `domains`; `sidecar.ur.io` in the dns block's `unproxied` and in `no_frame_options` | M4 |
-| `sockets.yml` | the sockets service, `sockets.bringyour.com`, with W2's per-address zones for registration and Find | M5 |
+| `sockets.yml` | the sockets service, `sockets.bringyour.com`, with W2's per-address zones for registration, Find and the listeners list, `POST /socket/listeners` | M5 |
 | `dns.yml` | the dns API, `dns.bringyour.com`, holding Postgres and Redis, the DNSKEY windows, a read-only core API projection credential, vault's `services.yml`, and `internal_routes` keeping `/dns/internal/` to the site's ranges and the off-site monitor (W8) | M5 |
 | `dnssigner.yml` | each edge host's dns signer, `dnssigner-<host>`, unexposed and pinned to its host, one g1 block, W12's run mount for its socket, and the current ZSK, resolved from the signer-only home (owner decision 809) | M5 |
 | `connect-dnsedge.yml` | what connect's blocks need for `dnsedge`, the zone's edge role inside them (owner decision 808): W12's run mount for the host's signer, the data volume for each block's snapshot, and the dns API's feed url, `UR_DNS_URL` | M5 |
 | `tlsedge.yml` | tlsedge on every lb host, its four stream ports, and 8443, 8883 and 5671 unsplit on every interface (W7) | M5 |
 | `mxedge-platform.yml` | mxedge's platform listener on `rpt.bringyour.com`'s two hosts, TCP 25 on their two interfaces (W4), the platform-mail key, and its own gate bearer for role mail's notices and the report intake's seal keys, `internal-gate-mxedge-platform.yml` | M5 |
-| `alt.yml` | gkm's url, `UR_GKM_URL`, in alt's environment, as in api's, since alt runs api's installs; nothing else of alt's block, and only in an env that runs alt | M5 |
+| `alt.yml` | Optional `UR_GKM_URL` overlay for an existing block that runs the retired `cli/alt` binary | M5 |
 | `mxedge.yml` | mxedge's router on every lb host, and TCP 25 on every other interface (W4) | M7 |
 | `smtpedge.yml` | smtpedge on the two sending hosts, unexposed, one g1 block, with `cap_net_admin` for its SO_MARK | M9 |
 | `compute.yml` | DESIGN-COMPUTE §14.2's broker and orchestrator, `compute.bringyour.com`, a websocket service for the tunnel, holding Postgres and Redis, the first metadata cluster read-only, the `{cmpa}` instance's credentials and the compute areas' own files | M12 |
@@ -46,11 +46,15 @@ argument:
   registration;
 - `UR_DNS_URL: "https://dns.${WARP_DOMAIN}"`, the dns API block's internal feed, for connect, whose blocks run
   `dnsedge` (server's `connect/dnsedge.go` reads it as `sidecarhost.DnsUrlEnvName`), from `connect-dnsedge.yml`;
-- `UR_GKM_URL: "https://gkm.${WARP_DOMAIN}"`, gkm's drop-key route, for api, whose report key source reads each
-  network's seal key there for the platform listener (server's `controller.SmtpReportKeySource`, read by api's
-  projection install as `sidecarhost.GkmUrlEnvName`), and for alt, which runs the same installs
-  (`controller.InstallApiRoutes`), from `api.yml` and `alt.yml`. alt's front refuses `/internal/gate/`, the source's
-  one route, so alt reads gkm for nothing; the url keeps its install api's own, which says nothing of a missing url.
+- `UR_GKM_URL: "https://gkm.${WARP_DOMAIN}"` from `api.yml` gives the stock `api` block GKM's drop-key route.
+  The API projection reads `sidecarhost.GkmUrlEnvName` so the report key source can obtain each network's
+  seal key for the platform listener.
+
+The checked-in release publishes Server's `cli/api` image for Warp's `api` block. Its main installs the route
+parts through `controller.InstallApiRoutes`. Server's `cli/all` composes those parts directly in
+`operatorInstallParts`. A deployment of `cli/all` requires an operator-supplied image and service block.
+If that image's entrypoint is confirmed to run `cli/all`, add the same `UR_GKM_URL` to its existing service
+block alongside its environment variables and keep its existing ports.
 
 `${WARP_DOMAIN}` is the primary domain warp hands every block as `WARP_DOMAIN`, and `warpctl service create-units`
 writes it out when it renders a block's unit, so no fragment holds a production name and each env's blocks call its
@@ -147,9 +151,10 @@ Every new block follows §19.4 and D-OPS-1:
 
 ## Applying them
 
-Before a fragment is applied, every file its `secret_files` names must be in the vault, since warp refuses to
-start a block whose scoped secret is missing, and the edges playbook must have run, which makes each such file
-65532:65532 mode 0400 (xops/main/ansible/playbook-edges.yml), or the block cannot read it. The file clusters'
+Put every required `secret_files` entry in the vault before applying a fragment. tlsedge can start before
+`oauth-jwks-chg.json` is provisioned and refuses charge binds until it loads a key set. Deploy tlsedge after provisioning
+the file so warp mounts it. Run the edges playbook to set 65532:65532 ownership and 0400 mode for these files
+(xops/main/ansible/playbook-edges.yml). The file clusters'
 users are made from the same `file-clusters-<service>.yml` files (xops/main/ansible/FILE-CLUSTERS.md).
 
 `evs.yml` and `gkm.yml` name `internal-gate-evs.yml` and `internal-gate-gkm.yml`, each block's own internal gate
@@ -202,7 +207,7 @@ sidecarctl services apply-fragment <env> warp/services/sidecar-blocks/evs.yml wa
     warp/services/sidecar-blocks/api.yml warp/services/sidecar-blocks/taskworker.yml --out=<new services.yml>
 ```
 
-M5's fragments go in the same way, `mxedge-platform.yml` before M7's `mxedge.yml`, since the router's lb-wide TCP 25
+M5's stock fragments go in the same way, `mxedge-platform.yml` before M7's `mxedge.yml`, since the router's lb-wide TCP 25
 leaves only the interfaces that already name the platform listener to it. Before applying them:
 
 - **The dns signers and connect.** Fill in `dnssigner.yml` with one block for each edge host whose connect blocks
@@ -219,10 +224,19 @@ leaves only the interfaces that already name the platform listener to it. Before
   MinIO user on the first metadata cluster, reading rev/ alone, which xops/main/ansible/FILE-CLUSTERS.md's playbook
   makes); dns: `internal-gate-dns.yml` for signed projection reads, `internal-verify.yml` with the edge class's and monitors' bearer digests, and
   `dns-key-windows-ur.network.json` from the first key ceremony; tlsedge and the router:
-  `internal-gate-tlsedge.yml`, `internal-gate-mxedge.yml` and `internal-gate-edge.yml` (QD-812); the platform
+  `internal-gate-tlsedge.yml`, `internal-gate-mxedge.yml` and `internal-gate-edge.yml` (QD-812), and tlsedge's
+  public charge grant verifier keys in `oauth-jwks-chg.json` (QD-1501); the platform
   listener: `platform-mail.pem`, `platform-mail.key` and its own `internal-gate-mxedge-platform.yml` (QD-1121),
   with its digest in api's verify file; each service's `grafana-push-<service>.yml`; and the restricted roles,
   `pg-tlsedge.yml` and `pg-mxedge.yml`.
+- **TLS charge grant keys.** Run `warpctl oauth keygen <env> --set=chg`. Deploy api with the pending private signer
+  and tlsedge with its public `oauth-jwks-chg.json`, then run `warpctl oauth promote <env> --set=chg`. Deploy api
+  again to activate the new signer. Keep the retiring key in api's `auth.yml` and its public key in the JWKS
+  for 30 days after promoting its successor. tlsedge reads the file at startup and checks for updates every
+  ten minutes. Charge binds require a loaded key set.
+- **TLS connection records.** Once the MG5 migration has added the charge columns, apply the `GRANT INSERT` on
+  `tls_connection_record` from `server/db/roles/tlsedge.sql` before rolling out the new tlsedge binary. For an existing
+  role, run the `GRANT` statement by itself.
 - **The gate bearers.** Each class's bearer file, `internal-gate-<class>.yml`, and api's verify file,
   `internal-gate-verify.yml` (server/internal_gate.go's `InternalGateVerifyFileName`, not the dns API's
   `internal-verify.yml`), are drawn together by `sidecarctl internal bearer-keygen --class=<class> --out=<file>
@@ -234,11 +248,10 @@ leaves only the interfaces that already name the platform listener to it. Before
 - **The edges' own Finds.** W2 exempts the edges' Finds from sockets' per-address zones through each lb
   interface's `rate_limit.exclude_subnets`, which name production ranges no fragment holds: each interface's list
   must cover the addresses the edge blocks reach sockets from.
-- **gkm's url.** `api.yml` gives api `UR_GKM_URL` from M5; applied again over a file that holds its earlier parts,
-  it adds only what the file lacks, the variable among them. Apply `alt.yml` with them only in an env whose
-  services.yml runs alt (the proxy hosts' block): its change must read `services.alt.env_vars`, or
-  `services.alt.env_vars.UR_GKM_URL` where alt's block already sets variables. One that reads `services.alt` alone
-  means the env runs no alt, and that output is not moved into the vault: run the command again without `alt.yml`.
+- **GKM's URL.** Reapply `api.yml` to add `UR_GKM_URL` to an existing API block. Apply the optional `alt.yml`
+  overlay only when the target environment already has a block running the retired `cli/alt` binary.
+  A merge into that block reports `services.alt.env_vars`, or `services.alt.env_vars.UR_GKM_URL` when the block
+  already sets variables. If the merge reports `services.alt`, rerun without the overlay.
 
 It reads `<vault>/<env>/services.yml` from the vault warpctl uses, prints what each fragment adds and the ports
 the new version assigns, and writes the merged file to `--out`, which must not exist. The owner reviews it and
@@ -246,7 +259,7 @@ moves it into the vault.
 
 A service joins `staged_services` or `single_pass_services` in build/all/deploy-rollout.zsh with its fragment and
 its image (plan-OPS-small-readings #12), on the `sidecar` branches. `warpctl deploy` stops on a service with no
-blocks, so each fragment in this directory must be applied to the vault before those branches merge to `main`, or
+blocks, so the stock fragments must be applied to the vault before those branches merge to `main`, or
 the first release from `main` stops at that service. That step is the owner's, and each gate reports it open.
 
 ## smtpedge.yml, at M9

@@ -33,25 +33,32 @@ package main
 // and cannot drift from it.
 //
 // §7.8 keeps the server's oauth keys in disjoint sets, named by a kid prefix:
-// mcp (today's keys, no prefix), adm-, svc- and id-. `--set` names the set a
+// mcp (today's keys, no prefix), adm-, svc-, id- and chg-. `--set` names the set a
 // keygen makes a key for and a promote lists; each set has at most one pending
 // key, and the sets rotate independently. A prefixed set's public keys and the
 // issuer go to <vault_home>/<env>/oauth-jwks-<set>.json at keygen and promote,
-// so the blocks that only verify that set's tokens (evs and gkm for svc, §19.4)
+// so the blocks that only verify that set's tokens (including tlsedge for chg)
 // mount it and never a private key; deploy them before promoting, as for the
 // signers.
+//
+// Owner decision 821 (§7.8, D-TEAM-43): each kid names a pair, an RSA-3072 key
+// and an ML-DSA-65 key, and a token's alg is PS256+ML-DSA-65, both signatures
+// required. A key file holds the pair as two pkcs8 PRIVATE KEY pem blocks, the
+// RSA key first. The kid is the set's prefix and the pair's thumbprint
+// (oauthSignerKid). Nothing has shipped, so no ES256 key is read: an env makes
+// its keys again.
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"bytes"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -63,7 +70,21 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const oauthSignerAlg = "ES256"
+const oauthSignerAlg = "PS256+ML-DSA-65"
+
+// The RSA half of a pair (§7.8).
+const oauthSignerRsaBits = 3072
+
+// The ML-DSA half of a pair, as its jwk names it.
+const oauthSignerMldsaAlg = "ML-DSA-65"
+
+// A signer key file's pair.
+type oauthSignerKeyPair struct {
+	rsa   *rsa.PrivateKey
+	mldsa *mldsa.PrivateKey
+}
+
+const oauthChargePublicJwksFileName = "oauth-jwks-chg.json"
 
 // the `oauth` section of the env vault auth.yml, mirrored by server/oauth
 type oauthAuthYml struct {
@@ -91,20 +112,23 @@ const (
 	oauthSignerKeySetAdmin   oauthSignerKeySet = "adm"
 	oauthSignerKeySetService oauthSignerKeySet = "svc"
 	oauthSignerKeySetId      oauthSignerKeySet = "id"
+	oauthSignerKeySetCharge  oauthSignerKeySet = "chg"
 )
 
 // The sets with a kid prefix.
-var prefixedOauthSignerKeySets = []oauthSignerKeySet{oauthSignerKeySetAdmin, oauthSignerKeySetService, oauthSignerKeySetId}
+var prefixedOauthSignerKeySets = []oauthSignerKeySet{
+	oauthSignerKeySetAdmin, oauthSignerKeySetService, oauthSignerKeySetId, oauthSignerKeySetCharge,
+}
 
 // The set --set names, mcp when it names none.
 func parseOauthSignerKeySet(set string) (oauthSignerKeySet, error) {
 	switch oauthSignerKeySet(set) {
 	case "", oauthSignerKeySetMcp:
 		return oauthSignerKeySetMcp, nil
-	case oauthSignerKeySetAdmin, oauthSignerKeySetService, oauthSignerKeySetId:
+	case oauthSignerKeySetAdmin, oauthSignerKeySetService, oauthSignerKeySetId, oauthSignerKeySetCharge:
 		return oauthSignerKeySet(set), nil
 	default:
-		return "", fmt.Errorf("--set=%s is no oauth signer key set; one of mcp, adm, svc, id", set)
+		return "", fmt.Errorf("--set=%s is no oauth signer key set; one of mcp, adm, svc, id, chg", set)
 	}
 }
 
@@ -132,6 +156,15 @@ func oauthPublicJwksPath(vaultHome string, env string, set oauthSignerKeySet) st
 	return filepath.Join(vaultHome, env, fmt.Sprintf("oauth-jwks-%s.json", set))
 }
 
+// An operator can remove a previous key once every credential it signed has expired.
+func oauthRetiringKeyGuidance(set oauthSignerKeySet) string {
+	if set == oauthSignerKeySetCharge {
+		return "TLS charge grants live for 30 days. Keep the retiring key in auth.yml and " + oauthChargePublicJwksFileName +
+			" for 30 days after its successor is promoted."
+	}
+	return "Once every token signed by the previous key has expired (access tokens live an hour), remove that key's block from auth.yml."
+}
+
 func oauthKeygen(opts docopt.Opts) {
 	warpState := getWarpState()
 	env, _ := opts.String("<env>")
@@ -149,22 +182,29 @@ func oauthKeygen(opts docopt.Opts) {
 
 	Out.Printf("Wrote %s\n", keyPath)
 	Out.Printf("\n")
-	Out.Printf("**important**: every host must have this key **before** any host signs\n")
-	Out.Printf("with it. A host that is told to sign with a key it does not have cannot\n")
-	Out.Printf("serve, and a host missing a key another host signs with cannot verify\n")
-	Out.Printf("those tokens.\n")
+	if set == oauthSignerKeySetCharge {
+		Out.Printf("Before promotion, api needs the pending private signer and tlsedge needs its public JWKS.\n")
+	} else {
+		Out.Printf("**important**: every host must have this key **before** any host signs\n")
+		Out.Printf("with it. A host that is told to sign with a key it does not have cannot\n")
+		Out.Printf("serve, and a host missing a key another host signs with cannot verify\n")
+		Out.Printf("those tokens.\n")
+	}
 	Out.Printf("\n")
 	if set != oauthSignerKeySetMcp {
 		Out.Printf("Wrote %s with the pending key, for the blocks that verify %s tokens.\n", oauthPublicJwksPath(vaultHome, env, set), set)
 		Out.Printf("\n")
 	}
 	Out.Printf("Rollout:\n")
-	Out.Printf("  1. deploy (xops edges) so every host has the pending key\n")
+	if set == oauthSignerKeySetCharge {
+		Out.Printf("  1. deploy api with the pending signer and tlsedge with the public %s\n", oauthChargePublicJwksFileName)
+	} else {
+		Out.Printf("  1. deploy (xops edges) so every host has the pending key\n")
+	}
 	Out.Printf("  2. run `warpctl oauth promote %s --set=%s`, which moves the key into all/oauth\n", env, set)
 	Out.Printf("     and lists it first in `oauth.signer_keys` of %s\n", filepath.Join(vaultHome, env, "auth.yml"))
 	Out.Printf("  3. deploy again so hosts begin signing with it\n")
-	Out.Printf("  4. once every token signed by the previous key has expired, remove that\n")
-	Out.Printf("     key's block from auth.yml (access tokens live an hour)\n")
+	Out.Printf("  4. %s\n", oauthRetiringKeyGuidance(set))
 	Out.Printf("\n")
 	Out.Printf("**important**: this key must never be added to jwt.yml tls_key_paths.\n")
 }
@@ -211,12 +251,12 @@ func oauthKeygenSetAt(vaultHome string, env string, set oauthSignerKeySet) (stri
 		)
 	}
 
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	keyPair, err := generateOauthSignerKeyPair()
 	if err != nil {
 		return "", err
 	}
 
-	thumbprint, err := oauthSignerKid(&privateKey.PublicKey)
+	thumbprint, err := oauthSignerKid(keyPair)
 	if err != nil {
 		return "", err
 	}
@@ -235,14 +275,10 @@ func oauthKeygenSetAt(vaultHome string, env string, set oauthSignerKeySet) (stri
 
 	keyPath := filepath.Join(oauthHome, fmt.Sprintf("%s.key", kid))
 
-	keyBytes, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	keyPem, err := marshalOauthSignerKeyPem(keyPair)
 	if err != nil {
 		return "", err
 	}
-	keyPem := pem.EncodeToMemory(&pem.Block{
-		Type:  "PRIVATE KEY",
-		Bytes: keyBytes,
-	})
 
 	if err := os.WriteFile(keyPath, keyPem, 0600); err != nil {
 		return "", fmt.Errorf("write %s: %w", keyPath, err)
@@ -257,15 +293,16 @@ func oauthKeygenSetAt(vaultHome string, env string, set oauthSignerKeySet) (stri
 	return keyPath, nil
 }
 
-// One public key of the env's jwks file, as server/oauth's Jwk.
+// One public pair of the env's jwks file: the RSA key's n and e, and the
+// ML-DSA-65 key's encoding as pub, under the pair's alg.
 type oauthPublicJwk struct {
 	Kty string `json:"kty"`
-	Crv string `json:"crv"`
 	Kid string `json:"kid"`
 	Alg string `json:"alg"`
 	Use string `json:"use"`
-	X   string `json:"x"`
-	Y   string `json:"y"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+	Pub string `json:"pub"`
 }
 
 // The env's jwks file of a set, as server/oauth's PublicJwksDocument: the
@@ -317,11 +354,11 @@ func writeOauthPublicJwks(vaultHome string, env string, set oauthSignerKeySet) e
 		if err != nil {
 			return err
 		}
-		privateKey, err := parseOauthSignerKeyPem(keyPem)
+		keyPair, err := parseOauthSignerKeyPem(keyPem)
 		if err != nil {
 			return fmt.Errorf("%s: %w", keyPath, err)
 		}
-		thumbprint, err := oauthSignerKid(&privateKey.PublicKey)
+		thumbprint, err := oauthSignerKid(keyPair)
 		if err != nil {
 			return err
 		}
@@ -329,15 +366,15 @@ func writeOauthPublicJwks(vaultHome string, env string, set oauthSignerKeySet) e
 		if filepath.Base(keyPath) != kid+".key" {
 			return fmt.Errorf("%s does not match its key, which is %s", keyPath, kid)
 		}
-		x, y := oauthPublicCoordinates(&privateKey.PublicKey)
+		n, e := oauthRsaPublicMembers(&keyPair.rsa.PublicKey)
 		document.Keys = append(document.Keys, &oauthPublicJwk{
-			Kty: "EC",
-			Crv: "P-256",
+			Kty: "RSA",
 			Kid: kid,
 			Alg: oauthSignerAlg,
 			Use: "sig",
-			X:   x,
-			Y:   y,
+			N:   n,
+			E:   e,
+			Pub: base64.RawURLEncoding.EncodeToString(keyPair.mldsa.PublicKey().Bytes()),
 		})
 	}
 
@@ -351,21 +388,6 @@ func writeOauthPublicJwks(vaultHome string, env string, set oauthSignerKeySet) e
 		return err
 	}
 	return os.Rename(tempPath, jwksPath)
-}
-
-// Fixed width base64url coordinates, as jwk requires.
-func oauthPublicCoordinates(publicKey *ecdsa.PublicKey) (string, string) {
-	byteLen := (publicKey.Curve.Params().BitSize + 7) / 8
-	pad := func(i *big.Int) string {
-		b := i.Bytes()
-		if len(b) < byteLen {
-			padded := make([]byte, byteLen)
-			copy(padded[byteLen-len(b):], b)
-			b = padded
-		}
-		return base64.RawURLEncoding.EncodeToString(b)
-	}
-	return pad(publicKey.X), pad(publicKey.Y)
 }
 
 func oauthPromote(opts docopt.Opts) {
@@ -387,9 +409,12 @@ func oauthPromote(opts docopt.Opts) {
 	Out.Printf("   -> %s\n", promotion.toPath)
 	Out.Printf("Listed kid %s first in `oauth.signer_keys` of %s\n", promotion.kid, promotion.authYmlPath)
 	Out.Printf("\n")
-	Out.Printf("Deploy (xops edges) so hosts begin signing with it. Once every token\n")
-	Out.Printf("signed by the previous key has expired (access tokens live an hour),\n")
-	Out.Printf("remove that key's block from auth.yml.\n")
+	if set == oauthSignerKeySetCharge {
+		Out.Printf("Deploy api so it begins signing with the new key.\n")
+	} else {
+		Out.Printf("Deploy (xops edges) so hosts begin signing with it.\n")
+	}
+	Out.Printf("%s\n", oauthRetiringKeyGuidance(set))
 }
 
 type oauthPromotion struct {
@@ -441,11 +466,11 @@ func oauthPromoteSetAt(vaultHome string, env string, set oauthSignerKeySet) (*oa
 	if err != nil {
 		return nil, err
 	}
-	privateKey, err := parseOauthSignerKeyPem(keyPem)
+	keyPair, err := parseOauthSignerKeyPem(keyPem)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", fromPath, err)
 	}
-	thumbprint, err := oauthSignerKid(&privateKey.PublicKey)
+	thumbprint, err := oauthSignerKid(keyPair)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", fromPath, err)
 	}
@@ -629,57 +654,96 @@ func insertOauthSignerKey(authYml []byte, kid string, createTime time.Time) ([]b
 	return editedAuthYml, nil
 }
 
-// keygen writes pkcs8; the ec form is accepted for keys that predate it
-func parseOauthSignerKeyPem(keyPem []byte) (*ecdsa.PrivateKey, error) {
-	block, _ := pem.Decode(keyPem)
-	if block == nil {
-		return nil, fmt.Errorf("not pem")
+// A fresh pair: RSA-3072 and ML-DSA-65.
+func generateOauthSignerKeyPair() (*oauthSignerKeyPair, error) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, oauthSignerRsaBits)
+	if err != nil {
+		return nil, err
 	}
-	if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
-		ecKey, ok := key.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("not an ec key")
-		}
-		return ecKey, nil
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		return nil, err
 	}
-	if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
-		return key, nil
-	}
-	return nil, fmt.Errorf("could not parse the key")
+	return &oauthSignerKeyPair{rsa: rsaKey, mldsa: mldsaKey}, nil
 }
 
-// The rfc 7638 jwk thumbprint of an ec public key: base64url(sha256) over the
-// canonical json with lexicographically ordered members and no whitespace.
-func oauthSignerKid(publicKey *ecdsa.PublicKey) (string, error) {
-	curve := publicKey.Curve.Params()
-
-	byteLen := (curve.BitSize + 7) / 8
-	pad := func(i *big.Int) string {
-		b := i.Bytes()
-		if len(b) < byteLen {
-			padded := make([]byte, byteLen)
-			copy(padded[byteLen-len(b):], b)
-			b = padded
+// The key file: two pkcs8 PRIVATE KEY blocks, the RSA key then the ML-DSA-65
+// key.
+func marshalOauthSignerKeyPem(keyPair *oauthSignerKeyPair) ([]byte, error) {
+	out := []byte{}
+	for _, key := range []any{keyPair.rsa, keyPair.mldsa} {
+		keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			return nil, err
 		}
-		return base64.RawURLEncoding.EncodeToString(b)
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})...)
 	}
+	return out, nil
+}
 
-	var crv string
-	switch curve.Name {
-	case "P-256":
-		crv = "P-256"
-	default:
-		return "", fmt.Errorf("unsupported curve %s", curve.Name)
+// Reads a key file: exactly two PRIVATE KEY blocks, an RSA-3072 key then an
+// ML-DSA-65 key, and nothing else. Any other key, an ES256 key among them, is
+// refused.
+func parseOauthSignerKeyPem(keyPem []byte) (*oauthSignerKeyPair, error) {
+	keys := []any{}
+	rest := keyPem
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "PRIVATE KEY" {
+			return nil, fmt.Errorf("a %s block; the file holds two PRIVATE KEY blocks", block.Type)
+		}
+		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("could not parse the key: %w", err)
+		}
+		keys = append(keys, key)
 	}
+	if len(bytes.TrimSpace(rest)) != 0 {
+		return nil, fmt.Errorf("text after the keys")
+	}
+	if len(keys) != 2 {
+		return nil, fmt.Errorf("%d keys; the file holds an RSA-%d key then an %s key", len(keys), oauthSignerRsaBits, oauthSignerMldsaAlg)
+	}
+	rsaKey, ok := keys[0].(*rsa.PrivateKey)
+	if !ok || rsaKey.N.BitLen() != oauthSignerRsaBits {
+		return nil, fmt.Errorf("the first key is not an RSA-%d key", oauthSignerRsaBits)
+	}
+	mldsaKey, ok := keys[1].(*mldsa.PrivateKey)
+	if !ok || mldsaKey.PublicKey().Parameters() != mldsa.MLDSA65() {
+		return nil, fmt.Errorf("the second key is not an %s key", oauthSignerMldsaAlg)
+	}
+	return &oauthSignerKeyPair{rsa: rsaKey, mldsa: mldsaKey}, nil
+}
+
+// The base64url n and e of an RSA public key, as jwk writes them.
+func oauthRsaPublicMembers(publicKey *rsa.PublicKey) (string, string) {
+	e := []byte{}
+	for v := publicKey.E; 0 < v; v >>= 8 {
+		e = append([]byte{byte(v)}, e...)
+	}
+	return base64.RawURLEncoding.EncodeToString(publicKey.N.Bytes()), base64.RawURLEncoding.EncodeToString(e)
+}
+
+// The pair's thumbprint: base64url(sha256(a || b)), where a is the rfc 7638
+// thumbprint of the RSA key ({"e","kty":"RSA","n"}) and b the thumbprint of the
+// ML-DSA-65 key as an AKP jwk ({"alg":"ML-DSA-65","kty":"AKP","pub"}), each the
+// sha256 of its canonical json with lexicographically ordered members and no
+// whitespace. Either key changed changes the kid.
+func oauthSignerKid(keyPair *oauthSignerKeyPair) (string, error) {
+	if keyPair == nil || keyPair.rsa == nil || keyPair.mldsa == nil {
+		return "", fmt.Errorf("an incomplete key pair")
+	}
+	n, e := oauthRsaPublicMembers(&keyPair.rsa.PublicKey)
+	pub := base64.RawURLEncoding.EncodeToString(keyPair.mldsa.PublicKey().Bytes())
 
 	// the member order here is normative, not stylistic
-	canonical := fmt.Sprintf(
-		`{"crv":"%s","kty":"EC","x":"%s","y":"%s"}`,
-		crv,
-		pad(publicKey.X),
-		pad(publicKey.Y),
-	)
+	rsaThumbprint := sha256.Sum256([]byte(fmt.Sprintf(`{"e":"%s","kty":"RSA","n":"%s"}`, e, n)))
+	mldsaThumbprint := sha256.Sum256([]byte(fmt.Sprintf(`{"alg":"%s","kty":"AKP","pub":"%s"}`, oauthSignerMldsaAlg, pub)))
 
-	sum := sha256.Sum256([]byte(canonical))
+	sum := sha256.Sum256(slices.Concat(rsaThumbprint[:], mldsaThumbprint[:]))
 	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
 }
