@@ -201,10 +201,9 @@ func TestDnsLbAltMixedHostGetsAWeightedSet(t *testing.T) {
 	fake := &fakeRoute53{
 		zone:   "Z1",
 		rrsets: lbAltDnsAltRecords("alt.example.com", "203.0.113.92", fernIpv6),
-		// the lb member's checks as the sync makes them, HTTPS with SNI on 443
 		healthChecks: []types.HealthCheck{
-			route53HttpsHealthCheckFixture("hc-a", member.Ipv4, statusPath, lbHost),
-			route53HttpsHealthCheckFixture("hc-aaaa", member.Ipv6, statusPath, lbHost),
+			route53HealthCheckFixture("hc-a", types.HealthCheckTypeHttp, member.Ipv4, statusPath, lbHost),
+			route53HealthCheckFixture("hc-aaaa", types.HealthCheckTypeHttp, member.Ipv6, statusPath, lbHost),
 		},
 	}
 	provider := &route53Provider{api: fake, ctx: context.Background()}
