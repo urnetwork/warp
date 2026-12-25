@@ -131,6 +131,8 @@ type RunWorker struct {
 	nextDuplicateRedirectReconcile time.Time
 	// the poll line last logged (run_poll_log.go)
 	polledVersionsLog polledVersionsLog
+	// after a pull that found the disk full (run_pull_space.go)
+	pullSpaceWait pullSpaceWait
 
 	quitEvent *warp.Event
 
@@ -427,6 +429,9 @@ func (self *RunWorker) Run() {
 					return false
 				}()
 			}
+			if deployable && self.pullSpaceWait.holds(latestVersion, time.Now()) {
+				deployable = false
+			}
 
 			if deployable {
 				// deploy new version
@@ -458,6 +463,7 @@ func (self *RunWorker) Run() {
 							return true
 						}
 						Err.Printf("Deploy fail version=%s, configVersion=%s: %s\n", self.deployedVersion, self.deployedConfigVersion, err)
+						self.pullSpaceWait.deployFailed(self.deployedVersion, err, time.Now())
 						announceRunFail()
 						// at this point, the previous version is still running
 						return false
@@ -2226,9 +2232,7 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		convertVersionToDocker(self.deployedVersion.String()),
 	)
 
-	pullCmd := docker("pull", imageName)
-	err := runAndLog(pullCmd)
-	if err != nil {
+	if err := self.pullImage(imageName); err != nil {
 		return "", err
 	}
 	imageDigest, err := inspectPulledImageDigest(imageName)
