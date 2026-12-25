@@ -122,8 +122,10 @@ func TestSnCloseHorizonEvaluate(t *testing.T) {
 
 // The runway rules (server controller/st_close_runway.go; owner decision D7,
 // coordinator 2026-12-15: runway warns below 3 epochs and pages below 1.5, so a
-// full four-epoch prefund is green) read only taskworker series on main through
-// the newest report, are quiet on missing data, and name service sn-settlement.
+// full four-epoch prefund is green; both also fire below one epoch at the
+// highest fees a signer's transactions could charge) read only taskworker series
+// on main through the newest report, are quiet on missing data, and name service
+// sn-settlement.
 // SnCloseRunwayUnread warns when a wallet read in the last 3 days is missing
 // from the newest report for 6 hours.
 func TestSnCloseRunwayRulesShape(t *testing.T) {
@@ -134,8 +136,8 @@ func TestSnCloseRunwayRulesShape(t *testing.T) {
 		uid, title, severity, forDuration string
 		parts                             []string
 	}{
-		{"sn-close-runway-low", "SnCloseRunwayLow", "warn", "1h", []string{") < 3 ) * 0 + 1", newest}},
-		{"sn-close-runway-critical", "SnCloseRunwayCritical", "page", "10m", []string{") < 1.5 ) * 0 + 1", newest}},
+		{"sn-close-runway-low", "SnCloseRunwayLow", "warn", "1h", []string{") < 3 or max by (wallet) ( urnetwork_st_close_runway_highest_fee_epochs{", ") < 1 ) * 0 + 1", newest}},
+		{"sn-close-runway-critical", "SnCloseRunwayCritical", "page", "10m", []string{") < 1.5 or max by (wallet) ( urnetwork_st_close_runway_highest_fee_epochs{", ") < 1 ) * 0 + 1", newest}},
 		{"sn-close-runway-unread", "SnCloseRunwayUnread", "warn", "6h", []string{"max_over_time(urnetwork_st_close_runway_epochs{env=\"main\",service=\"taskworker\"}[3d])", "unless", newest}},
 	} {
 		rule := provisionedAlertRuleByUID(t, group, c.uid)
@@ -167,7 +169,7 @@ func TestSnCloseRunwayRulesShape(t *testing.T) {
 	}
 	for _, uid := range []string{"sn-close-runway-low", "sn-close-runway-critical"} {
 		summary := provisionedAlertRuleByUID(t, group, uid).Annotations["summary"]
-		for _, want := range []string{"funder_usdc", "funder_sol", "root_signer_tao", "deposit_signer_tao", "D7"} {
+		for _, want := range []string{"funder_usdc", "funder_sol", "root_signer_tao", "deposit_signer_tao", "D7", "highest fees", "price of TAO in the last swap"} {
 			if !strings.Contains(summary, want) {
 				t.Errorf("%s summary does not name %s: %q", uid, want, summary)
 			}
@@ -181,6 +183,11 @@ func snCloseRunwayAlertLabels(instance string, wallet string) string {
 
 func (self snCloseHorizonSeries) runway(instance string, wallet string, values string) snCloseHorizonSeries {
 	self[`urnetwork_st_close_runway_epochs{`+snCloseRunwayAlertLabels(instance, wallet)+`}`] = values
+	return self
+}
+
+func (self snCloseHorizonSeries) highestFeeRunway(instance string, wallet string, values string) snCloseHorizonSeries {
+	self[`urnetwork_st_close_runway_highest_fee_epochs{`+snCloseRunwayAlertLabels(instance, wallet)+`}`] = values
 	return self
 }
 
@@ -202,6 +209,19 @@ func TestSnCloseRunwayEvaluate(t *testing.T) {
 		runway("t1", "root_signer_tao", "4x30").runway("t1", "deposit_signer_tao", "4x30")
 	fires := func(wallet string) []map[string]string {
 		return []map[string]string{{"wallet": wallet}}
+	}
+	// a signer that pays for many epochs, and what it covers at the highest fees
+	signer := func(highestFeeEpochs string) snCloseHorizonSeries {
+		return runway("deposit_signer_tao", "60").highestFeeRunway("t1", "deposit_signer_tao", highestFeeEpochs+"x30")
+	}
+	for _, rule := range []provisionedAlertRule{low, critical} {
+		evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, []promtoolAlertCase{
+			{name: "the signer covers two epochs at the highest fees", series: signer("2"), evalTime: "120m"},
+			{name: "the signer covers one epoch at the highest fees", series: signer("1"), evalTime: "120m"},
+			{name: "the signer covers less than one epoch at the highest fees", series: signer("0.9"), evalTime: "120m", alerts: fires("deposit_signer_tao")},
+			{name: "the signer is short on both", series: signer("0.1").runway("t1", "deposit_signer_tao", "1x30"), evalTime: "120m", alerts: fires("deposit_signer_tao")},
+			{name: "an older report said 0.9, the newest says 2", series: signer("2").sample("t2", "0+60x20 1200x10").highestFeeRunway("t2", "deposit_signer_tao", "0.9x30"), evalTime: "120m"},
+		})
 	}
 	evaluateAlertRuleWithPromtool(t, low, "5m", map[string]string{}, []promtoolAlertCase{
 		{name: "a full four-epoch prefund", series: prefund, evalTime: "120m"},
