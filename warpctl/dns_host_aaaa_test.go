@@ -44,7 +44,7 @@ func TestDnsRoute53HostDeletesADroppedIpv6(t *testing.T) {
 			// a member of an interface the derivation no longer has: held
 			aaaa(lbHost, "edge-3-ens7np7", "2001:db8:a0:5870:200:5eff:fe00:5399"),
 		},
-		healthChecks: []types.HealthCheck{route53HttpsHealthCheckFixture("hc-keep", "203.0.113.85", statusPath, lbHost)},
+		healthChecks: []types.HealthCheck{route53HealthCheckFixture("hc-keep", types.HealthCheckTypeHttp, "203.0.113.85", statusPath, lbHost)},
 	}
 	provider := &route53Provider{api: fake, ctx: context.Background()}
 	planned, err := provider.Plan(domains[0], input)
