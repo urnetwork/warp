@@ -1,0 +1,361 @@
+# The settlement draw driver's alerts and failed steps (server
+# controller/st_ctf_driver.go, st_ctf_metrics.go).
+# The driver raises each alert once per process and subject: it counts it in
+#   urnetwork_st_ctf_alerts_total{alert}
+# and writes one line to the taskworker log. Every step it runs is counted in
+#   urnetwork_st_ctf_steps_total{step,status}
+# where a wait counts as skipped, and failed or error is a step that is tried
+# again a minute later.
+#
+# Neither counter starts at zero: a series begins at its first count, which an
+# increase cannot see, and an alert is counted once, so an increase would never
+# see any. A counter is read as each process's count over the window, summed:
+# its last value in the window less its last value before it, or its whole value
+# when its series began within the window, as lag-drift.yml reads its own.
+#
+# StDrawAlertWithDeadline pages, for an hour, on the alerts that name something
+# a person can still put right before a window closes: the settings or the
+# signed entry do not read, the census is late or its objects are gone, a
+# demand is open, a root is not finalized, the draw's round is unavailable, the
+# root cannot be built, or the carry contract does not match.
+# StDrawAlert warns, for an hour, on every other one, a new one included: a
+# missed census, close or commit window (the next root covers the epoch), a
+# census that does not match, a late carry, a mirror or a large award to read.
+# StDrawStepFailing warns when a step has failed in every 15 minutes for half
+# an hour; a shorter fault of the chain's node heals by itself.
+#
+# The census is built by its own step (server controller/ctf_census.go), which
+# writes its alerts to the log only. Its runs are counted, from zero, in
+#   urnetwork_sn_ctf_census_runs_total{result}
+# and a retry follows a minute later. StDrawCensusRetrying pages after ten
+# minutes of them, while the 50 minutes in which a census can be built still run.
+# A step that does not run counts nothing, so StDrawCensusAbsent pages when the
+# sync turn's epoch (urnetwork_st_epoch_step_epoch) has moved on for 10 minutes
+# and no census was built or published in that time. The sync turn plans the
+# step, so StDrawSyncStale pages when no turn has run for 10 minutes
+# (urnetwork_st_epoch_step_sample_timestamp_seconds): its epoch would not move.
+# The three minutes held cover a Grafana roll, whose Mimir answers nothing new
+# for 5 to 10 minutes.
+#
+# The capture the flag watcher on Planetoid (xops main/ansible/
+# SN-MAINNET-SETTLEMENT-V2-WATCHER.md) records each of its hourly runs as
+#   sn_settlement_v2_ctf_watcher_last_run_timestamp_seconds and
+#   sn_settlement_v2_ctf_watcher_last_success_timestamp_seconds
+# with the settlement v2 watcher's limits: no run for two hours and no success
+# for three page. Its file stays on the host, so a stopped watcher grows old
+# rather than absent.
+#
+# All are quiet on missing data: before the driver or the watcher runs, the
+# series are absent.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: st-draw
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: st-draw-alert-with-deadline
+        title: StDrawAlertWithDeadline
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 7200, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (alert) ((last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]) - last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h] offset 1h))
+                or last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'The settlement draw driver raised {{ $labels.alert }}, which has to be put right before its window closes. The taskworker log names the epoch, the block and the deadline (search for {{ $labels.alert }}). It is raised once per process, so a quiet hour does not mean that it is solved.'
+        isPaused: false
+
+      - uid: st-draw-alert
+        title: StDrawAlert
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 7200, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (alert) ((last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]) - last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h] offset 1h))
+                or last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'The settlement draw driver raised {{ $labels.alert }}. The taskworker log names the epoch and the reason (search for {{ $labels.alert }}). A missed window costs its epoch nothing that the next root does not cover, except that an epoch without a census has no draw.'
+        isPaused: false
+
+      - uid: st-draw-step-failing
+        title: StDrawStepFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (step) ((last_over_time(urnetwork_st_ctf_steps_total{env="main",service="taskworker",status=~"failed|error"}[15m]) - last_over_time(urnetwork_st_ctf_steps_total{env="main",service="taskworker",status=~"failed|error"}[15m] offset 15m))
+                or last_over_time(urnetwork_st_ctf_steps_total{env="main",service="taskworker",status=~"failed|error"}[15m]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: sn-settlement, severity: warn}
+        annotations:
+          summary: 'The settlement draw driver step {{ $labels.step }} has failed again and again for at least 30 minutes. The step is tried again by itself; the newest error is in the taskworker log. Its windows run on meanwhile: the census has half of the commit window, the root all of it.'
+        isPaused: false
+      - uid: st-draw-census-retrying
+        title: StDrawCensusRetrying
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 300, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum(increase(urnetwork_sn_ctf_census_runs_total{env="main",service="taskworker",result="retry"}[5m]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'The census of the epoch that just ended has been tried again and again for more than 10 minutes. It reads the state at the epoch''s end, so it can be built only within 50 minutes of that end; after that the epoch has no census and nobody is drawn. The reason of each try is in the taskworker log. A census that is built already and only not stored yet has more time.'
+        isPaused: false
+      - uid: st-draw-census-absent
+        title: StDrawCensusAbsent
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3000, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (max(urnetwork_st_epoch_step_epoch{env="main",service="taskworker",step="deposit"}) > max(urnetwork_st_epoch_step_epoch{env="main",service="taskworker",step="deposit"} offset 50m)) and (sum(increase(urnetwork_sn_ctf_census_runs_total{env="main",service="taskworker",result=~"built|published"}[50m])) < 0.5)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'An epoch ended at least 10 minutes ago and no taskworker has built its census. It can be built only within 50 minutes of the epoch''s end; after that the epoch has no census and nobody is drawn. If no try is counted either, the census step does not run at all: look at the taskworkers, not at the reads.'
+        isPaused: false
+      - uid: st-draw-sync-stale
+        title: StDrawSyncStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - max(last_over_time(urnetwork_st_epoch_step_sample_timestamp_seconds{env="main",service="taskworker"}[1h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [600], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 3m
+        labels: {service: sn-settlement, severity: page}
+        annotations:
+          summary: 'No taskworker sync turn has read the settlement epoch for over 10 minutes. It plans the census, which can be built only within 50 minutes of an epoch''s end, and while it stands still no other rule can see that an epoch has ended. Look at the taskworkers and at "[st]sync chain state failed" in their log.'
+        isPaused: false
+      - uid: st-draw-watcher-no-run
+        title: StDrawWatcherNoRun
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - max(sn_settlement_v2_ctf_watcher_last_run_timestamp_seconds{env="main",host="planetoid",job="node"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [7200], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement-v2-watcher, severity: page}
+        annotations:
+          summary: 'Planetoid has completed no capture the flag watcher run for over two hours. Its timer runs hourly.'
+        isPaused: false
+      - uid: st-draw-watcher-no-success
+        title: StDrawWatcherNoSuccess
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'time() - max(sn_settlement_v2_ctf_watcher_last_success_timestamp_seconds{env="main",host="planetoid",job="node"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [10800], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: sn-settlement-v2-watcher, severity: page}
+        annotations:
+          summary: 'Planetoid has completed no successful capture the flag watcher run for over three hours. Read the run in its journal: a refused draw or wrong amounts fail every run and leave nothing to challenge, so only the auditors'' refusal stops that root. An input that did not read heals by itself.'
+        isPaused: false
