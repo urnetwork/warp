@@ -14,13 +14,17 @@
 # when its series began within the window, as lag-drift.yml reads its own.
 #
 # StDrawAlertWithDeadline pages, for an hour, on the alerts that name something
-# a person can still put right before a window closes: the settings or the
-# signed entry do not read, the census is late or its objects are gone, a
-# demand is open, a root is not finalized, the draw's round is unavailable, the
-# root cannot be built, or the carry contract does not match.
+# a person can still put right before a window closes: the settings block is
+# refused, so the driver is off, or it names no carry contract for the shadow
+# run (ctf_config); the signed entry does not read; the census is late, is not
+# the one committed on chain, or its objects are gone; a demand is open; a root
+# is not finalized; the draw's round is unavailable; the root cannot be built;
+# or the carry contract does not match. A server from before a refused block
+# was counted only logs it, so nothing pages for it there.
 # StDrawAlert warns, for an hour, on every other one, a new one included: a
 # missed census, close or commit window (the next root covers the epoch), a
-# census that does not match, a late carry, a mirror or a large award to read.
+# late carry, a mirror or a large award to read, and a carry contract without
+# its residual (ctf_carry_residual), which waits for a person to send a seed.
 # StDrawStepFailing warns when a step has failed in every 15 minutes for half
 # an hour; a shorter fault of the chain's node heals by itself.
 #
@@ -29,9 +33,11 @@
 #   urnetwork_sn_ctf_census_runs_total{result}
 # and a retry follows a minute later. StDrawCensusRetrying pages after ten
 # minutes of them, while the 50 minutes in which a census can be built still run.
+# It ends when the retries do, so also when the step gives up.
 # A step that does not run counts nothing, so StDrawCensusAbsent pages when the
 # sync turn's epoch (urnetwork_st_epoch_step_epoch) has moved on for 10 minutes
-# and no census was built or published in that time. The sync turn plans the
+# and no census was built or published in that time. With the census switched
+# off in ctf.yml it pages after every epoch's end. The sync turn plans the
 # step, so StDrawSyncStale pages when no turn has run for 10 minutes
 # (urnetwork_st_epoch_step_sample_timestamp_seconds): its epoch would not move.
 # The three minutes held cover a Grafana roll, whose Mimir answers nothing new
@@ -64,8 +70,8 @@ groups:
             model:
               editorMode: code
               expr: >-
-                sum by (alert) ((last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]) - last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h] offset 1h))
-                or last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]))
+                sum by (alert) ((last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_mismatch|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]) - last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_mismatch|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h] offset 1h))
+                or last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert=~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_mismatch|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]))
               instant: true
               range: false
               intervalMs: 1000
@@ -91,7 +97,7 @@ groups:
         for: 0s
         labels: {service: sn-settlement, severity: page}
         annotations:
-          summary: 'The settlement draw driver raised {{ $labels.alert }}, which has to be put right before its window closes. The taskworker log names the epoch, the block and the deadline (search for {{ $labels.alert }}). It is raised once per process, so a quiet hour does not mean that it is solved.'
+          summary: 'The settlement draw driver raised {{ $labels.alert }}, which has to be put right before its window closes. The taskworker log names the reason and, where there is one, the epoch, the block and the deadline (search for {{ $labels.alert }}). For ctf_config it says whether the settings block was refused, which leaves the driver off until a taskworker starts with a corrected one, or the shadow run has no carry contract. It is raised once per process, so a quiet hour does not mean that it is solved.'
         isPaused: false
 
       - uid: st-draw-alert
@@ -104,8 +110,8 @@ groups:
             model:
               editorMode: code
               expr: >-
-                sum by (alert) ((last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]) - last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h] offset 1h))
-                or last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]))
+                sum by (alert) ((last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_mismatch|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]) - last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_mismatch|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h] offset 1h))
+                or last_over_time(urnetwork_st_ctf_alerts_total{env="main",service="taskworker",alert!~"ctf_config|ctf_amendment|ctf_census_late|ctf_census_mismatch|ctf_census_unavailable|ctf_open_demand|ctf_root_not_finalized|ctf_drand|ctf_build|ctf_carry"}[1h]))
               instant: true
               range: false
               intervalMs: 1000
@@ -208,7 +214,7 @@ groups:
         for: 10m
         labels: {service: sn-settlement, severity: page}
         annotations:
-          summary: 'The census of the epoch that just ended has been tried again and again for more than 10 minutes. It reads the state at the epoch''s end, so it can be built only within 50 minutes of that end; after that the epoch has no census and nobody is drawn. The reason of each try is in the taskworker log. A census that is built already and only not stored yet has more time.'
+          summary: 'The census of the epoch that just ended has been tried again and again for more than 10 minutes. It reads the state at the epoch''s end, so it can be built only within 50 minutes of that end; after that the epoch has no census and nobody is drawn. The reason of each try is in the taskworker log. A census that is built already and only not stored yet has more time. This alert ends when the tries end, so also when the step gives up.'
         isPaused: false
       - uid: st-draw-census-absent
         title: StDrawCensusAbsent
@@ -246,7 +252,7 @@ groups:
         for: 10m
         labels: {service: sn-settlement, severity: page}
         annotations:
-          summary: 'An epoch ended at least 10 minutes ago and no taskworker has built its census. It can be built only within 50 minutes of the epoch''s end; after that the epoch has no census and nobody is drawn. If no try is counted either, the census step does not run at all: look at the taskworkers, not at the reads.'
+          summary: 'An epoch ended at least 10 minutes ago and no taskworker has counted its census as built. Check first whether the census is stored. It can be built only within 50 minutes of the epoch''s end; after that the epoch has no census and nobody is drawn. If no try is counted either, the census step does not run at all: look at the taskworkers, not at the reads. This alert ends by itself when the 50 minutes are over; that does not mean there is a census.'
         isPaused: false
       - uid: st-draw-sync-stale
         title: StDrawSyncStale

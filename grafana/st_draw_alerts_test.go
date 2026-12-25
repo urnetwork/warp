@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -55,6 +56,39 @@ func TestStDrawRulesShape(t *testing.T) {
 	if lists["="] == "" || lists["="] != lists["!"] {
 		t.Errorf("the alert rules' lists differ: %v", lists)
 	}
+	// every alert the driver has (server controller/st_ctf_driver.go), and
+	// whether a person can still put it right before a window closes
+	pages := map[string]bool{
+		"ctf_config":               true,
+		"ctf_amendment":            true,
+		"ctf_census_late":          true,
+		"ctf_census_mismatch":      true,
+		"ctf_census_unavailable":   true,
+		"ctf_open_demand":          true,
+		"ctf_root_not_finalized":   true,
+		"ctf_drand":                true,
+		"ctf_build":                true,
+		"ctf_carry":                true,
+		"ctf_census_missed":        false,
+		"ctf_census_invalid":       false,
+		"ctf_missed_close":         false,
+		"ctf_missed_commit_window": false,
+		"ctf_carry_late":           false,
+		"ctf_carry_residual":       false,
+		"ctf_pot_capture":          false,
+		"ctf_mirror":               false,
+	}
+	listed := strings.Split(lists["="], "|")
+	for _, alert := range listed {
+		if !pages[alert] {
+			t.Errorf("%s pages and should not", alert)
+		}
+	}
+	for alert, page := range pages {
+		if page && !slices.Contains(listed, alert) {
+			t.Errorf("%s does not page", alert)
+		}
+	}
 }
 
 func stDrawSeries(metric string, instance string, extra string, values string) map[string]string {
@@ -88,13 +122,17 @@ func TestStDrawAlertsFireOnTheFirstCount(t *testing.T) {
 			{name: "the other rule's", series: alerts(c.other, "t1", "_x20 1x100"), evalTime: "25m"},
 			{name: "another environment", series: map[string]string{`urnetwork_st_ctf_alerts_total{env="beta",service="taskworker",alert="` + c.own + `"}`: "_x20 1x100"}, evalTime: "25m"},
 		})
-		// an alert that no list names yet warns
-		named := []map[string]string{}
+		// an alert that no list names yet warns; a committed census that is
+		// not the one built pages
+		named, mismatched := []map[string]string{}, []map[string]string{}
 		if c.uid == "st-draw-alert" {
 			named = append(named, map[string]string{"alert": "ctf_not_yet_written"})
+		} else {
+			mismatched = append(mismatched, map[string]string{"alert": "ctf_census_mismatch"})
 		}
 		evaluateAlertRuleWithPromtool(t, provisionedAlertRuleByUID(t, groups["st-draw"], c.uid), "1m", nil, []promtoolAlertCase{
 			{name: "an alert added later", series: unnamed, evalTime: "25m", alerts: named},
+			{name: "a census that is not the committed one", series: alerts("ctf_census_mismatch", "t1", "_x20 1x100"), evalTime: "25m", alerts: mismatched},
 		})
 	}
 }
