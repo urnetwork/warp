@@ -1,0 +1,57 @@
+# The daily pass over the unsubscribes the mail service holds (server
+# controller/brevo_unsubscribe_sync.go): the product updates setting follows
+# them. Each whole pass counts once in
+# urnetwork_brevo_unsubscribe_sync_passes_total{result}: written, or held when
+# it would change more accounts than one pass may, and then it changes nothing.
+#
+# BrevoUnsubscribePassHeld (warn): a pass was held in the last 26 hours, so the
+# alert stays from one daily pass to the next and ends a day after the last
+# held one. Both results exist at zero from a process's start, so increase()
+# sees a process's first held pass.
+#
+# A pass that cannot read everything fails as a task and is run again; it is
+# not counted here. The rule is quiet on absent series.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: brevo-unsubscribes
+    folder: urnetwork alerts
+    interval: 10m
+    rules:
+      - uid: brevo-unsubscribe-pass-held
+        title: BrevoUnsubscribePassHeld
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 93600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'sum by (env) (increase(urnetwork_brevo_unsubscribe_sync_passes_total{service="taskworker",result="held"}[26h]))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {service: taskworker, severity: warn}
+        annotations:
+          summary: 'The daily pass over the unsubscribes the mail service holds would change more accounts than one pass may, so it changed nothing. The onboarding dashboard, row unsubscribes kept by Brevo, shows what it counted.'
+        isPaused: false
