@@ -280,6 +280,23 @@ A running block never sees a config version newer than the one it started with, 
 
 A config version can't be taken back: the newest one on the host always counts, also for a container that restarts on an older release. To go back, build a new config version with the old content.
 
+### Live switches
+
+For the switches that open and close the sidecar's services there is a quicker way than the one above, once every host's `warpctl` and every service has it:
+
+```
+warpctl switches close <env> <switch>... --why=<why>
+warpctl switches open <env> <switch>... --why=<why> [--percent=<percent>]
+warpctl switches status <env>
+```
+
+- `close` and `open` show what they change, ask for the env's name and write the switches to the `deployment-blocks` table, under the key `<env>-live-switches`. Whoever may write that table may already choose the version of every service.
+- On each host the run workers read that key every 10 s between them and keep it as `$WARP_HOME/switches/switches.yml`, which every block that mounts config sees read-only at `/srv/warp/switches`. The server lays it over its config version's `sidecar.yml` every 20 s. So a switch is everywhere within a minute, nothing restarts, and no host waits for another.
+- **A switch that was sent stands until it is sent again**, over every later config version, restart and release. Write the same state into the config repo afterwards; `status` names each switch that differs from it, and each block that does not go by the last send.
+- `switches/switches.go` lists the switches and what closing each one means. Any other name is refused. Checks, steps that can't be taken back, and what a service reads only at its start are not among them.
+- When the table can't be read, or the file is broken, each host and each block keeps the last good one. A block that starts and finds only a broken file opens none of these switches. A host that has never had the file, because it started for the first time while the table couldn't be read, goes by its config version until the table answers.
+- The first send of an env needs `--first`. Without it the command refuses to write to a table that holds nothing, since the table may have lost what was sent.
+
 
 ## What is vault?
 

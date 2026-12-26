@@ -24,6 +24,7 @@ import (
 
 	"github.com/urnetwork/warp"
 	"github.com/urnetwork/warp/services"
+	"github.com/urnetwork/warp/switches"
 	"golang.org/x/exp/maps"
 
 	"github.com/coreos/go-semver/semver"
@@ -144,6 +145,9 @@ type RunWorker struct {
 	// whether the last engine listing failed and the loop listed with the
 	// docker client instead; logged on each change
 	dockerEngineFailed bool
+
+	// keeps the env's live switches on this host (run_switches.go). nil: none.
+	switchesHost *switches.Host
 
 	quitEvent *warp.Event
 
@@ -358,6 +362,7 @@ func (self *RunWorker) Run() {
 	}
 
 	initNetwork()
+	self.startSwitches(self.quitEvent.Ctx)
 	if self.hasDaemon() && self.hostNetworking {
 		if err := self.reconcileOrphanedServiceBlockContainers(true); err != nil {
 			// Reconciliation is deliberately fail-safe: a discovery/parsing error
@@ -2451,6 +2456,9 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		}...)
 	}
 
+	switchesMountArgs := self.switchesMountArgs()
+	args = append(args, switchesMountArgs...)
+
 	switch self.siteMountMode {
 	case MOUNT_MODE_YES:
 		args = append(args, []string{
@@ -2557,6 +2565,9 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 	}
 	if self.configMountMode != MOUNT_MODE_NO {
 		env["WARP_CONFIG"] = configMount
+	}
+	if 0 < len(switchesMountArgs) {
+		env[switches.DirEnv] = switches.MountDir
 	}
 	if self.siteMountMode != MOUNT_MODE_NO {
 		env["WARP_SITE"] = siteMount

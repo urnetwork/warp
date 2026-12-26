@@ -154,6 +154,9 @@ Usage:
     warpctl certs issue <env> [--names=<names>] [--dns-resolvers=<resolvers>]
     warpctl oauth keygen <env> [--set=<set>]
     warpctl oauth promote <env> [--set=<set>]
+    warpctl switches close <env> <switch>... --why=<why> [--yes] [--first]
+    warpctl switches open <env> <switch>... --why=<why> [--percent=<percent>] [--yes] [--first]
+    warpctl switches status <env>
 
 Options:
     -h --help                  Show this screen.
@@ -170,6 +173,7 @@ Options:
                                at its next deploy instead of restarting for it, whatever its service version.
     --percent=<percent>        Deploy to a percent of blocks, ordered lexicographically with beta first.
                                The block count is rounded up to the nearest int. 
+                               For switches open, the share of networks, 0 to 100, that the switch lets in; without it the share stays.
     -b                         Include the build timestamp in the version. Use this for builds.
     -d                         Docker safe version (converts + to -).
     --portblocks=<portblocks>
@@ -223,6 +227,9 @@ Options:
                                0 promotes the version without polling; negative waits indefinitely.
     --query=<query>            Log query.
     --set=<set>                The oauth signer key set: mcp (mcp and legacy id tokens, no kid prefix), adm (admin tokens), svc (service tokens), id (edge login) or chg (TLS charge grants). The named sets use a kid prefix [default: mcp].
+    --why=<why>                Why a switch is sent. It is kept beside the switch, for whoever finds it later.
+    --yes                      Send the switches without asking.
+    --first                    Send though the table holds no switches yet.
    	--since=<since>            Lookback duration (5m, 2h30m) or start timestamp. A timestamp carrying an offset or Z is read at that offset; one without is read in local time, or utc with --utc. A time with no date is today. Accepted: 2006-01-02T15:04:05.999-07:00, 2006-01-02T15:04:05.999, 2006-01-02 15:04, 2006-01-02, 15:04:05, 15:04
         --until=<until>            Exclusive RFC3339 source timestamp for a bounded Grafana search. A duration given to --since is relative to this end.
    	--limit=<n>                Lookback record count.
@@ -318,6 +325,12 @@ func main() {
 	} else if certs, _ := opts.Bool("certs"); certs {
 		if issue, _ := opts.Bool("issue"); issue {
 			certsIssue(opts)
+		}
+	} else if switches_, _ := opts.Bool("switches"); switches_ {
+		if status, _ := opts.Bool("status"); status {
+			switchesStatus(opts)
+		} else {
+			switchesSend(opts)
 		}
 	} else if oauth, _ := opts.Bool("oauth"); oauth {
 		if keygen, _ := opts.Bool("keygen"); keygen {
@@ -1600,6 +1613,7 @@ func serviceRun(opts docopt.Opts) {
 		lbAltOps:              defaultLbAltWorkerOps(),
 		pollSettings:          defaultRunPollSettings(),
 		dockerEngine:          engine,
+		switchesHost:          newSwitchesHost(state.warpSettings, env, configMountMode, dc),
 	}
 	runWorker.Run()
 }
