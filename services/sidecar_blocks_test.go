@@ -79,7 +79,11 @@ var sidecarBlockFilledPlaceholders = map[string]string{
 	"fill-in-monitor-outside-address": "203.0.113.7/32",
 	"fill-in-searchsigner-host-1":     "edge-0.example.com",
 	"fill-in-searchsigner-host-2":     "edge-1.example.com",
+	"fill-in-feedback-triage-sha256":  sidecarBlockTriageDigest,
 }
+
+// The triage key's synthetic digest, the SHA-256 of nothing.
+const sidecarBlockTriageDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // The report host's synthetic names, as the placeholders fill in.
 const (
@@ -202,9 +206,9 @@ var sidecarBlockPrivateKeyServices = map[string][]string{
 
 // The services the fragments add (§19.4's rows by milestone): evs and gkm at M2, sockets, dns, each edge host's dns
 // signer, tlsedge and mxedge's platform listener at M5, mxedge's router at M7, smtpedge at M9, compute at M12 and
-// searchsigner at M13 (DESIGN-COMPUTE §14.2). dnsedge itself is no service: it runs in connect's blocks, which
+// searchsigner and feedback at M13 (DESIGN-COMPUTE §14.2, §28.10). dnsedge itself is no service: it runs in connect's blocks, which
 // connect-dnsedge.yml extends (owner decision 808).
-var sidecarBlockAddedServices = []string{"compute", "dns", "dnssigner-edge-0", "dnssigner-edge-1", "evs", "gkm", "mxedge", "mxedge-platform", "searchsigner", "smtpedge", "sockets", "tlsedge"}
+var sidecarBlockAddedServices = []string{"compute", "dns", "dnssigner-edge-0", "dnssigner-edge-1", "evs", "feedback", "gkm", "mxedge", "mxedge-platform", "searchsigner", "smtpedge", "sockets", "tlsedge"}
 
 // The outbound mail edge, which runs with no lb front on its two sending hosts.
 const sidecarBlockSmtpEdge = SmtpEdgeService
@@ -268,7 +272,7 @@ var sidecarBlockServiceUrlEnvVars = map[string]map[string]string{
 }
 
 // The services §19.4 names on the platform's own domain, each served on <service>.bringyour.com.
-var sidecarBlockNamedServices = []string{"compute", "dns", "evs", "gkm", "sockets"}
+var sidecarBlockNamedServices = []string{"compute", "dns", "evs", "feedback", "gkm", "sockets"}
 
 // Each block §19.4 adds: only config mounted, user 65532, the scoped vault home and the service urls its binary
 // reads, sorted secrets with its own metrics push credential; an lb service with beta 1 and g1 99, GET /status on port 80 and path-only logs, named
@@ -297,6 +301,10 @@ func TestSidecarBlocksFollowTheNewBlockRules(t *testing.T) {
 		wantEnvVars := map[string]string{"WARP_VAULT_HOME": "/srv/warp/secrets"}
 		for name, value := range sidecarBlockServiceUrlEnvVars[service] {
 			wantEnvVars[name] = value
+		}
+		if service == "feedback" {
+			// the triage key's digest alone, never the key
+			wantEnvVars["FEEDBACK_TRIAGE_SHA256"] = sidecarBlockTriageDigest
 		}
 		if !mapsEqualStrings(serviceConfig.EnvVars, wantEnvVars) {
 			t.Errorf("%s's env_vars are %v, want %v", service, serviceConfig.EnvVars, wantEnvVars)
@@ -436,7 +444,7 @@ func TestTlsedgeMountsThePublicChargeKeys(t *testing.T) {
 }
 
 // A block mounts a Postgres role only where it reads or writes rows, and at most one: dns, the platform
-// listener and compute the platform's pg.yml (§19.7; plan-SMTP-report-intake-home; DESIGN-COMPUTE §14.4); tlsedge and mxedge's router a restricted
+// listener, compute and feedback the platform's pg.yml (§19.7; plan-SMTP-report-intake-home; DESIGN-COMPUTE §14.4); tlsedge and mxedge's router a restricted
 // role in a vault file of their own, pg-<service>.yml, which server's pool reads first (QD-029, QD-992), and so
 // smtpedge for smtp_* (§19.4's own credentials) and searchsigner for MG-S1, on a database of its own (DESIGN-COMPUTE
 // §14.4); evs, gkm, sockets and the dns signers none (owner decision 2, §9.8, I-12).
@@ -445,6 +453,7 @@ func TestSidecarBlocksMountPostgresOnlyWhereTheyHoldIt(t *testing.T) {
 	want := map[string]string{
 		"compute":         "pg.yml",
 		"dns":             "pg.yml",
+		"feedback":        "pg.yml",
 		"mxedge-platform": "pg.yml",
 		"tlsedge":         "pg-tlsedge.yml",
 		"mxedge":          "pg-mxedge.yml",
@@ -863,7 +872,7 @@ func TestFragmentsWithPlaceholdersAreRefusedUnfilled(t *testing.T) {
 		}
 	}
 	sort.Strings(holding)
-	if want := []string{"api.yml", "dns.yml", "dnssigner.yml", "mxedge-platform.yml", "searchsigner.yml", "smtpedge.yml"}; !slices.Equal(holding, want) {
+	if want := []string{"api.yml", "dns.yml", "dnssigner.yml", "feedback.yml", "mxedge-platform.yml", "searchsigner.yml", "smtpedge.yml"}; !slices.Equal(holding, want) {
 		t.Errorf("the fragments holding placeholders are %q, want %q", holding, want)
 	}
 }

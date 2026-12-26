@@ -24,10 +24,12 @@ which runs the same merge on the real file.
 | `smtpedge.yml` | smtpedge on the two sending hosts, unexposed, one g1 block, with `cap_net_admin` for its SO_MARK | M9 |
 | `compute.yml` | DESIGN-COMPUTE §14.2's broker and orchestrator, `compute.bringyour.com`, a websocket service for the tunnel, holding Postgres and Redis, the first metadata cluster read-only, the `{cmpa}` instance's credentials and the compute areas' own files | M12 |
 | `searchsigner.yml` | DESIGN-COMPUTE §14.2's search signer, internal, on two hosts of its own with no expose alias and no lb front: `/status` on 80 and its mTLS API on tcp 9443, which only the compute block's client certificate reaches, and secrets of its own alone, its own Postgres role and Redis instance (`pg-searchsigner.yml`, `redis-searchsigner.yml`), its keys, its listener's credentials, its Base sources and its float's credentials | M13 |
+| `feedback.yml` | DESIGN-COMPUTE §28.10's support service, `feedback.bringyour.com`, the host the signed policy's support line names, holding Postgres and Redis, the attachments' own bucket, the model that drafts answers, and the triage key's SHA-256 in its environment | M13 |
 | `mxedge-platform-x-ur-ref.yml` | smtpedge's X-UR-Ref keys, `smtpedge-x-ur-ref.yml`, on the platform listener, for its report intake's attribution and halts | M9 |
 
-The key origin (§18.8) is `https://sidecar.ur.io`. Its page Worker calls api, auth, evs and gkm across origins
-with its own token (§18.9's required hosts), so that origin joins api's, evs's and gkm's `cors_origins`.
+The key origin (§18.8) is `https://sidecar.ur.io`. Its page Worker calls api, auth, evs, gkm and feedback across
+origins with its own token (§18.9's required hosts), so that origin joins api's, evs's, gkm's and feedback's
+`cors_origins`.
 `auth.bringyour.com` is a name the lb routes to api (server/api/api.go), so api's list covers it; routing that name
 to api is the issuer's own rollout (server/IDP.md §12), which no fragment here adds. A service whose
 `cors_origins_from` names api takes the origin too.
@@ -110,7 +112,7 @@ A value only the owner knows, a production host's name, interface, router, route
 is written in a fragment's version as a placeholder beginning `fill-in-`, as a key or as a value.
 `sidecar_blocks_test.go` fills each with a synthetic value before it checks the fragment, and `apply-fragment`
 refuses a fragment that still holds one, naming its line, so the owner fills every one in first. `api.yml`,
-`dns.yml`, `dnssigner.yml`, `mxedge-platform.yml`, `searchsigner.yml` and `smtpedge.yml` hold them. A signer's
+`dns.yml`, `dnssigner.yml`, `feedback.yml`, `mxedge-platform.yml`, `searchsigner.yml` and `smtpedge.yml` hold them. A signer's
 service name, `dnssigner-<host>`, carries its host's name, so it is a placeholder key, filled in as `dnssigner-` and
 the host's short name.
 
