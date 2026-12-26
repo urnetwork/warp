@@ -151,6 +151,10 @@ Every new block follows §19.4 and D-OPS-1:
 
 ## Applying them
 
+`sidecarctl services missing <env> warp/services/sidecar-blocks/*.yml` says which blocks, secret files and config files
+the vault and the config still lack, how each is made and what stays off without it. It reads names alone, opens no
+secret, and ends with the commands that look at the hosts, the ports, the zone and the roles.
+
 Put every required `secret_files` entry in the vault before applying a fragment. tlsedge can start before
 `oauth-jwks-chg.json` is provisioned and refuses charge binds until it loads a key set. Deploy tlsedge after provisioning
 the file so warp mounts it. Run the edges playbook to set 65532:65532 ownership and 0400 mode for these files
@@ -219,8 +223,8 @@ leaves only the interfaces that already name the platform listener to it. Before
   signer in any version.
 - **The report host.** Fill in `mxedge-platform.yml` with the two hosts that carry `rpt.bringyour.com`'s two
   interfaces (W11, OPS-M5-02) and those interfaces' names.
-- **The vault files.** sockets: `socket-ticket-keys.yml` (§9.8; QD-902's `sidecarctl sockets ticket-keygen`, not
-  built yet, writes it), `internal-gate-sockets.yml`, `oauth-jwks-svc.json` and `file-clusters-sockets.yml` (its
+- **The vault files.** sockets: `socket-ticket-keys.yml` (§9.8; `sidecarctl sockets ticket-keygen` writes
+  it), `internal-gate-sockets.yml`, `oauth-jwks-svc.json` and `file-clusters-sockets.yml` (its
   MinIO user on the first metadata cluster, reading rev/ alone, which xops/main/ansible/FILE-CLUSTERS.md's playbook
   makes); dns: `internal-gate-dns.yml` for signed projection reads, `internal-verify.yml` with the edge class's and monitors' bearer digests, and
   `dns-key-windows-ur.network.json` from the first key ceremony; tlsedge and the router:
