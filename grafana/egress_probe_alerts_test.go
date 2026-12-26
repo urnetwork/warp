@@ -263,6 +263,20 @@ func TestEgressProbeRulesShape(t *testing.T) {
 					`< 0.4 *`, `[24h:30m]) >= 300)`,
 				},
 			},
+			{
+				uid: "exits-failing-after-roll", title: "ExitsFailingAfterRoll", service: "provider-pool", severity: "warn",
+				forPeriod: "5m", comparison: "gt", threshold: 3,
+				exprParts: []string{
+					`count by (env) (`,
+					// most site checks fail, small countries not judged
+					`{class="site",result="fail"}[15m]))`, `{class="site"}[15m])) >= 60) >= 0.7)`,
+					// and more than usual in that country
+					`[24h:30m]) >= 0.25)`,
+					// a roll is known by its starts, not by a version
+					`and on (env) count by (env, job) (process_start_time_seconds{job=~"connect|taskworker"} > time() - 10800)`,
+					`/ count by (env, job) (process_start_time_seconds{job=~"connect|taskworker"}) >= 0.1`,
+				},
+			},
 		},
 	}
 	for groupName, wantRules := range wantGroups {
@@ -947,6 +961,140 @@ func TestExitsFailingInManyCountriesEvaluate(t *testing.T) {
 		{name: "three countries down to 0.3", series: falling(3, 0.3, 90, 0), evalTime: "30h", fires: true},
 		{name: "three countries at 0.35 for 11 hours", series: falling(3, 0.35, 11*60, 0), evalTime: "30h", fires: true},
 		{name: "three countries with dead results only since a restart", series: restarted(3, false), evalTime: "30h", fires: true},
+	}
+	for i := range cases {
+		cases[i].seriesInterval = "1m"
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main"}, cases)
+}
+
+// One country's site checks as one taskworker counts them, a sample a minute:
+// perMinute checks, of which failShare(minute) fail.
+func egressSiteCheckSeries(country string, minutes int, perMinute float64, failShare func(minute int) float64) map[string]string {
+	ok := make([]float64, minutes+1)
+	fail := make([]float64, minutes+1)
+	for minute := 1; minute <= minutes; minute += 1 {
+		failed := math.Round(perMinute * failShare(minute))
+		ok[minute] = ok[minute-1] + perMinute - failed
+		fail[minute] = fail[minute-1] + failed
+	}
+	labels := `env="main",job="taskworker",instance="192.0.2.11",country="` + country + `",class="site"`
+	return map[string]string{
+		`urnetwork_egress_probe_health_checks_by_country_total{` + labels + `,result="ok"}`:   egressSamples(ok),
+		`urnetwork_egress_probe_health_checks_by_country_total{` + labels + `,result="fail"}`: egressSamples(fail),
+	}
+}
+
+// The start times of a job's processes, by the minute of the history each
+// starts at. One that starts at 0 is older than the history. All of them report
+// one and the same version.
+func egressProcessStartSeries(env string, job string, minutes int, startMinutes ...int) map[string]string {
+	series := map[string]string{}
+	for i, startMinute := range startMinutes {
+		labels := fmt.Sprintf(`{env="%s",job="%s",instance="%s-%s-%d"`, env, job, env, job, i)
+		before := ""
+		if 0 < startMinute {
+			before = fmt.Sprintf("_x%d ", startMinute)
+		}
+		series["process_start_time_seconds"+labels+"}"] = fmt.Sprintf("%s%d+0x%d", before, 60*startMinute, minutes-startMinute)
+		series["urnetwork_build_info"+labels+`,version="1"}`] = fmt.Sprintf("%s1+0x%d", before, minutes-startMinute)
+	}
+	return series
+}
+
+// count processes that start at startMinute.
+func egressStarts(startMinute int, count int) []int {
+	startMinutes := make([]int, count)
+	for i := range startMinutes {
+		startMinutes[i] = startMinute
+	}
+	return startMinutes
+}
+
+// The roll rule on 32 hours of five countries at 20 site checks a minute, of
+// which 0.3 usually fail, one at 0.6 and three small ones. At hour 26 a roll
+// begins, a group of connect every 10 minutes, and the failed share of four
+// countries rises to 0.5 and 20 minutes later to 0.85. The rule warns within 15
+// minutes of that, whether the roll brings a version or only restarts, and as
+// long as a start is less than 3 hours old. The roll without the rise, the rise
+// without a roll, after one process's restart or with a roll in another env
+// only, three countries, a country whose checks usually fail, small countries
+// and a rise to 0.65 are quiet.
+func TestExitsFailingAfterRollEvaluate(t *testing.T) {
+	t.Parallel()
+	rule := egressProbeRule(t, "provider-pool", "exits-failing-after-roll")
+	const minutes = 32 * 60
+	const roll = 26 * 60
+	usual := func(share float64) func(minute int) float64 {
+		return func(int) float64 { return share }
+	}
+	// the shape of a rise that begins with a roll: half fail, then most of them
+	rise := func(share float64) func(minute int) float64 {
+		return func(minute int) float64 {
+			switch {
+			case minute <= roll:
+				return 0.3
+			case minute <= roll+20:
+				return 0.5
+			default:
+				return share
+			}
+		}
+	}
+	// the first count of the five countries rise
+	checks := func(count int, share float64) map[string]string {
+		histories := []map[string]string{
+			egressSiteCheckSeries("usually-failing", minutes, 20, func(minute int) float64 {
+				return max(0.6, rise(0.8)(minute))
+			}),
+		}
+		for i := range 5 {
+			failShare := usual(0.3)
+			if i < count {
+				failShare = rise(share)
+			}
+			histories = append(histories, egressSiteCheckSeries(fmt.Sprintf("x%c", 'a'+i), minutes, 20, failShare))
+		}
+		for i := range 3 {
+			histories = append(histories, egressSiteCheckSeries(fmt.Sprintf("small-%c", 'a'+i), minutes, 3, func(minute int) float64 {
+				if roll < minute {
+					return 1
+				}
+				return 0
+			}))
+		}
+		return egressMerge(histories...)
+	}
+	// ten connect processes and eleven taskworkers from before the history
+	old := egressMerge(
+		egressProcessStartSeries("main", "connect", minutes, egressStarts(0, 10)...),
+		egressProcessStartSeries("main", "taskworker", minutes, egressStarts(0, 11)...),
+	)
+	starts := func(job string, startMinutes ...int) map[string]string {
+		return egressMerge(old, egressProcessStartSeries("main", job, minutes, startMinutes...))
+	}
+	// two processes each 10 minutes from the roll's start, five times: the last
+	// at roll+40
+	connectRoll := starts("connect", roll, roll, roll+10, roll+10, roll+20, roll+20, roll+30, roll+30, roll+40, roll+40)
+	at := func(fromMinute int, toMinute int) []string {
+		evalTimes := []string{}
+		for minute := fromMinute; minute <= toMinute; minute += 5 {
+			evalTimes = append(evalTimes, fmt.Sprintf("%dm", minute))
+		}
+		return evalTimes
+	}
+	cases := []promtoolAlertCase{
+		{name: "a rise in four countries with a roll, before most checks fail", series: egressMerge(checks(4, 0.85), connectRoll), evalTimes: at(25*60, roll+20)},
+		{name: "a rise in four countries with a roll, from 15 minutes later to 3 hours after the last start", series: egressMerge(checks(4, 0.85), connectRoll), evalTimes: at(roll+35, roll+40+175), fires: true},
+		{name: "the rule ends by itself 3 hours after the last start", series: egressMerge(checks(4, 0.85), connectRoll), evalTimes: at(roll+40+180, minutes)},
+		{name: "a quiet roll", series: egressMerge(checks(0, 0), connectRoll), evalTimes: at(25*60, minutes)},
+		{name: "the same rise without a roll", series: egressMerge(checks(4, 0.85), old), evalTimes: at(25*60, minutes)},
+		{name: "one taskworker restarted by itself", series: egressMerge(checks(4, 0.85), starts("taskworker", roll)), evalTimes: at(25*60, minutes)},
+		{name: "a roll in another env", series: egressMerge(checks(4, 0.85), old, egressProcessStartSeries("other", "connect", minutes, egressStarts(roll, 10)...)), evalTimes: at(25*60, minutes)},
+		{name: "one group of connect", series: egressMerge(checks(4, 0.85), starts("connect", roll, roll)), evalTimes: at(roll+35, roll+175), fires: true},
+		{name: "a roll of the taskworkers", series: egressMerge(checks(5, 0.85), starts("taskworker", egressStarts(roll, 4)...)), evalTimes: at(roll+35, roll+175), fires: true},
+		{name: "three countries", series: egressMerge(checks(3, 0.85), connectRoll), evalTimes: at(25*60, minutes)},
+		{name: "a rise to 0.65", series: egressMerge(checks(5, 0.65), connectRoll), evalTimes: at(25*60, minutes)},
 	}
 	for i := range cases {
 		cases[i].seriesInterval = "1m"

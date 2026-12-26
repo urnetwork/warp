@@ -839,3 +839,73 @@ groups:
           summary: "Exits in {{ $values.A }} countries of {{ $labels.env }} began to fail together: working check results there are below 0.4 of their usual level. Clients that pick these countries may get exits that don't work."
           description: "Three countries at once are rarely chance. Look first at two things. (1) Is a roll in progress, or did one end in the last hours? Compare the start with the versions running (connect, taskworker, api); a change that let more clients connect or provide can overload exits hours after the roll, so hold the roll and look at what it changed. (2) Is it one operator or many? provider_egress_health_history of the last hour for the countries that fell, split by network and by hosting company. One operator in several countries points at that operator's hosts or at how many of its clients share an address (urnetwork_provider_intent_slot_decisions_total: did over_limit stop?); many operators point at our side: the checks (EgressProbeTurnsStalled, EgressProbeDnsAttemptsFailing) or the path (EdgeTcpRetransmitsHigh). The countries: sum by (country) (increase(urnetwork_egress_probe_health_results_total{state!=\"dead\"}[30m])) over the last day. The alert also goes quiet after about half a day at the lower level, once the median has followed it: check the countries before you call it over."
         isPaused: false
+
+      # working exits lost in several countries right after a roll: the failed
+      # share of the site checks through exits in 15 minutes, by country, at
+      # 0.7 or more and 0.25 or more above the country's own median of the last
+      # 24 hours. four countries or more for 5 minutes warn, while a roll is
+      # running and for 3 hours after its last start. a roll can let in exits,
+      # or put a load on them, that then fail together; it can still be held in
+      # its first minutes. ExitsFailingInManyCountries waits about an hour, and
+      # catches the same without a roll.
+      #
+      # a roll is a tenth or more of the connect processes, or of the
+      # taskworkers, that started within the last 3 hours. it is the start that
+      # counts, not the version: a restart onto the same version moves clients
+      # to other exits just as well. a restarted host counts as well. one
+      # process that restarts by itself is less than a tenth of a fleet; in a
+      # very small one it counts as a roll.
+      # the rule ends by itself 3 hours after the last of these starts, also
+      # while exits still fail: from then on they are
+      # ExitsFailingInManyCountries' and CountryExitsCollapsed's.
+      #
+      # without a roll the rise alone isn't enough: a country's exits also fail
+      # for reasons of their own. four countries, not three: a few can rise by
+      # chance beside a roll. a country with fewer than 60 site checks in 15
+      # minutes is not judged, and one whose checks usually fail nearly that
+      # often doesn't count.
+      - uid: exits-failing-after-roll
+        title: ExitsFailingAfterRoll
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                count by (env) (
+                (sum by (env, country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class="site",result="fail"}[15m]))
+                / (sum by (env, country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class="site"}[15m])) >= 60) >= 0.7)
+                - quantile_over_time(0.5, (sum by (env, country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class="site",result="fail"}[15m]))
+                / (sum by (env, country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class="site"}[15m])) >= 60))[24h:30m]) >= 0.25)
+                and on (env) count by (env, job) (process_start_time_seconds{job=~"connect|taskworker"} > time() - 10800)
+                / count by (env, job) (process_start_time_seconds{job=~"connect|taskworker"}) >= 0.1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: provider-pool, severity: warn}
+        annotations:
+          summary: "During or right after a roll, exits in {{ $values.A }} countries of {{ $labels.env }} began to fail together: 7 of 10 site checks or more fail there. Clients that pick these countries may get exits that don't work."
+          description: "If a roll is running, hold it first: start no further group, and don't undo anything yet. Then find what the roll changed about who is on offer (which providers are let in, how many clients an exit may get, the order of a list) or about the checks themselves. (1) Which processes started, and when: process_start_time_seconds of connect and taskworker beside the countries' rise. (2) One operator or many: provider_egress_health_history of the last hour for the countries that rose, split by network and by hosting company. Many operators point at our side: the checks (EgressProbeTurnsStalled, EgressProbeDnsAttemptsFailing) or the path (EdgeTcpRetransmitsHigh). (3) If the change can be switched off by its setting, switch it off; else go back to the version before in the groups that have the new one. The countries: sum by (country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class=\"site\",result=\"fail\"}[15m])) / sum by (country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class=\"site\"}[15m])). The alert ends 3 hours after the last start even if exits still fail: look at the countries before you go on with the roll."
+        isPaused: false
