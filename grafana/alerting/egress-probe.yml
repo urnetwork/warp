@@ -25,7 +25,7 @@
 # or more, and a grafana roll leaves recent data unreadable for 5-10 minutes,
 # which none of these windows notices. a missing series is not these rules'
 # to report (noDataState OK): with no taskworker exporting, other rules see
-# the outage.
+# the outage. ExtenderProbeNoResults alone also warns when its series ends.
 #
 # only rules are provisioned here. the slack contact point that
 # `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
@@ -517,6 +517,58 @@ groups:
         annotations:
           summary: "More than 30% of the prober's checks of active extenders in {{ $labels.env }} failed over the last hour (share {{ $values.A }}): extenders fail fleet-wide, and the prober will revoke them."
           description: "Look first at urnetwork_taskworker_extender_probe_results_total by ip_version, then the prober's control checks (urnetwork_taskworker_extender_probe_control_total) and revocations (urnetwork_taskworker_extender_probe_revocations_total); one network's extenders or one family point at that network or that family's path."
+        isPaused: false
+
+      # no result at all from the uptime prober's checks of active extenders,
+      # by family, over 30 minutes: the prober stopped, its passes check
+      # nothing, or its counter is gone. ExtenderProbeFailuresHigh is then
+      # quiet, and extenders that are gone stay in the directory. a held
+      # failure is a result. a pass starts five minutes after the last one and
+      # may take ten, so 30 minutes hold at least one, also while the
+      # taskworkers are replaced. a family is judged when it had a result in
+      # the last 7 days: where its counter ended it stands at 0, not missing.
+      # an env with no extender online for 30 minutes has nothing to check;
+      # where that gauge is missing too, it is judged.
+      - uid: extender-probe-no-results
+        title: ExtenderProbeNoResults
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (sum by (env, ip_version) (increase(urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active"}[30m]))
+                or 0 * sum by (env, ip_version) (last_over_time(urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active"}[7d])))
+                unless on (env) (max by (env) (max_over_time(urnetwork_stats_online_extenders{job="taskworker"}[30m])) == 0)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: extender, severity: warn}
+        annotations:
+          summary: "The uptime prober in {{ $labels.env }} has had no result from any active IPv{{ $labels.ip_version }} extender for over 30 minutes: extenders are not being checked, and those that are gone stay listed."
+          description: "Look first at the taskworkers' logs for [extenderprobe] (no root key and no api host pause the probes) and whether the ExtenderProbe task still runs. Then urnetwork_taskworker_extender_probe_passes_total: with no passes either, the task did not run, is paused or found no active address; passes without results ended before any check. With every taskworker series missing, look at the taskworkers and their metrics push first. One family alone: urnetwork_stats_online_extenders_by_ip_family shows whether it still has extenders."
         isPaused: false
 
       # online extenders over the last 30 minutes against their median over
