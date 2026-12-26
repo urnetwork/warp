@@ -194,6 +194,22 @@ func TestEgressProbeRulesShape(t *testing.T) {
 					`[7d:1h] offset 1d)`,
 				},
 			},
+			{
+				uid: "provider-full-test-behind", title: "ProviderFullTestBehind", service: "egress-probe", severity: "warn",
+				forPeriod: "30m", comparison: "lt", threshold: 0.9,
+				exprParts: []string{
+					// identical in every taskworker: the largest copy, never the sum
+					`max by (env) (urnetwork_stats_provider_full_test_target_age_share{job="taskworker"})`,
+					// a schedule nobody advances counts as 0
+					`< bool 3600)`,
+					// the 8-hour stages by name, 10 hours after they began
+					`max by (env, stage) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage=~"offer_8h|all_8h"}) == 1`,
+					`> 36000)`,
+					// any other that has not ended after three days
+					`0 * (max by (env, stage) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage!~"offer_8h|all_8h"}) == 1)`,
+					`> 259200)`,
+				},
+			},
 		},
 		"extender-probe": {
 			{
@@ -1193,4 +1209,51 @@ func TestEgressProbeStepFailureRiseEvaluate(t *testing.T) {
 		{name: "connect at 0.4", series: history(0, 0.24, with(map[string]float64{"connect": 0.40})), evalTime: "216h", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "step": "connect"}, connectCases)
+}
+
+// The full test's share within 8 hours is judged only in the 8-hour stages
+// and from 10 hours after the stage began, and the alert names the stage. A
+// status nobody renews is 0, and so is an earlier stage that does not end.
+func TestProviderFullTestBehindEvaluate(t *testing.T) {
+	t.Parallel()
+	rule := egressProbeRule(t, "egress-probe", "provider-full-test-behind")
+	// a history of 96 hours, the stage begun at hour stageHour, the status
+	// renewed until hour updatedHour
+	history := func(stage string, stageHour float64, updatedHour float64, share ...egressStretch) map[string]string {
+		series := egressStatsGauge("urnetwork_stats_provider_full_test_target_age_share", "", share...)
+		for _, name := range []string{"offer_24h", "offer_8h", "all_8h"} {
+			value := 0.0
+			if name == stage {
+				value = 1
+			}
+			series = egressMerge(series, egressStatsGauge("urnetwork_stats_provider_full_test_stage", `,stage="`+name+`"`, egressStretch{96, value}))
+		}
+		updated := []float64{}
+		for i := 0; i <= 96*3600/egressProbeSampleSeconds; i++ {
+			updated = append(updated, math.Min(float64(i*egressProbeSampleSeconds), updatedHour*3600))
+		}
+		series = egressMerge(series, egressStatsGauge("urnetwork_stats_provider_full_test_stage_start_timestamp_seconds", "", egressStretch{96, stageHour * 3600}))
+		for key := range egressStatsGauge("urnetwork_stats_provider_full_test_updated_timestamp_seconds", "", egressStretch{96, 0}) {
+			series[key] = egressSamples(updated)
+		}
+		return series
+	}
+	for stage, cases := range map[string][]promtoolAlertCase{
+		"offer_8h": {
+			{name: "nearly all", series: history("offer_8h", 1, 96, egressStretch{96, 0.95}), evalTime: "24h"},
+			{name: "8 of 10 for an hour", series: history("offer_8h", 1, 96, egressStretch{23, 0.95}, egressStretch{73, 0.8}), evalTime: "24h", fires: true},
+		},
+		"all_8h": {
+			{name: "the stage is 9 hours old", series: history("all_8h", 15, 96, egressStretch{96, 0.6}), evalTime: "24h"},
+			{name: "short of it for 20 minutes", series: history("all_8h", 1, 96, egressStretch{23.75, 0.95}, egressStretch{72.25, 0.8}), evalTime: "24h"},
+			{name: "the last stage as well", series: history("all_8h", 12, 96, egressStretch{96, 0.6}), evalTime: "24h", fires: true},
+			{name: "nobody advances the schedule", series: history("all_8h", 1, 20, egressStretch{96, 0.95}), evalTime: "24h", fires: true},
+		},
+		"offer_24h": {
+			{name: "the first stage tests less often", series: history("offer_24h", 1, 96, egressStretch{96, 0.3}), evalTime: "72h"},
+			{name: "it does not end", series: history("offer_24h", 1, 96, egressStretch{96, 0.3}), evalTime: "74h", fires: true},
+		},
+	} {
+		evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "stage": stage}, cases)
+	}
 }
