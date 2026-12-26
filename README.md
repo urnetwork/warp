@@ -270,6 +270,17 @@ A new config version restarts every running service that mounts config, so it ta
 Each host keeps every config version it was given as a whole directory. A file that did not change since the newest version on the host is a hard link to that version's file, and only the other files are copied. So never edit a file of a published version on a host: that would change it in the other versions that link to it, and editors such as `vim` and `nano` do write into the linked file. Deleting a whole version is safe. `config/all/models/`, whose files are several GB, is in a layer of its own in the config-updater image, so a host pulls and stores it again only when the models change. The `community` env gets no models.
 
 
+### Changing one switch on running services
+
+A running block never sees a config version newer than the one it started with, so an edit of `config/<env>/sidecar.yml` closes nothing by itself. One switch is changed like this:
+
+1. Change it in `config/<env>/sidecar.yml`, and build and deploy the config so that nothing restarts: `warpctl build <env> warp/config-updater/Makefile --config_restart=no`, then `warpctl deploy <env> config-updater <version> --percent=100 --timeout 0`. Never leave out `--config_restart=no`: without it every block on every host restarts at once.
+2. On each host, wait until `$WARP_HOME/config/<version>` is there (`Config version ... is complete.` in the log of `warp-<env>-config-updater-main`).
+3. On that host, restart only the blocks that read the switch: `sudo systemctl restart warp-<env>-<service>-<block>`. The new container starts on the newest config version, and the old one drains. Go host by host when opening. When closing in an emergency don't wait for a slow host: do steps 2 and 3 on each host by itself.
+
+A config version can't be taken back: the newest one on the host always counts, also for a container that restarts on an older release. To go back, build a new config version with the old content.
+
+
 ## What is vault?
 
 This is where you put sensistive files that should never be in a docker repo. These are usually stored in some encrypoted way and set up on the target host in some secure way.
