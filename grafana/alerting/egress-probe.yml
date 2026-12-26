@@ -472,11 +472,13 @@ groups:
       # whose cadence is 8 hours, and each from 10 hours after it began, since
       # the stage before it tested less often or fewer providers. a stop (web
       # checks behind, failed downloads, the day's limit) does not begin the
-      # stage again, so a stop that lasts is seen here. the status is
-      # published by one taskworker and reported by all, so the largest copy;
-      # one that nobody has renewed for an hour counts as 0, as a schedule
-      # that has stopped tests nobody. until the server exports the series the
-      # rule reads nothing and stays quiet.
+      # stage again, so a stop that lasts is seen here. an earlier stage ends
+      # by itself after a full pass, a day or two; one that has not after three
+      # days counts as 0, since the schedule then never gets to 8 hours. the
+      # status is published by one taskworker and reported by all, so the
+      # largest copy; one that nobody has renewed for an hour counts as 0, as a
+      # schedule that has stopped tests nobody. until the server exports the
+      # series the rule reads nothing and stays quiet.
       - uid: provider-full-test-behind
         title: ProviderFullTestBehind
         condition: B
@@ -487,10 +489,13 @@ groups:
             model:
               editorMode: code
               expr: >-
-                max by (env) (urnetwork_stats_provider_full_test_target_age_share{job="taskworker"})
-                * on (env) (time() - max by (env) (urnetwork_stats_provider_full_test_updated_timestamp_seconds{job="taskworker"}) < bool 3600)
-                and on (env) max by (env) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage=~"offer_8h|all_8h"}) == 1
-                and on (env) time() - max by (env) (urnetwork_stats_provider_full_test_stage_start_timestamp_seconds{job="taskworker"}) > 36000
+                ((max by (env, stage) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage=~"offer_8h|all_8h"}) == 1)
+                * on (env) group_left() max by (env) (urnetwork_stats_provider_full_test_target_age_share{job="taskworker"})
+                * on (env) group_left() (time() - max by (env) (urnetwork_stats_provider_full_test_updated_timestamp_seconds{job="taskworker"}) < bool 3600)
+                and on (env) time() - max by (env) (urnetwork_stats_provider_full_test_stage_start_timestamp_seconds{job="taskworker"}) > 36000)
+                or
+                (0 * (max by (env, stage) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage!~"offer_8h|all_8h"}) == 1)
+                and on (env) time() - max by (env) (urnetwork_stats_provider_full_test_stage_start_timestamp_seconds{job="taskworker"}) > 259200)
               instant: true
               range: false
               intervalMs: 1000
@@ -516,8 +521,8 @@ groups:
         for: 30m
         labels: {service: egress-probe, severity: warn}
         annotations:
-          summary: "Only {{ $values.A }} of the providers in {{ $labels.env }} (as a share, 0.9 is the floor) had a full test in the last 8 hours. Provider speeds are getting old; nobody loses a place through this."
-          description: "Look at the full test row of the provider quality probes dashboard. If it names a stop: overdue means the web checks themselves are behind (EgressProbeTurnsStalled), failures that over 40 % of the downloads of the last half hour failed (urnetwork_url_probe_downloads_by_site_total by host and outcome: one host or all?), day_limit that the day's downloads are used up until 00:00 UTC, offer that no complete score export has published the providers on offer. With no stop and a share that falls, the web checks don't reach the providers often enough or most of them fail before the download. A share of 0 with no change in the panels means the schedule has not been advanced for an hour: the taskworker with url probe shard 0."
+          summary: "Only {{ $values.A }} of the providers in {{ $labels.env }} (as a share, 0.9 is the floor) had a full test in the last 8 hours, in stage {{ $labels.stage }}. Provider speeds are getting old; nobody loses a place through this."
+          description: "Look at the full test row of the provider quality probes dashboard. If it names a stop: overdue means the web checks themselves are behind (EgressProbeTurnsStalled), failures that over 40 % of the downloads of the last half hour failed (urnetwork_url_probe_downloads_by_site_total by host and outcome: one host or all?), day_limit that the day's downloads are used up until 00:00 UTC, offer that no complete score export has published the providers on offer. With no stop and a share that falls, the web checks don't reach the providers often enough or most of them fail before the download. A share of 0 in a stage other than offer_8h and all_8h means that this stage has not ended in three days: it was stopped for longer than it ran, its downloads kept failing, or its providers were not all tested. A share of 0 with no change in the panels means the schedule has not been advanced for an hour: the taskworker with url probe shard 0."
         isPaused: false
 
   - orgId: 1
