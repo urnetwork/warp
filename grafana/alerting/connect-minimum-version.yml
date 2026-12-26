@@ -15,8 +15,8 @@
 # the processes with a minimum beside all that report.
 #
 # The rule compares counts of processes rather than the count of what the
-# minimum applies to, which is rightly zero for days. It is quiet on missing
-# data: no connect process at all is another rule's to report.
+# minimum applies to, which can rightly be zero. It is quiet on missing data:
+# no connect process at all is another rule's to report.
 #
 # only rules are provisioned here. the slack contact point that
 # `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
