@@ -737,6 +737,9 @@ type WarpStatusResponse struct {
 	// set by a front that answers an lb status route itself in place of an
 	// nginx lb; see warpStatusFrontLbAlt
 	Front string `json:"front"`
+	// the live switches the block goes by (switches_cmd.go); nil from a program
+	// that knows none
+	Switches *string `json:"switches"`
 }
 
 // The front of connect's lb_alt status answer on an lb interface it fronts
