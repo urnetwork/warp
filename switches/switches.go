@@ -61,8 +61,8 @@ const restoreHoldName = "restore_hold"
 
 // All is every switch that can be sent live. Each opens and closes at a running
 // service. Left out on purpose:
-//   - own_storage can't be closed again: one process that reads it on starts the
-//     rule in the database for good.
+//   - that a network whose plan keeps its own storage does so is no switch at
+//     all (owner decision 1493), so nothing here can turn it off.
 //   - dnsedge and evs's blocks are read as a block starts.
 //   - format2's purge and drop and downgrade_grace delete, and reseed belongs to
 //     a restore after the loss of a site.
@@ -85,6 +85,7 @@ var All = []Switch{
 	{Name: "bridge", Closing: "clients are no longer told of Bridge"},
 	{Name: "certs", Closing: "no certificate is ordered or renewed"},
 	{Name: "storage_move", Closing: "no network moves its storage to our servers"},
+	{Name: "plan_limits", Closing: "no plan's limit stops anybody; the guards against abuse and mail's daily amounts stay"},
 	{Name: "escrow_draw_order", Closing: "today's draw order; the server refuses while a Team's credit runs"},
 	{Name: restoreHoldName, Closing: "during a restore: api answers no public route, for every product"},
 }
