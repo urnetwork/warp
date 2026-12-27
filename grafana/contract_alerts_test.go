@@ -34,10 +34,9 @@ func TestContractFailureAlertsUseLosslessBoundedCounter(t *testing.T) {
 // baselines, so each has its rule, and each summary names what its rule
 // compares. companion=false (2026-11-05..11-19, the rule's 5-minute rate)
 // levels off at 12,000-25,400/min since 11-16 and keeps its fixed 40000/min.
-// companion=true moves with the platform's contracts: its rule compares each
-// job's share of its own create_contract frames with 10%, and fires only
-// above 6000/min as well (2026-09-27..12-10: at most 6.44% and 5,635/min held
-// for 5 minutes).
+// companion=true also counts the side messages of clients, which follow the
+// clients and not the contracts: its rule compares each job's share of its own
+// create_contract frames with 25%, and fires only above 6000/min as well.
 func TestContractMissingCompanionOriginRulesShape(t *testing.T) {
 	group, ok := loadProvisionedAlertGroups(t, "alerting/contract-failures.yml")["contract-failures"]
 	if !ok || group.Folder != "urnetwork alerts" || group.Interval != "1m" {
@@ -61,11 +60,11 @@ func TestContractMissingCompanionOriginRulesShape(t *testing.T) {
 			expr: `100 * ` + requestedFailures +
 				` / sum by (env, job) (rate(urnetwork_connect_control_frames_total{message="create_contract"}[5m]))` +
 				` and on (env, job) (` + requestedFailures + ` * 60 > 6000)`,
-			threshold: 10,
+			threshold: 25,
 			summary: []string{
 				"{{ $labels.job }} companion=true",
 				"{{ $values.A }}% of its create_contract frames",
-				"over 10% and 6000/min",
+				"over 25% and 6000/min",
 			},
 		},
 	} {
@@ -134,14 +133,12 @@ func counterSamples(segments ...counterSegment) string {
 // spike over 40000/min, fire; a spike shorter than the 5 minutes the rule
 // holds, or the other partition's rate, does not.
 //
-// companion=true, against the api's create_contract frames: the highest
-// 5-minute holds since 12-09 (5,635/min at 84,130 frames/min, 6.7%) stay
-// quiet; the fixed 4000/min fired on them. So does a rate that grows with the
-// frames past 6000/min, and a share past 10% of fewer frames that stays under
-// 6000/min. 15% of 90,000 frames/min for 10 minutes fires, beside a busier
-// job's frames too, since each job's share is of its own frames; for 4
-// minutes, through an api process restart, or in the other partition, it
-// does not.
+// companion=true, against the api's create_contract frames: a level that stays
+// while the frames halve is quiet, so is a rate that grows with the frames past
+// 6000/min, and a share past 25% of few frames that stays under 6000/min. 30%
+// of 90,000 frames/min for 10 minutes fires, beside a busier job's frames too,
+// since each job's share is of its own frames; for 4 minutes, through an api
+// process restart, or in the other partition, it does not.
 func TestContractMissingCompanionOriginAlertsEvaluate(t *testing.T) {
 	t.Parallel()
 	group := loadProvisionedAlertGroups(t, "alerting/contract-failures.yml")["contract-failures"]
@@ -192,19 +189,19 @@ func TestContractMissingCompanionOriginAlertsEvaluate(t *testing.T) {
 			{name: "requested companions at 50,000 a minute", series: merge(fallbackPlateau, missing("true", counterSegment{50000, 60}), apiFrames), evalTime: "60m"},
 		},
 		"contract-missing-origin-requested-spike": {
-			{name: "the highest holds since 12-09", series: merge(fallbackPlateau,
-				missing("true", counterSegment{5635, 60}), frames("api", counterSegment{84130, 60})), evalTime: "60m"},
+			{name: "a level that stays while the frames halve", series: merge(fallbackPlateau,
+				missing("true", counterSegment{8000, 60}), frames("api", counterSegment{80000, 30}, counterSegment{40000, 30})), evalTime: "60m"},
 			{name: "a rate that grows with the frames", series: merge(
-				missing("true", counterSegment{9000, 60}), frames("api", counterSegment{200000, 60})), evalTime: "60m"},
-			{name: "a share raised by fewer frames", series: merge(
-				missing("true", counterSegment{4500, 60}), frames("api", counterSegment{30000, 60})), evalTime: "60m"},
-			{name: "15% for 10 minutes", series: merge(
-				missing("true", counterSegment{3600, 50}, counterSegment{13500, 10}), apiFrames), evalTime: "60m", fires: true},
-			{name: "15% for 10 minutes beside a busier job's frames", series: merge(
-				missing("true", counterSegment{3600, 50}, counterSegment{13500, 10}), apiFrames,
+				missing("true", counterSegment{30000, 60}), frames("api", counterSegment{200000, 60})), evalTime: "60m"},
+			{name: "a high share of few frames", series: merge(
+				missing("true", counterSegment{4500, 60}), frames("api", counterSegment{10000, 60})), evalTime: "60m"},
+			{name: "30% for 10 minutes", series: merge(
+				missing("true", counterSegment{3600, 50}, counterSegment{27000, 10}), apiFrames), evalTime: "60m", fires: true},
+			{name: "30% for 10 minutes beside a busier job's frames", series: merge(
+				missing("true", counterSegment{3600, 50}, counterSegment{27000, 10}), apiFrames,
 				frames("proxy", counterSegment{400000, 60})), evalTime: "60m", fires: true},
-			{name: "15% for 4 minutes", series: merge(
-				missing("true", counterSegment{3600, 50}, counterSegment{13500, 4}, counterSegment{3600, 6}), apiFrames), evalTime: "60m"},
+			{name: "30% for 4 minutes", series: merge(
+				missing("true", counterSegment{3600, 50}, counterSegment{27000, 4}, counterSegment{3600, 6}), apiFrames), evalTime: "60m"},
 			{name: "an api process restarts", series: map[string]string{
 				missingOriginCounter("true", "a1"):      counterSamples(counterSegment{1800, 30}) + " " + counterSamples(counterSegment{1800, 29}),
 				missingOriginCounter("true", "a2"):      counterSamples(counterSegment{1800, 60}),
