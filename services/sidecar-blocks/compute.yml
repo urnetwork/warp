@@ -7,10 +7,11 @@
 # the {cmpa} instance's credentials, a Redis of its own with persistence off and outside every backup
 # (redis-compute-admissions.yml, §14.4); the areas' own files, read only when each area asks, the provider adapters'
 # credentials (compute-providers.yml, §4.6), K_P's rate-limited signer key (compute-gamma-signer.yml, §10.5) and the mTLS
-# client to searchsigner (compute-searchsigner-client.yml, §21.5); and its push-only metrics credential (QD-249). The
-# tunnel's WebSocket (GET /v1/tunnel, §5.7) makes it a websocket service, which warp keeps apart from streamable_paths:
-# no compute request body streams, and its answers stream as SSE, which the engine marks unbuffered. One per-address
-# limit covers the whole service, as W2's evs one does. sidecar-blocks/README.md says how a fragment reaches
+# client to searchsigner (compute-searchsigner-client.yml, §21.5, which names both of the signer's hosts, tried in
+# turn); and its push-only metrics credential (QD-249). The tunnel's WebSocket (GET /v1/tunnel, §5.7) makes it a
+# websocket service, which warp keeps apart from streamable_paths: no compute request body streams, and its answers
+# stream as SSE, which the engine marks unbuffered. One per-address limit covers the whole service, as W2's evs one
+# does. sidecar-blocks/README.md says how a fragment reaches
 # services.yml. The design names none of these files; each name is the plan's (proposed).
 version:
     services:

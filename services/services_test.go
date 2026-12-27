@@ -1823,6 +1823,30 @@ func TestLoadServicesConfigAcceptsATlsSplit(t *testing.T) {
 	}
 }
 
+// A host whose interfaces are all transparent runs no lb and renders no split, so it needs no tlsedge: the proxy's
+// hosts and the search signer's, which their host_services keep to their own service. One front among its interfaces
+// and the split is there, and the service must be too.
+func TestLoadServicesConfigAsksNoTlsEdgeOfATransparentHost(t *testing.T) {
+	directYaml := strings.NewReplacer(
+		"    services:\n", "    host_services:\n      direct-0.example.com: [web]\n    services:\n",
+		"        edge-1.example.com:\n", "        direct-0.example.com:\n          eth0: {transparent: true}\n        edge-1.example.com:\n",
+	).Replace(tlsSplitServicesYaml)
+	servicesConfig, err := loadInlineServicesConfig(t, directYaml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hosts := HostsForService(servicesConfig.Latest(), "tlsedge"); !slices.Equal(hosts, []string{"edge-0.example.com", "edge-1.example.com"}) {
+		t.Errorf("tlsedge runs on %q", hosts)
+	}
+	frontYaml := strings.Replace(directYaml, "          eth0: {transparent: true}\n", "          eth0: {transparent: true}\n          eth1: {}\n", 1)
+	if frontYaml == directYaml {
+		t.Fatal("the document's transparent interface moved")
+	}
+	if _, err := loadInlineServicesConfig(t, frontYaml); err == nil || !strings.Contains(err.Error(), "does not run on lb host direct-0.example.com") {
+		t.Errorf("a front beside the transparent interface with no tlsedge on the host: %v", err)
+	}
+}
+
 // Each split the lb cannot render is refused at load, with its positive twin
 // the document above.
 func TestLoadServicesConfigRejectsABrokenTlsSplit(t *testing.T) {
