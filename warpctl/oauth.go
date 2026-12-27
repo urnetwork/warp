@@ -51,6 +51,8 @@ import (
 
 	"github.com/docopt/docopt-go"
 	"gopkg.in/yaml.v3"
+
+	"github.com/urnetwork/warp/yamlerror"
 )
 
 const oauthSignerAlg = "ES256"
@@ -298,7 +300,7 @@ var oauthSignerKeyItemRe = regexp.MustCompile(`^(\s*)- `)
 func insertOauthSignerKey(authYml []byte, kid string, createTime time.Time) ([]byte, error) {
 	var before oauthAuthYml
 	if err := yaml.Unmarshal(authYml, &before); err != nil {
-		return nil, err
+		return nil, yamlerror.Decode("auth.yml", authYml, &before, err)
 	}
 	if before.Oauth == nil {
 		return nil, fmt.Errorf("no oauth section; %s", oauthConfigGuidance())
@@ -383,7 +385,7 @@ func insertOauthSignerKey(authYml []byte, kid string, createTime time.Time) ([]b
 
 	var after oauthAuthYml
 	if err := yaml.Unmarshal(editedAuthYml, &after); err != nil {
-		return nil, fmt.Errorf("the edit produced invalid yaml: %w", err)
+		return nil, fmt.Errorf("the edit produced invalid yaml: %w", yamlerror.Decode("auth.yml", editedAuthYml, &after, err))
 	}
 	if after.Oauth == nil || len(after.Oauth.SignerKeys) != len(before.Oauth.SignerKeys)+1 {
 		return nil, fmt.Errorf("the edit did not add a signer key")
