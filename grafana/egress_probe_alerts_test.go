@@ -215,7 +215,7 @@ func TestEgressProbeRulesShape(t *testing.T) {
 				forPeriod: "1h", comparison: "gt", threshold: 0.25,
 				exprParts: []string{
 					// a site rests when most taskworkers say so, and each site weighs the same
-					`avg by (env) (avg by (env, host) (urnetwork_provider_download_site_at_rest{job="taskworker"}) > bool 0.5)`,
+					`avg by (env) (avg by (env, site_host) (urnetwork_provider_download_site_at_rest{job="taskworker"}) > bool 0.5)`,
 				},
 			},
 		},
@@ -1279,7 +1279,7 @@ func TestProviderDownloadSitesAtRestEvaluate(t *testing.T) {
 			if i < count {
 				stretches = []egressStretch{{6 - hours, 0}, {hours, 1}}
 			}
-			series = egressMerge(series, egressStatsGauge("urnetwork_provider_download_site_at_rest", fmt.Sprintf(`,host="site%d.example"`, i), stretches...))
+			series = egressMerge(series, egressStatsGauge("urnetwork_provider_download_site_at_rest", fmt.Sprintf(`,site_host="site%d.example"`, i), stretches...))
 		}
 		return series
 	}
