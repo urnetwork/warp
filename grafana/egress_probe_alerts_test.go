@@ -194,6 +194,22 @@ func TestEgressProbeRulesShape(t *testing.T) {
 					`[7d:1h] offset 1d)`,
 				},
 			},
+			{
+				uid: "provider-full-test-behind", title: "ProviderFullTestBehind", service: "egress-probe", severity: "warn",
+				forPeriod: "30m", comparison: "lt", threshold: 0.9,
+				exprParts: []string{
+					// identical in every taskworker: the largest copy, never the sum
+					`max by (env) (urnetwork_stats_provider_full_test_target_age_share{job="taskworker"})`,
+					// a schedule nobody advances counts as 0
+					`< bool 3600)`,
+					// the 8-hour stages by name, 10 hours after they began
+					`max by (env, stage) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage=~"offer_8h|all_8h"}) == 1`,
+					`> 36000)`,
+					// any other that has not ended after three days
+					`0 * (max by (env, stage) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage!~"offer_8h|all_8h"}) == 1)`,
+					`> 259200)`,
+				},
+			},
 		},
 		"extender-probe": {
 			{
@@ -201,6 +217,17 @@ func TestEgressProbeRulesShape(t *testing.T) {
 				forPeriod: "15m", comparison: "gt", threshold: 0.3,
 				exprParts: []string{
 					`urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active",result="failed"}[1h]`,
+				},
+			},
+			{
+				uid: "extender-probe-no-results", title: "ExtenderProbeNoResults", service: "extender", severity: "warn",
+				forPeriod: "15m", comparison: "lt", threshold: 1,
+				exprParts: []string{
+					`sum by (env, ip_version) (increase(urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active"}[30m]))`,
+					// a counter that ended is at 0, not missing
+					`or 0 * sum by (env, ip_version) (last_over_time(`, `[7d])))`,
+					// an env without extenders has nothing to check
+					`unless on (env) (max by (env) (max_over_time(urnetwork_stats_online_extenders{job="taskworker"}[30m])) == 0)`,
 				},
 			},
 			{
@@ -250,6 +277,20 @@ func TestEgressProbeRulesShape(t *testing.T) {
 					`or 0 * sum by (env, country) (increase(urnetwork_egress_probe_health_results_total[30m]))`,
 					// each country against itself, small countries not judged
 					`< 0.4 *`, `[24h:30m]) >= 300)`,
+				},
+			},
+			{
+				uid: "exits-failing-after-roll", title: "ExitsFailingAfterRoll", service: "provider-pool", severity: "warn",
+				forPeriod: "5m", comparison: "gt", threshold: 3,
+				exprParts: []string{
+					`count by (env) (`,
+					// most site checks fail, small countries not judged
+					`{class="site",result="fail"}[15m]))`, `{class="site"}[15m])) >= 60) >= 0.7)`,
+					// and more than usual in that country
+					`[24h:30m]) >= 0.25)`,
+					// a roll is known by its starts, not by a version
+					`and on (env) count by (env, job) (process_start_time_seconds{job=~"connect|taskworker"} > time() - 10800)`,
+					`/ count by (env, job) (process_start_time_seconds{job=~"connect|taskworker"}) >= 0.1`,
 				},
 			},
 		},
@@ -590,6 +631,69 @@ func TestExtenderProbeFailuresHighEvaluate(t *testing.T) {
 	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main"}, cases)
 }
 
+// The missing extender results on 6 hours of checks of both families. Every
+// history starts with 4 usual hours. A prober that stopped warns whether its
+// counters stand still or are gone, and so does one family alone; a roll, a
+// pass whose failures are held and an env without extenders are quiet.
+func TestExtenderProbeNoResultsEvaluate(t *testing.T) {
+	t.Parallel()
+	rule := egressProbeRule(t, "extender-probe", "extender-probe-no-results")
+	// checks a second in process instance, after its first hours without a
+	// series; the series ends with the last stretch
+	results := func(instance string, ipVersion string, set string, result string, missingHours float64, stretches ...egressStretch) map[string]string {
+		values := egressCounter(stretches...)
+		if 0 < missingHours {
+			values = fmt.Sprintf("_x%d ", int(math.Round(missingHours*3600/egressProbeSampleSeconds))) + values
+		}
+		return map[string]string{
+			`urnetwork_taskworker_extender_probe_results_total{env="main",job="taskworker",instance="` + instance + `",ip_version="` + ipVersion + `",set="` + set + `",result="` + result + `"}`: values,
+		}
+	}
+	both := func(stretches ...egressStretch) map[string]string {
+		return egressMerge(
+			results("192.0.2.11", "4", "active", "ok", 0, stretches...),
+			results("192.0.2.11", "6", "active", "ok", 0, stretches...),
+		)
+	}
+	online := func(stretches ...egressStretch) map[string]string {
+		return egressStatsGauge("urnetwork_stats_online_extenders", "", stretches...)
+	}
+	usual := online(egressStretch{6, 100})
+	family := func(ipVersion string) map[string]string {
+		return map[string]string{"env": "main", "ip_version": ipVersion}
+	}
+	bothFamilies := []map[string]string{family("4"), family("6")}
+	quiet := []map[string]string{}
+	cases := []promtoolAlertCase{
+		{name: "both families checked", series: egressMerge(usual, both(egressStretch{6, 1})), evalTime: "6h", alerts: quiet},
+		{name: "the counters stand still", series: egressMerge(usual, both(egressStretch{4, 1}, egressStretch{2, 0})), evalTime: "5h", evalTimes: []string{"6h"}, alerts: bothFamilies},
+		{name: "the counters are gone", series: egressMerge(usual, both(egressStretch{4, 1})), evalTime: "5h", evalTimes: []string{"6h"}, alerts: bothFamilies},
+		{name: "every series is gone", series: egressMerge(online(egressStretch{4, 100}), both(egressStretch{4, 1})), evalTime: "5h", evalTimes: []string{"6h"}, alerts: bothFamilies},
+		{name: "the last result is less than half an hour ago", series: egressMerge(usual, both(egressStretch{4, 1})), evalTime: "4h25m", alerts: quiet},
+		{name: "one family alone stops", series: egressMerge(usual,
+			results("192.0.2.11", "4", "active", "ok", 0, egressStretch{6, 1}),
+			results("192.0.2.11", "6", "active", "ok", 0, egressStretch{4, 1}),
+		), evalTime: "6h", alerts: []map[string]string{family("6")}},
+		{name: "only the recovery set is checked", series: egressMerge(usual,
+			results("192.0.2.11", "4", "active", "ok", 0, egressStretch{4, 1}),
+			results("192.0.2.11", "4", "recovery", "ok", 0, egressStretch{6, 1}),
+		), evalTime: "6h", alerts: []map[string]string{family("4")}},
+		{name: "a pass whose failures are held", series: egressMerge(usual,
+			results("192.0.2.11", "4", "active", "ok", 0, egressStretch{4, 1}, egressStretch{2, 0}),
+			results("192.0.2.11", "4", "active", "held", 0, egressStretch{4, 0}, egressStretch{2, 1}),
+		), evalTime: "6h", alerts: quiet},
+		// the old process ends, and the new one's first results come 20 minutes
+		// later
+		{name: "a roll", series: egressMerge(usual,
+			results("192.0.2.11", "4", "active", "ok", 0, egressStretch{4, 1}),
+			results("192.0.2.12", "4", "active", "ok", 4+1.0/3, egressStretch{5.0 / 3, 1}),
+		), evalTime: "4h20m", evalTimes: []string{"4h25m", "4h30m", "4h35m", "4h40m", "5h", "6h"}, alerts: quiet},
+		{name: "no extender is online", series: egressMerge(online(egressStretch{4, 100}, egressStretch{2, 0}), both(egressStretch{4, 1}, egressStretch{2, 0})), evalTime: "6h", alerts: quiet},
+		{name: "an env that never checked one", series: usual, evalTime: "6h", alerts: quiet},
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, nil, cases)
+}
+
 // One stats gauge as three taskworkers publish it: identical copies.
 func egressStatsGauge(name string, labels string, stretches ...egressStretch) map[string]string {
 	series := map[string]string{}
@@ -880,6 +984,140 @@ func TestExitsFailingInManyCountriesEvaluate(t *testing.T) {
 	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main"}, cases)
 }
 
+// One country's site checks as one taskworker counts them, a sample a minute:
+// perMinute checks, of which failShare(minute) fail.
+func egressSiteCheckSeries(country string, minutes int, perMinute float64, failShare func(minute int) float64) map[string]string {
+	ok := make([]float64, minutes+1)
+	fail := make([]float64, minutes+1)
+	for minute := 1; minute <= minutes; minute += 1 {
+		failed := math.Round(perMinute * failShare(minute))
+		ok[minute] = ok[minute-1] + perMinute - failed
+		fail[minute] = fail[minute-1] + failed
+	}
+	labels := `env="main",job="taskworker",instance="192.0.2.11",country="` + country + `",class="site"`
+	return map[string]string{
+		`urnetwork_egress_probe_health_checks_by_country_total{` + labels + `,result="ok"}`:   egressSamples(ok),
+		`urnetwork_egress_probe_health_checks_by_country_total{` + labels + `,result="fail"}`: egressSamples(fail),
+	}
+}
+
+// The start times of a job's processes, by the minute of the history each
+// starts at. One that starts at 0 is older than the history. All of them report
+// one and the same version.
+func egressProcessStartSeries(env string, job string, minutes int, startMinutes ...int) map[string]string {
+	series := map[string]string{}
+	for i, startMinute := range startMinutes {
+		labels := fmt.Sprintf(`{env="%s",job="%s",instance="%s-%s-%d"`, env, job, env, job, i)
+		before := ""
+		if 0 < startMinute {
+			before = fmt.Sprintf("_x%d ", startMinute)
+		}
+		series["process_start_time_seconds"+labels+"}"] = fmt.Sprintf("%s%d+0x%d", before, 60*startMinute, minutes-startMinute)
+		series["urnetwork_build_info"+labels+`,version="1"}`] = fmt.Sprintf("%s1+0x%d", before, minutes-startMinute)
+	}
+	return series
+}
+
+// count processes that start at startMinute.
+func egressStarts(startMinute int, count int) []int {
+	startMinutes := make([]int, count)
+	for i := range startMinutes {
+		startMinutes[i] = startMinute
+	}
+	return startMinutes
+}
+
+// The roll rule on 32 hours of five countries at 20 site checks a minute, of
+// which 0.3 usually fail, one at 0.6 and three small ones. At hour 26 a roll
+// begins, a group of connect every 10 minutes, and the failed share of four
+// countries rises to 0.5 and 20 minutes later to 0.85. The rule warns within 15
+// minutes of that, whether the roll brings a version or only restarts, and as
+// long as a start is less than 3 hours old. The roll without the rise, the rise
+// without a roll, after one process's restart or with a roll in another env
+// only, three countries, a country whose checks usually fail, small countries
+// and a rise to 0.65 are quiet.
+func TestExitsFailingAfterRollEvaluate(t *testing.T) {
+	t.Parallel()
+	rule := egressProbeRule(t, "provider-pool", "exits-failing-after-roll")
+	const minutes = 32 * 60
+	const roll = 26 * 60
+	usual := func(share float64) func(minute int) float64 {
+		return func(int) float64 { return share }
+	}
+	// the shape of a rise that begins with a roll: half fail, then most of them
+	rise := func(share float64) func(minute int) float64 {
+		return func(minute int) float64 {
+			switch {
+			case minute <= roll:
+				return 0.3
+			case minute <= roll+20:
+				return 0.5
+			default:
+				return share
+			}
+		}
+	}
+	// the first count of the five countries rise
+	checks := func(count int, share float64) map[string]string {
+		histories := []map[string]string{
+			egressSiteCheckSeries("usually-failing", minutes, 20, func(minute int) float64 {
+				return max(0.6, rise(0.8)(minute))
+			}),
+		}
+		for i := range 5 {
+			failShare := usual(0.3)
+			if i < count {
+				failShare = rise(share)
+			}
+			histories = append(histories, egressSiteCheckSeries(fmt.Sprintf("x%c", 'a'+i), minutes, 20, failShare))
+		}
+		for i := range 3 {
+			histories = append(histories, egressSiteCheckSeries(fmt.Sprintf("small-%c", 'a'+i), minutes, 3, func(minute int) float64 {
+				if roll < minute {
+					return 1
+				}
+				return 0
+			}))
+		}
+		return egressMerge(histories...)
+	}
+	// ten connect processes and eleven taskworkers from before the history
+	old := egressMerge(
+		egressProcessStartSeries("main", "connect", minutes, egressStarts(0, 10)...),
+		egressProcessStartSeries("main", "taskworker", minutes, egressStarts(0, 11)...),
+	)
+	starts := func(job string, startMinutes ...int) map[string]string {
+		return egressMerge(old, egressProcessStartSeries("main", job, minutes, startMinutes...))
+	}
+	// two processes each 10 minutes from the roll's start, five times: the last
+	// at roll+40
+	connectRoll := starts("connect", roll, roll, roll+10, roll+10, roll+20, roll+20, roll+30, roll+30, roll+40, roll+40)
+	at := func(fromMinute int, toMinute int) []string {
+		evalTimes := []string{}
+		for minute := fromMinute; minute <= toMinute; minute += 5 {
+			evalTimes = append(evalTimes, fmt.Sprintf("%dm", minute))
+		}
+		return evalTimes
+	}
+	cases := []promtoolAlertCase{
+		{name: "a rise in four countries with a roll, before most checks fail", series: egressMerge(checks(4, 0.85), connectRoll), evalTimes: at(25*60, roll+20)},
+		{name: "a rise in four countries with a roll, from 15 minutes later to 3 hours after the last start", series: egressMerge(checks(4, 0.85), connectRoll), evalTimes: at(roll+35, roll+40+175), fires: true},
+		{name: "the rule ends by itself 3 hours after the last start", series: egressMerge(checks(4, 0.85), connectRoll), evalTimes: at(roll+40+180, minutes)},
+		{name: "a quiet roll", series: egressMerge(checks(0, 0), connectRoll), evalTimes: at(25*60, minutes)},
+		{name: "the same rise without a roll", series: egressMerge(checks(4, 0.85), old), evalTimes: at(25*60, minutes)},
+		{name: "one taskworker restarted by itself", series: egressMerge(checks(4, 0.85), starts("taskworker", roll)), evalTimes: at(25*60, minutes)},
+		{name: "a roll in another env", series: egressMerge(checks(4, 0.85), old, egressProcessStartSeries("other", "connect", minutes, egressStarts(roll, 10)...)), evalTimes: at(25*60, minutes)},
+		{name: "one group of connect", series: egressMerge(checks(4, 0.85), starts("connect", roll, roll)), evalTimes: at(roll+35, roll+175), fires: true},
+		{name: "a roll of the taskworkers", series: egressMerge(checks(5, 0.85), starts("taskworker", egressStarts(roll, 4)...)), evalTimes: at(roll+35, roll+175), fires: true},
+		{name: "three countries", series: egressMerge(checks(3, 0.85), connectRoll), evalTimes: at(25*60, minutes)},
+		{name: "a rise to 0.65", series: egressMerge(checks(5, 0.65), connectRoll), evalTimes: at(25*60, minutes)},
+	}
+	for i := range cases {
+		cases[i].seriesInterval = "1m"
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main"}, cases)
+}
+
 // One url probe process's failure step counters and its outcome counters:
 // loads a second, the share of them passing, and each step's share of them
 // failing there, over the stretches. A step missing from a stretch fails
@@ -971,4 +1209,51 @@ func TestEgressProbeStepFailureRiseEvaluate(t *testing.T) {
 		{name: "connect at 0.4", series: history(0, 0.24, with(map[string]float64{"connect": 0.40})), evalTime: "216h", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "step": "connect"}, connectCases)
+}
+
+// The full test's share within 8 hours is judged only in the 8-hour stages
+// and from 10 hours after the stage began, and the alert names the stage. A
+// status nobody renews is 0, and so is an earlier stage that does not end.
+func TestProviderFullTestBehindEvaluate(t *testing.T) {
+	t.Parallel()
+	rule := egressProbeRule(t, "egress-probe", "provider-full-test-behind")
+	// a history of 96 hours, the stage begun at hour stageHour, the status
+	// renewed until hour updatedHour
+	history := func(stage string, stageHour float64, updatedHour float64, share ...egressStretch) map[string]string {
+		series := egressStatsGauge("urnetwork_stats_provider_full_test_target_age_share", "", share...)
+		for _, name := range []string{"offer_24h", "offer_8h", "all_8h"} {
+			value := 0.0
+			if name == stage {
+				value = 1
+			}
+			series = egressMerge(series, egressStatsGauge("urnetwork_stats_provider_full_test_stage", `,stage="`+name+`"`, egressStretch{96, value}))
+		}
+		updated := []float64{}
+		for i := 0; i <= 96*3600/egressProbeSampleSeconds; i++ {
+			updated = append(updated, math.Min(float64(i*egressProbeSampleSeconds), updatedHour*3600))
+		}
+		series = egressMerge(series, egressStatsGauge("urnetwork_stats_provider_full_test_stage_start_timestamp_seconds", "", egressStretch{96, stageHour * 3600}))
+		for key := range egressStatsGauge("urnetwork_stats_provider_full_test_updated_timestamp_seconds", "", egressStretch{96, 0}) {
+			series[key] = egressSamples(updated)
+		}
+		return series
+	}
+	for stage, cases := range map[string][]promtoolAlertCase{
+		"offer_8h": {
+			{name: "nearly all", series: history("offer_8h", 1, 96, egressStretch{96, 0.95}), evalTime: "24h"},
+			{name: "8 of 10 for an hour", series: history("offer_8h", 1, 96, egressStretch{23, 0.95}, egressStretch{73, 0.8}), evalTime: "24h", fires: true},
+		},
+		"all_8h": {
+			{name: "the stage is 9 hours old", series: history("all_8h", 15, 96, egressStretch{96, 0.6}), evalTime: "24h"},
+			{name: "short of it for 20 minutes", series: history("all_8h", 1, 96, egressStretch{23.75, 0.95}, egressStretch{72.25, 0.8}), evalTime: "24h"},
+			{name: "the last stage as well", series: history("all_8h", 12, 96, egressStretch{96, 0.6}), evalTime: "24h", fires: true},
+			{name: "nobody advances the schedule", series: history("all_8h", 1, 20, egressStretch{96, 0.95}), evalTime: "24h", fires: true},
+		},
+		"offer_24h": {
+			{name: "the first stage tests less often", series: history("offer_24h", 1, 96, egressStretch{96, 0.3}), evalTime: "72h"},
+			{name: "it does not end", series: history("offer_24h", 1, 96, egressStretch{96, 0.3}), evalTime: "74h", fires: true},
+		},
+	} {
+		evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "stage": stage}, cases)
+	}
 }
