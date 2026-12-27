@@ -25,7 +25,7 @@ func usageArchiveExportFirstDueUnix(t *testing.T) int64 {
 }
 
 // The export's rules (xops playbook-usage-archive-export.yml writes the
-// textfile): page 30 hours after the last successful run, counting a missing
+// textfile): page 33 hours after the last successful run, counting a missing
 // last success from when the export is meant to run again, and warn on a run
 // that did not succeed while none is in progress. Neither selects a job, and
 // both select only edge-6's usage archive, beside the database archive's
@@ -54,7 +54,7 @@ func TestUsageArchiveExportAlertsWatchTheEdge6Export(t *testing.T) {
 		"usage-archive-export-stale": {
 			title:     "UsageArchiveExportStale",
 			expr:      fmt.Sprintf("time() - (max(%s) or vector(%d))", lastSuccess, usageArchiveExportFirstDueUnix(t)),
-			threshold: 30 * 3600,
+			threshold: 33 * 3600,
 			severity:  "page",
 			forValue:  "5m",
 		},
@@ -204,12 +204,14 @@ func usageArchiveExportDaily(days int, failed map[int]bool, hung bool) map[strin
 }
 
 // The stale rule (owner plan, 2026-12-13). On the replay of 11-29 to 12-13 it
-// pages from 30 hours after the 11-29 success, 11-30 23:31 UTC (the 23:35
-// evaluation sees it, and its 5 minutes pass at 23:40), and stays paging to
+// pages from 33 hours after the 11-29 success, 12-01 02:31 UTC (the 02:35
+// evaluation sees it, and its 5 minutes pass at 02:40), and stays paging to
 // 12-13 through the failed runs: the textfile would have paged 12 days before
 // the disk check found the export stopped. Daily runs that succeed never page,
-// nor does a run in progress; a failed day pages 30 hours after the success
-// before it, as does a run that hung.
+// nor does a run in progress, nor two good runs as far apart as they may be: one
+// with nothing to do just after 01:00 and the next one ending at its stop, 09:00.
+// A failed day pages 33 hours after the success before it, as does a run that
+// hung.
 func TestUsageArchiveExportStaleEvaluate(t *testing.T) {
 	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/usage-archive-export.yml")
@@ -218,28 +220,35 @@ func TestUsageArchiveExportStaleEvaluate(t *testing.T) {
 	daily := usageArchiveExportDaily(10, nil, false)
 	failedDay := usageArchiveExportDaily(6, map[int]bool{3: true}, false)
 	hung := usageArchiveExportDaily(4, nil, true)
+	// 01:00 to 01:05, then 01:00 to 09:00 on the next day
+	farApart := usageArchiveExportSeries(48, []usageArchiveExportRun{
+		{start: 3600, end: 3900, succeeded: true},
+		{start: 25 * 3600, end: 33 * 3600, succeeded: true},
+	})
 	cases := []promtoolAlertCase{
-		{name: "the replay, 11-30 23:30, 29h59m after the success", series: replay, evalTime: "47h30m"},
-		{name: "the replay, 11-30 23:35, pending", series: replay, evalTime: "47h35m"},
-		{name: "the replay, 11-30 23:40", series: replay, evalTime: "47h40m", fires: true},
+		{name: "the replay, 12-01 02:30, 32h59m after the success", series: replay, evalTime: "50h30m"},
+		{name: "the replay, 12-01 02:35, pending", series: replay, evalTime: "50h35m"},
+		{name: "the replay, 12-01 02:40", series: replay, evalTime: "50h40m", fires: true},
 		{name: "the replay, the 12-01 run in progress", series: replay, evalTime: "65h", fires: true},
 		{name: "the replay, 12-02 after its stopped run", series: replay, evalTime: "88h", fires: true},
 		{name: "the replay, 12-13 01:00", series: replay, evalTime: "337h", fires: true},
 		{name: "daily successes, a run in progress", series: daily, evalTime: "122h"},
 		{name: "daily successes, before the next run", series: daily, evalTime: "144h55m"},
 		{name: "daily successes, after the last", series: daily, evalTime: "232h"},
-		{name: "a failed day, 29h55m after the success before it", series: failedDay, evalTime: "81h55m"},
-		{name: "a failed day, 30h10m after the success before it", series: failedDay, evalTime: "82h10m", fires: true},
+		{name: "a failed day, 32h55m after the success before it", series: failedDay, evalTime: "84h55m"},
+		{name: "a failed day, 33h10m after the success before it", series: failedDay, evalTime: "85h10m", fires: true},
 		{name: "a failed day, the next day's success", series: failedDay, evalTime: "100h5m"},
-		{name: "a run that hung, 29h55m after the success before it", series: hung, evalTime: "81h55m"},
-		{name: "a run that hung, 30h10m after the success before it", series: hung, evalTime: "82h10m", fires: true},
+		{name: "a run that hung, 32h55m after the success before it", series: hung, evalTime: "84h55m"},
+		{name: "a run that hung, 33h10m after the success before it", series: hung, evalTime: "85h10m", fires: true},
+		{name: "a run near its stop, 31h50m after a short one", series: farApart, evalTime: "32h55m"},
+		{name: "a run that ended at its stop, 32h after a short one", series: farApart, evalTime: "33h10m"},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
 }
 
 // Before the first run that writes the textfile there is no series, and the
 // stale rule counts from when the export is meant to run again: so it cannot
-// page before 30 hours after 2026-12-14 01:00 UTC. A first run that succeeds
+// page before 33 hours after 2026-12-14 01:00 UTC. A first run that succeeds
 // starts the count from its end; one that fails leaves the count where it
 // was. The rule's absolute first-due time is moved to the history's clock,
 // whose zero is two days before it, as promtool's clock starts at 0.
@@ -259,12 +268,12 @@ func TestUsageArchiveExportStaleCountsFromTheFirstDueRun(t *testing.T) {
 	failed := usageArchiveExportSeries(5*24, []usageArchiveExportRun{{start: zeroBeforeDue, end: zeroBeforeDue + 3*3600}})
 	cases := []promtoolAlertCase{
 		{name: "no textfile, 12-13", series: none, evalTime: "24h"},
-		{name: "no textfile, 12-15 06:55", series: none, evalTime: "77h55m"},
-		{name: "no textfile, 12-15 07:10", series: none, evalTime: "78h10m", fires: true},
-		{name: "a first run that succeeded, 12-15 07:10", series: succeeded, evalTime: "78h10m"},
-		{name: "a first run that succeeded, 12-15 10:10", series: succeeded, evalTime: "81h10m", fires: true},
-		{name: "a first run that failed, 12-15 06:55", series: failed, evalTime: "77h55m"},
-		{name: "a first run that failed, 12-15 07:10", series: failed, evalTime: "78h10m", fires: true},
+		{name: "no textfile, 12-15 09:55", series: none, evalTime: "80h55m"},
+		{name: "no textfile, 12-15 10:10", series: none, evalTime: "81h10m", fires: true},
+		{name: "a first run that succeeded, 12-15 10:10", series: succeeded, evalTime: "81h10m"},
+		{name: "a first run that succeeded, 12-15 13:10", series: succeeded, evalTime: "84h10m", fires: true},
+		{name: "a first run that failed, 12-15 09:55", series: failed, evalTime: "80h55m"},
+		{name: "a first run that failed, 12-15 10:10", series: failed, evalTime: "81h10m", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
 }
