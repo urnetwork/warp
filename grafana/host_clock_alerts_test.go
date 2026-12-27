@@ -19,13 +19,16 @@ var hostClockHosts = []string{
 	"by-us-fmt-5-edge-4",
 	"by-us-fmt-5-edge-5",
 	"by-us-fmt-5-edge-6",
+	"by-us-fmt-5-edge-7",
+	"by-us-fmt-5-edge-8",
 	"crisp",
 	"fireside",
 	"snow",
 	"planetoid",
+	"passenger",
 }
 
-const hostClockHostsRegexp = `by-us-fmt-5-edge-[0-6]|crisp|fireside|snow|planetoid`
+const hostClockHostsRegexp = `by-us-fmt-5-edge-[0-8]|crisp|fireside|snow|planetoid|passenger`
 
 // A host clock series as it arrives in Mimir.
 func hostClockSeries(metric string, host string) string {
@@ -105,7 +108,7 @@ func TestHostClockAlertsWatchEveryHostsClock(t *testing.T) {
 			t.Errorf("the stale rule does not expect %s", host)
 		}
 	}
-	for _, host := range []string{"by-us-west-1-vpn-0", "by-us-fmt-5-edge-7", "sille"} {
+	for _, host := range []string{"by-us-west-1-vpn-0", "by-us-fmt-5-edge-9", "sille"} {
 		if hosts.MatchString(host) {
 			t.Errorf("the stale rule expects %s, which runs no collector", host)
 		}
