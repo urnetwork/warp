@@ -59,18 +59,26 @@ type Switch struct {
 // The one switch that closes by turning on: sidecar.yml's restore_hold.
 const restoreHoldName = "restore_hold"
 
+// The two that delete for good. Closed, they delete nothing, whatever
+// sidecar.yml says; opened, they go by sidecar.yml, so that a deletion is only
+// ever turned on there.
+const (
+	deletesName = "format2.deletes"
+	graceName   = "downgrade_grace"
+)
+
 // All is every switch that can be sent live. Each opens and closes at a running
 // service. Left out on purpose:
 //   - that a network whose plan keeps its own storage does so is no switch at
 //     all (owner decision 1493), so nothing here can turn it off.
 //   - dnsedge and evs's blocks are read as a block starts.
-//   - format2's purge and drop and downgrade_grace delete, and reseed belongs to
-//     a restore after the loss of a site.
+//   - reseed belongs to a restore after the loss of a site.
 //   - acl_contract_gate is a check: off, it lets more through.
 var All = []Switch{
 	{Name: "evs", Percent: true, Closing: "hosted storage answers 503"},
 	{Name: "evs.writes", Closing: "hosted storage takes no writes and still reads"},
-	{Name: "format2", Percent: true, Closing: "pushes carry format 1"},
+	{Name: deletesName, Closing: "nothing of hosted storage is deleted for good; what was replaced or removed is only counted"},
+	{Name: graceName, Closing: "nobody is warned of a plan's end, and no storage is deleted after one"},
 	{Name: "gkm", Percent: true, Closing: "the key service answers 503"},
 	{Name: "sockets", Percent: true, Closing: "sockets answers 503"},
 	{Name: "dns", Percent: true, Closing: "the dns service's routes answer 503; the zone goes on answering"},
@@ -261,9 +269,19 @@ func (self *Set) Differences(sidecarYml []byte) ([]Difference, error) {
 // server reads it: closed, but for writes and the restore's hold.
 func (self Switch) fileState(keys map[string]yaml.Node) (state string, percent int, err error) {
 	name, writes := strings.CutSuffix(self.Name, ".writes")
-	node := keys[name]
+	node := keys[strings.TrimSuffix(name, ".deletes")]
 	open := false
-	if name == restoreHoldName {
+	if name == deletesName || name == graceName {
+		modes := struct {
+			Purge string `yaml:"purge"`
+			Drop  string `yaml:"drop"`
+			Mode  string `yaml:"mode"`
+		}{}
+		if node.Kind != 0 {
+			err = node.Decode(&modes)
+		}
+		open = modes.Purge == "on" || modes.Drop == "on" || modes.Mode == "on" || modes.Mode == "warn"
+	} else if name == restoreHoldName {
 		held := false
 		if node.Kind != 0 {
 			err = node.Decode(&held)

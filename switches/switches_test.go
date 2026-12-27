@@ -63,10 +63,10 @@ func TestSwitchesRevisionAlwaysGrows(t *testing.T) {
 }
 
 // Only the listed switches can be sent. The ones that can't be taken back, are
-// read at a start alone, delete, or check are not among them.
+// read at a start alone, or check are not among them.
 func TestSwitchesRefuseWhatCannotBeSwitchedLive(t *testing.T) {
 	for _, name := range []string{
-		"", "evz", "evs.enabled", "own_storage", "dnsedge", "downgrade_grace", "format2.purge", "reseed", "acl_contract_gate",
+		"", "evz", "evs.enabled", "own_storage", "dnsedge", "format2", "format2.purge", "reseed", "acl_contract_gate",
 		"full_sign_ins_since", "auth_features", "gkm.writes",
 	} {
 		if _, err := (*Set)(nil).With("main", []string{"evs", name}, testSetting(Closed, 100)); err == nil {
@@ -120,7 +120,7 @@ func TestSwitchesDifferences(t *testing.T) {
 	opened.Percent = &percent
 	set, err := (*Set)(nil).With("main", []string{"evs", "gkm"}, opened)
 	requireSet(t, set, err)
-	set, err = set.With("main", []string{"mxedge", "evs.writes", "dns.writes", "restore_hold", "push", "tlsedge"}, testSetting(Closed, 200))
+	set, err = set.With("main", []string{"mxedge", "evs.writes", "dns.writes", "restore_hold", "push", "tlsedge", "format2.deletes", "downgrade_grace"}, testSetting(Closed, 200))
 	requireSet(t, set, err)
 	differences, err := set.Differences([]byte(`
 sidecar:
@@ -129,6 +129,8 @@ sidecar:
   mxedge: {enabled: true}
   dns: {enabled: true, writes: false}
   tlsedge: {enabled: false}
+  format2: {purge: on, drop: observe}
+  downgrade_grace: {mode: on}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +139,7 @@ sidecar:
 	for _, d := range differences {
 		got = append(got, d.Name+": "+d.Live+", "+d.File)
 	}
-	want := "evs: open at 10%, open at 25%|evs.writes: closed, open|mxedge: closed, open|restore_hold: closed, open"
+	want := "evs: open at 10%, open at 25%|evs.writes: closed, open|format2.deletes: closed, open|downgrade_grace: closed, open|mxedge: closed, open|restore_hold: closed, open"
 	if strings.Join(got, "|") != want {
 		t.Fatalf("differences %q, want %q", strings.Join(got, "|"), want)
 	}
