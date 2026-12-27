@@ -77,7 +77,7 @@ const (
 var All = []Switch{
 	{Name: "evs", Percent: true, Closing: "hosted storage answers 503"},
 	{Name: "evs.writes", Closing: "hosted storage takes no writes and still reads"},
-	{Name: deletesName, Closing: "nothing of hosted storage is deleted for good; what was replaced or removed is only counted"},
+	{Name: deletesName, Closing: "what people replace or remove in hosted storage stays and is only counted; a deleted repo or network still goes when its time is over"},
 	{Name: graceName, Closing: "nobody is warned of a plan's end, and no storage is deleted after one"},
 	{Name: "gkm", Percent: true, Closing: "the key service answers 503"},
 	{Name: "sockets", Percent: true, Closing: "sockets answers 503"},
