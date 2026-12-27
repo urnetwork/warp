@@ -77,9 +77,13 @@ var sidecarBlockFilledPlaceholders = map[string]string{
 	"fill-in-site-ipv4-range":         "192.0.2.0/24",
 	"fill-in-site-ipv6-range":         `"2001:db8::/32"`,
 	"fill-in-monitor-outside-address": "203.0.113.7/32",
-	"fill-in-searchsigner-host-1":     "edge-0.example.com",
-	"fill-in-searchsigner-host-2":     "edge-1.example.com",
 	"fill-in-feedback-triage-sha256":  sidecarBlockTriageDigest,
+
+	"fill-in-searchsigner-host-1":           "signer-0.example.com",
+	"fill-in-searchsigner-host-1-interface": "eth0",
+	"fill-in-searchsigner-host-2":           "signer-1.example.com",
+	"fill-in-searchsigner-host-2-interface": "eth0",
+	"fill-in-searchsigner-docker-network":   "warpeth0",
 }
 
 // The triage key's synthetic digest, the SHA-256 of nothing.
@@ -92,9 +96,9 @@ const (
 	// the two sending hosts
 	sidecarBlockSmtpHost1 = "edge-0.example.com"
 	sidecarBlockSmtpHost2 = "edge-1.example.com"
-	// the search signer's two hosts, which the synthetic base's two hosts stand in for
-	sidecarBlockSearchSignerHost1 = "edge-0.example.com"
-	sidecarBlockSearchSignerHost2 = "edge-1.example.com"
+	// the search signer's two hosts, of its own, which the base does not have
+	sidecarBlockSearchSignerHost1 = "signer-0.example.com"
+	sidecarBlockSearchSignerHost2 = "signer-1.example.com"
 )
 
 // A placeholder as fragments write one.
@@ -535,6 +539,24 @@ func TestSidecarBlocksAddSearchSignerWithNoAlias(t *testing.T) {
 	if 0 < len(signer.PublicPorts) || signer.ServiceRateLimit != nil || 0 < len(signer.RouteRateLimits) || signer.InternalRoutes != nil {
 		t.Errorf("searchsigner has an lb or public setting: %+v", signer)
 	}
+	// each host is there for it alone: one transparent interface with no address and no router, so no lb, no dns name
+	// and no router rule, and a host_services that keeps every other service off, those that pin no hosts included
+	for _, host := range signer.Hosts {
+		interfaces := version.Lb.Interfaces[host]
+		if len(interfaces) != 1 {
+			t.Errorf("%s has the interfaces %v, want one", host, interfaces)
+		}
+		for interfaceName, lbBlock := range interfaces {
+			if want := (LbBlock{Transparent: true, DockerNetwork: lbBlock.DockerNetwork}); lbBlock.DockerNetwork == "" || !reflect.DeepEqual(*lbBlock, want) {
+				t.Errorf("%s %s is %+v, want a transparent interface with a docker network alone", host, interfaceName, *lbBlock)
+			}
+		}
+		for service := range version.Services {
+			if slices.Contains(HostsForService(version, service), host) != (service == sidecarBlockSearchSigner) {
+				t.Errorf("%s is placed on %q, and %s runs searchsigner alone", service, HostsForService(version, service), host)
+			}
+		}
+	}
 	// no lb stream mapping names it, on the lb or any interface
 	if version.Lb != nil {
 		for portType, portServices := range version.Lb.AllPortServices() {
@@ -843,7 +865,8 @@ func TestSmtpEdgeBlockCarriesItsRow(t *testing.T) {
 // A fragment holding a fill-in- placeholder parses, so it is checked here filled in, and applied unfilled it is
 // refused with the placeholder's line named, before anything is merged: api.yml's and dns.yml's internal route
 // sources, the site's ranges and the off-site monitor's address, dnssigner.yml's signer services and their hosts,
-// mxedge-platform.yml's report host interfaces and smtpedge.yml's two sending hosts wait for the owner, and no
+// mxedge-platform.yml's report host interfaces, searchsigner.yml's two hosts with their interfaces and smtpedge.yml's
+// two sending hosts wait for the owner, and no
 // other fragment holds one.
 func TestFragmentsWithPlaceholdersAreRefusedUnfilled(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("sidecar-blocks", "*.yml"))
@@ -1549,8 +1572,12 @@ func TestInternalRoutesKeepTheGateAndTheDnsFeedToTheSite(t *testing.T) {
 			t.Errorf("%s's internal_routes are %+v, want %+v", service, serviceConfig.InternalRoutes, want[service])
 		}
 	}
-	// the base's lb hosts, which the blocks reach api from, are on the site's ranges
+	// the base's lb hosts, which the blocks reach api from, are on the site's ranges; the search signer's hosts run no
+	// lb, carry no address in the file and call api for nothing
 	for host, lbBlocks := range servicesConfig.Versions[0].Lb.Interfaces {
+		if host == sidecarBlockSearchSignerHost1 || host == sidecarBlockSearchSignerHost2 {
+			continue
+		}
 		for interfaceName, lbBlock := range lbBlocks {
 			for _, address := range []string{lbBlock.Ipv4, lbBlock.Ipv6} {
 				inside := slices.ContainsFunc(servicesConfig.Versions[0].Services["api"].GetInternalRouteAllowSubnets(), func(prefix netip.Prefix) bool {

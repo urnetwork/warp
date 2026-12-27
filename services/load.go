@@ -1212,7 +1212,7 @@ func LoadGrafanaConfig(env string) (*GrafanaConfig, error) {
 
 // Checks §13.4's split block (W1). Its roots are exact DNS names, none under
 // another, so one wildcard each covers them. Its service declares tcp stream
-// port 443 and runs on every lb host, since every interface renders the
+// port 443 and runs on every host with an lb front, since each front renders the
 // split's upstream to it and a variable proxy_pass to an upstream that is not
 // there fails per connection while `nginx -t` passes. TCP 443 stays among the
 // lb's http ports, whose servers the split moves to the socket, and no stream
@@ -1250,6 +1250,13 @@ func validateTlsSplit(version *ServicesConfigVersion) error {
 	lbHosts := maps.Keys(version.Lb.Interfaces)
 	sort.Strings(lbHosts)
 	for _, host := range lbHosts {
+		// a host whose interfaces are all transparent runs no lb, so no split
+		// there needs the service (the proxy's hosts, the search signer's)
+		if !slices.ContainsFunc(maps.Values(version.Lb.Interfaces[host]), func(lbBlock *LbBlock) bool {
+			return lbBlock == nil || !lbBlock.Transparent
+		}) {
+			continue
+		}
 		if !slices.Contains(serviceHosts, host) {
 			return fmt.Errorf("tls_split service %q does not run on lb host %s, whose split would send to nothing", service, host)
 		}

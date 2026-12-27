@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -306,6 +307,102 @@ func TestSmtpEdgeUnitTakesItsHostsFirstLbInterfaceMark(t *testing.T) {
 	}
 	if !strings.Contains(smtpEdgeUnit.serviceUnit, marks["eth0"]) || strings.Contains(smtpEdgeUnit.serviceUnit, marks["eth9"]) {
 		t.Errorf("the smtpedge unit's mark is not eth0's %s:\n%s", marks["eth0"], smtpEdgeUnit.serviceUnit)
+	}
+}
+
+// The search signer's two hosts as services/sidecar-blocks/searchsigner.yml adds them (DESIGN-COMPUTE §14.2), the real
+// fragment applied to the fixture: create-units and docker-networks, which render only hosts lb.interfaces names,
+// render each one its routing unit, the config updater and the signer's one block, and nothing else; the block's unit
+// hands run its two ports, each at the same external port on both hosts, which compute's client file names, and its own
+// secrets; and the hosts that were there keep their units as they were.
+func TestSearchSignerHostsRunItsBlockAlone(t *testing.T) {
+	fragmentPath := filepath.Join("..", "services", "sidecar-blocks", "searchsigner.yml")
+	fragmentData, err := os.ReadFile(fragmentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filled := strings.NewReplacer(
+		"fill-in-searchsigner-host-1-interface", "eth0",
+		"fill-in-searchsigner-host-2-interface", "eth0",
+		"fill-in-searchsigner-host-1", "signer-0.example.com",
+		"fill-in-searchsigner-host-2", "signer-1.example.com",
+		"fill-in-searchsigner-docker-network", "warpeth0",
+	).Replace(string(fragmentData))
+	fragment, err := services.ParseServicesFragment(fragmentPath, []byte(filled))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := services.ApplyServicesFragments([]byte(sidecarServiceBlocksYaml), "services.yml", "test", fragment)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	generate := func(servicesYaml []byte) (map[string]map[string]string, map[string][][]string) {
+		env, _ := setupTestVaultWithTLS(t, servicesYaml)
+		hostUnits := map[string]map[string]string{}
+		for host, servicesUnits := range NewSystemdUnits(env, "/srv/warp/test", "/usr/local/sbin/warpctl", true).Generate() {
+			hostUnits[host] = map[string]string{}
+			for service, serviceUnits := range servicesUnits {
+				for _, units := range serviceUnits {
+					hostUnits[host][service+"-"+units.shortBlock] = units.serviceUnit
+				}
+			}
+		}
+		return hostUnits, getDockerNetworkCommands(env)
+	}
+	beforeUnits, _ := generate([]byte(sidecarServiceBlocksYaml))
+	hostUnits, hostNetworks := generate(result.Text)
+
+	portBlocks := map[string]string{}
+	for _, host := range []string{"signer-0.example.com", "signer-1.example.com"} {
+		names := []string{}
+		for name := range hostUnits[host] {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		if want := []string{"config-updater-main", "lb-eth0", "searchsigner-eth0-g1"}; !slices.Equal(names, want) {
+			t.Fatalf("%s's units are %q, want %q", host, names, want)
+		}
+		if !strings.Contains(hostUnits[host]["lb-eth0"], " --transparent=true ") {
+			t.Errorf("%s's lb unit runs more than the interface's routing:\n%s", host, hostUnits[host]["lb-eth0"])
+		}
+		signerUnit := hostUnits[host]["searchsigner-eth0-g1"]
+		secretFiles := []string{}
+		for _, field := range strings.Fields(signerUnit) {
+			if secretFile, ok := strings.CutPrefix(field, "--secret-file="); ok {
+				secretFiles = append(secretFiles, secretFile)
+			}
+			if ports, ok := strings.CutPrefix(field, "--portblocks="); ok {
+				portBlocks[host] = ports
+			}
+		}
+		if want := []string{
+			"grafana-push-searchsigner.yml", "pg-searchsigner.yml", "redis-searchsigner.yml", "searchsigner-base.yml",
+			"searchsigner-keys.yml", "searchsigner-refill.yml", "searchsigner-server.yml",
+		}; !slices.Equal(secretFiles, want) {
+			t.Errorf("%s's signer unit hands run %q, want %q", host, secretFiles, want)
+		}
+		for _, want := range []string{" --mount_vault=no ", " --status=standard ", " --user=65532:65532 "} {
+			if !strings.Contains(signerUnit, want) {
+				t.Errorf("%s's signer unit lacks%s:\n%s", host, want, signerUnit)
+			}
+		}
+		if len(hostNetworks[host]) != 2 {
+			t.Errorf("%s's docker networks are %q, want the services' and the interface's", host, hostNetworks[host])
+		}
+	}
+	if ports := portBlocks["signer-0.example.com"]; !regexp.MustCompile(`^"?80:[0-9]+:[^;]+;9443:[0-9]+:[^;]+$`).MatchString(ports) || ports != portBlocks["signer-1.example.com"] {
+		t.Errorf("the signer's port blocks are %q, want 80 and 9443, the same on both hosts", portBlocks)
+	}
+	for host, units := range beforeUnits {
+		for name, unit := range units {
+			if hostUnits[host][name] != unit {
+				t.Errorf("%s's unit %s changed with the signer's hosts:\n%s\nwas:\n%s", host, name, hostUnits[host][name], unit)
+			}
+		}
+		if len(hostUnits[host]) != len(units) {
+			t.Errorf("%s has %d units, had %d", host, len(hostUnits[host]), len(units))
+		}
 	}
 }
 
