@@ -475,8 +475,9 @@ func logUriNginxConfigs(t *testing.T, servicesYaml []byte, envAliases []string) 
 func TestNginxConfigLogsNoQueryStringOnAnyHost(t *testing.T) {
 	servicesYaml := testServicesYamlWith(t, testServicesYaml(t), "svc-a", logUriServiceYaml)
 	for block, config := range logUriNginxConfigs(t, servicesYaml, []string{"alias-env"}) {
-		if strings.Count(config, "log_format ") != 1 {
-			t.Fatalf("block %s has %d log formats, want 1", block, strings.Count(config, "log_format "))
+		// the directives alone: the config's comments name log_format too
+		if formats := nginxDirectives(config, "log_format"); len(formats) != 1 {
+			t.Fatalf("block %s has %d log formats, want 1", block, len(formats))
 		}
 		_, format, _ := strings.Cut(config, "log_format ")
 		format, _, ok := strings.Cut(format, ";")
