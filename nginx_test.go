@@ -504,6 +504,89 @@ func randomAddrText(random *rand.Rand) []byte {
 	return text
 }
 
+// nginx writes each url of a request scoped entry with its query string, and
+// no access log format reaches these (DESIGN 19.13, D-OPS-8). These are the
+// shapes real nginx 1.31.6 writes, and every query comes out of the error
+// log's scrubber whatever is in it, as does every client address, while the
+// path that says which route failed stays.
+func TestNginxErrorLogScrubberDropsQueryStrings(t *testing.T) {
+	entries := []struct {
+		entry string
+		// what stays: the path of the request line
+		path string
+	}{
+		// a failed upstream writes the request line and the url it proxied to
+		{`2026/11/06 21:16:12 [error] 19842#0: *1 connect() failed (61: Connection refused) while connecting to upstream, client: 203.0.113.9, server: , request: "GET /dead?q=secret HTTP/1.1", upstream: "http://10.0.0.4:7001/dead?q=secret", host: "evs.example.com"`, "/dead"},
+		// the referrer is the client's own header, which may hold a space
+		{`[error] *1 connect() failed, request: "GET /dead?q=secret HTTP/1.1", upstream: "http://10.0.0.4:7001/dead?q=secret", host: "evs.example.com", referrer: "https://page.example.com/start?q=secret two"`, "/dead"},
+		// nginx refuses a body past the limit with no upstream at all
+		{`[error] *5 client intended to send too large body: 4 bytes, client: 203.0.113.9, server: , request: "POST /big?q=secret HTTP/1.1", host: "evs.example.com"`, "/big"},
+		// the client wrote the query, so a quote or a comma in it proves nothing
+		{`[error] *1 connect() failed, request: "GET /dead?q="secret",x HTTP/1.1", upstream: "http://10.0.0.4:7001/dead?q="secret",x", host: "evs.example.com"`, "/dead"},
+		// HTTP/0.9 has no protocol to end the line
+		{`[error] *1 connect() failed, request: "GET /dead?q=secret", upstream: "http://10.0.0.4:7001/dead?q=secret", host: "evs.example.com"`, "/dead"},
+		// nginx accepts runs of spaces around the url
+		{`[error] *1 connect() failed, request: "GET   /dead?q=secret  HTTP/1.1", host: "evs.example.com"`, "/dead"},
+		// h2 and h3 lines, and the absolute form
+		{`[error] *1 connect() failed, request: "PUT /evs/v1?q=secret HTTP/2.0", host: "evs.example.com"`, "/evs/v1"},
+		{`[error] *1 connect() failed, request: "PUT /evs/v1?q=secret HTTP/3.0", host: "evs.example.com"`, "/evs/v1"},
+		{`[error] *1 connect() failed, request: "GET http://evs.example.com/dead?q=secret HTTP/1.1", host: "evs.example.com"`, "/dead"},
+		// an empty query, and more than one question mark
+		{`[error] *1 connect() failed, request: "GET /dead?secret HTTP/1.1", upstream: "http://10.0.0.4:7001/dead?a?secret", host: "evs.example.com"`, "/dead"},
+		// an entry with no query keeps its path
+		{`[error] *1 connect() failed, request: "GET /dead HTTP/1.1", upstream: "http://10.0.0.4:7001/dead", host: "evs.example.com"`, "/dead"},
+	}
+
+	for _, entry := range entries {
+		out := &bytes.Buffer{}
+		scrubber := newNginxErrorLogScrubber(out, testingLogIds(), DefaultNginxLogScrubberSettings())
+
+		_, err := scrubber.Write([]byte(entry.entry + "\n"))
+		assert.Equal(t, err, nil)
+
+		scrubbed := out.String()
+		for _, leak := range []string{"secret", "203.0.113.9", "10.0.0.4", "page.example.com"} {
+			if strings.Contains(scrubbed, leak) {
+				t.Errorf("scrubbing\n  %s\ngave\n  %s\nwhich still holds %q", entry.entry, strings.TrimSuffix(scrubbed, "\n"), leak)
+			}
+		}
+		if !strings.Contains(scrubbed, entry.path) {
+			t.Errorf("scrubbing\n  %s\ngave\n  %s\nwhich lost the path %s", entry.entry, strings.TrimSuffix(scrubbed, "\n"), entry.path)
+		}
+		if strings.Count(scrubbed, "\n") != 1 || !strings.HasSuffix(scrubbed, "\n") {
+			t.Errorf("scrubbing one entry gave %q", scrubbed)
+		}
+	}
+}
+
+// Entries pass through whole, so a query that arrives across writes, or beside
+// other entries in one write, comes out the same, and a query stops at the end
+// of its own entry.
+func TestNginxErrorLogScrubberDropsQueryStringsAcrossWrites(t *testing.T) {
+	entries := `[error] *1 connect() failed, request: "GET /one?q=secret HTTP/1.1", host: "evs.example.com", referrer: "https://page.example.com/start?q=secret"` + "\n" +
+		`[error] *2 connect() failed, request: "GET /two?q=secret", upstream: "http://10.0.0.4:7001/two?q=secret"` + "\n"
+
+	whole := &bytes.Buffer{}
+	_, err := newNginxErrorLogScrubber(whole, testingLogIds(), DefaultNginxLogScrubberSettings()).Write([]byte(entries))
+	assert.Equal(t, err, nil)
+
+	out := &bytes.Buffer{}
+	scrubber := newNginxErrorLogScrubber(out, testingLogIds(), DefaultNginxLogScrubberSettings())
+	for i := range entries {
+		_, err := scrubber.Write([]byte(entries[i : i+1]))
+		assert.Equal(t, err, nil)
+	}
+	assert.Equal(t, out.String(), whole.String())
+
+	if strings.Contains(out.String(), "secret") {
+		t.Errorf("a query string survived in\n%s", out.String())
+	}
+	assert.Equal(t, strings.Count(out.String(), "\n"), 2)
+	if !strings.Contains(out.String(), "/one") || !strings.Contains(out.String(), "/two") {
+		t.Errorf("a path was lost in\n%s", out.String())
+	}
+}
+
 // nginx writes to the pipe in whatever chunks it likes, so an address can
 // arrive split across writes
 func TestClientAddrScrubberSplitWrites(t *testing.T) {
@@ -779,7 +862,7 @@ http {
     upstream dead { server 127.0.0.1:%d; }
     server {
         listen %d;
-        server_name uri.example.com;
+        server_name lb.example.com;
         client_max_body_size 1;
         location /ok { return 200 "ok\n"; }
         location /dead { proxy_pass http://dead; }
@@ -808,21 +891,23 @@ http {
 		t.Fatalf("nginx did not start: %s", stderr.String())
 	}
 
-	send := func(method string, path string, body string) {
+	send := func(method string, host string, path string, body string) {
 		t.Helper()
 		request, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", httpPort, path), strings.NewReader(body))
 		assert.Equal(t, err, nil)
-		request.Host = "uri.example.com"
+		request.Host = host
 		request.Header.Set("Referer", "https://page.example.com/start?referrer-marker")
 		response, err := http.DefaultClient.Do(request)
 		assert.Equal(t, err, nil)
 		response.Body.Close()
 	}
 
-	// the access log alone, an upstream failure, and nginx's own refusal
-	send("GET", "/ok?unlogged-marker", "")
-	send("GET", "/dead?unlogged-marker", "")
-	send("POST", "/dead?unlogged-marker", "too large")
+	// the access log alone, an upstream failure, and nginx's own refusal, on
+	// the server's own name and on another
+	send("GET", "lb.example.com", "/ok?unlogged-marker", "")
+	send("GET", "lb.example.com", "/dead?unlogged-marker", "")
+	send("POST", "lb.example.com", "/dead?unlogged-marker", "too large")
+	send("GET", "other.example.com", "/ok?other-marker", "")
 
 	// a graceful shutdown waits for the client's idle keepalive connections
 	http.DefaultClient.CloseIdleConnections()
@@ -834,16 +919,16 @@ http {
 	assert.Equal(t, err, nil)
 
 	for _, sink := range []string{stdout.String(), stderr.String()} {
-		for _, marker := range []string{"unlogged-marker", "referrer-marker"} {
+		for _, marker := range []string{"unlogged-marker", "other-marker", "referrer-marker", "page.example.com"} {
 			if strings.Contains(sink, marker) {
-				t.Errorf("a query string survived:\n%s", sink)
+				t.Errorf("a query string or the Referer survived:\n%s", sink)
 			}
 		}
 	}
 	for _, entry := range []string{
-		`uri.example.com "GET /ok HTTP/1.1" 200 `,
-		`uri.example.com "GET /dead HTTP/1.1" 502 `,
-		`uri.example.com "POST /dead HTTP/1.1" 413 `,
+		`lb.example.com "GET /ok HTTP/1.1" 200 `,
+		`lb.example.com "GET /dead HTTP/1.1" 502 `,
+		`lb.example.com "POST /dead HTTP/1.1" 413 `,
 	} {
 		if !strings.Contains(stdout.String(), entry) {
 			t.Errorf("the access log lacks %q:\n%s", entry, stdout.String())
@@ -858,6 +943,10 @@ http {
 			t.Errorf("the error log lacks %q:\n%s", entry, stderr.String())
 		}
 	}
+	// the server's own name, never the Host the client sent: the start
+	// probe's, the lb name's and the other name's requests
+	assert.Equal(t, strings.Count(stdout.String(), `lb.example.com "GET /ok HTTP/1.1" 200 `), 3)
+	assert.Equal(t, strings.Contains(stdout.String(), "other.example.com"), false)
 }
 
 func freePort(t *testing.T) int {

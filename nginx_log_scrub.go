@@ -128,6 +128,12 @@ func newNginxErrorLogScrubber(out io.Writer, ids LogIdScrubber, settings *NginxL
 	}
 }
 
+// The lb process's error log scrubber, for a harness that runs nginx as the
+// lb does (lb/splittest).
+func NewNginxErrorLogScrubber(out io.Writer, ids LogIdScrubber, settings *NginxLogScrubberSettings) *NginxLogScrubber {
+	return newNginxErrorLogScrubber(out, ids, settings)
+}
+
 // The scrubber of nginx's access log (see this file's header).
 func newNginxAccessLogScrubber(out io.Writer, ids LogIdScrubber, settings *NginxLogScrubberSettings) *NginxLogScrubber {
 	return &NginxLogScrubber{

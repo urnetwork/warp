@@ -1,9 +1,11 @@
 # Ubuntu 26.04 LTS ships OpenSSL 3.5, the first OpenSSL with the hybrid
 # post-quantum key exchange X25519MLKEM768 that the generated config offers
-# first (warpctl/config.go). Ubuntu 24.04's OpenSSL 3.0 does not know it, and
-# nginx refuses to start with that config. Both stages use the official
-# multi-arch index, pinned by digest like the nginx source below; change the
-# tag and the digest together.
+# first (warpctl/config.go), and which a sidecar's own client requires
+# (sidecar DESIGN §19, owner decision 821's answer 4; question
+# sig-plan-lb-openssl). Ubuntu 24.04's OpenSSL 3.0 does not know it, and
+# nginx refuses to start with that config; each stage refuses an older
+# OpenSSL. Both stages use the official multi-arch index, pinned by digest
+# like the nginx source below; change the tag and the digest together.
 ARG UBUNTU_IMAGE=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 FROM ${UBUNTU_IMAGE} AS nginx-build

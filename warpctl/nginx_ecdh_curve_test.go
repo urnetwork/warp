@@ -7,9 +7,11 @@ import (
 
 // The LB TLS key-exchange groups, in server preference order. The hybrid
 // post-quantum X25519MLKEM768 comes first, as on the Go front, so a recorded
-// session stays safe even if X25519 is broken later; nginx can only load it
-// with OpenSSL 3.5 or newer, which lb/Dockerfile provides. X25519 follows so a
-// client without the hybrid is still accepted in the first flight: with
+// session stays safe even if X25519 is broken later, and a sidecar's own
+// client requires it (sidecar DESIGN §19, owner decision 821's answer 4);
+// nginx can only load it with OpenSSL 3.5 or newer, which lb/Dockerfile
+// provides. X25519 follows so a client without the hybrid is still accepted
+// in the first flight: with
 // secp384r1 alone, every handshake from a client that offers X25519 costs a
 // HelloRetryRequest round trip plus a P-384 ECDH, which on edge-3 managed 809
 // ops/s against 25,412 for X25519 and let handshake retries saturate the LB.

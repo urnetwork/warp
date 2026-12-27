@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/urnetwork/warp"
+	"github.com/urnetwork/warp/nginxlog"
 )
 
 // What one Lb runs. DefaultSettings fills every field.
@@ -110,8 +111,8 @@ type Lb struct {
 	cmd       *exec.Cmd
 	// when the last start ran nginx, for its master's start time
 	startTime time.Time
-	// nginx's stderr through warp's ClientAddrScrubber, as the lb process
-	// writes it
+	// nginx's stderr through the lb process's error log scrubber, as an lb
+	// without an id key (no log.yml) writes it
 	scrubbedLog bytes.Buffer
 	// the same stderr unscrubbed, kept only in memory, so a test can show
 	// the scrubber had addresses to take out
@@ -421,7 +422,11 @@ func (self *Lb) start() error {
 		self.exited = exited
 	}()
 	go func() {
-		scrubber := warp.NewClientAddrScrubber(&lockedWriter{lock: &self.stateLock, buffer: &self.scrubbedLog})
+		scrubber := warp.NewNginxErrorLogScrubber(
+			&lockedWriter{lock: &self.stateLock, buffer: &self.scrubbedLog},
+			nginxlog.New(nil, warp.DefaultLogIdKeySettings().DefaultRotationPeriod),
+			warp.DefaultNginxLogScrubberSettings(),
+		)
 		reader := bufio.NewReader(stderr)
 		startedOnce := sync.Once{}
 		for {

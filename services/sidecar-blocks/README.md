@@ -136,7 +136,8 @@ Every new block follows §19.4 and D-OPS-1:
   secrets come from the signer-only home, which holds nothing else;
 - `mount: {run: yes}`, W12's run directory, on connect and the dns signers alone, which warp grants to them and
   refuses every other service, in its loader and again at run;
-- `log_uri: true` on every lb service, so the lb logs its paths and never its query strings (W8);
+- `log_uri: true` on every lb service, so the lb logs its paths and never its query strings (W8), which the lb's
+  access log format now does for every service on every host;
 - `cap_net_admin: true` on smtpedge alone, which warp grants to it and proxy and refuses every other service, in
   its loader and again at run (plan-OPS-small-readings #14); its image sets the capability on the binary, since the
   block runs as 65532;
