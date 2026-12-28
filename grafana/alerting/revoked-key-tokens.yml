@@ -1,0 +1,115 @@
+# Sign-in token key alert rules, file provisioned into grafana unified
+# alerting (written to <runDir>/provisioning/alerting by main.go at container
+# start).
+#
+# The vault jwt.yml can list revoked public keys (revoked_public_keys, server
+# session/by_jwt_revoked_key.go). A server process counts a refused token that
+# such a key signed under a cause of its own:
+# urnetwork_auth_jwt_rejections_total{cause="revoked_key"}. Every process
+# exports the cause from 0, so its first count is an increase.
+#
+# - RevokedKeyTokens (page): any such token in 10 minutes. All of them are
+#   refused. One count that doesn't come back is likely an old token of an app
+#   that was away; many, or several sources, need a look.
+# - A request to the api through connect's front counts twice, once at each
+#   service, so one request can page for both services.
+# - Under a flood of bad tokens a process checks only some of them
+#   (urnetwork_auth_jwt_revoked_key_checks_total{result="limited"}, on the
+#   signals dashboard), so the count is a lower bound.
+#
+# - DerivedTokenKeyNotAllowed (page): an SN25 validator class token, refused,
+#   that a held key signed which may not sign one (server
+#   session/derived_key.go): urnetwork_auth_derived_token_checks_total
+#   {purpose="validator_class",key="not_allowed"}. Only the token key signs
+#   class tokens. The kid of the key is on
+#   urnetwork_auth_derived_token_key_checks_total. Onboarding and unsubscribe
+#   links don't page: old emails bring them for years.
+#
+# The rules are quiet on absent series (noDataState OK): processes that don't
+# export the counts yet, and an env without the list.
+#
+# only rules are provisioned here. contact points and the notification-policy
+# tree are reconciled in code by `bringyourctl grafana reconcile-alerting`
+# (server grafana/alert_routing.go). file provisioned rules are read only in
+# the ui; edit this file and redeploy.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: revoked-key-tokens
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: revoked-key-tokens
+        title: RevokedKeyTokens
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: sum by (env, service) (increase(urnetwork_auth_jwt_rejections_total{cause="revoked_key"}[10m]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {severity: page}
+        annotations:
+          summary: 'Service {{ $labels.service }} refused sign-in tokens that a revoked key signed ({{ $values.A }} in 10 minutes). None was accepted. One that does not repeat is likely an old token of an app that was offline. If it repeats, find the source (server session/AUTH.md, Failures).'
+        isPaused: false
+      - uid: derived-token-key-not-allowed
+        title: DerivedTokenKeyNotAllowed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: sum by (env, service) (increase(urnetwork_auth_derived_token_checks_total{purpose="validator_class",key="not_allowed"}[10m]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels: {severity: page}
+        annotations:
+          summary: 'Service {{ $labels.service }} refused validator class tokens that a key signed which may not ({{ $values.A }} in 10 minutes). None was accepted. The signals dashboard names the key by kid: check first for a host that still signs with a token key replaced more than an hour ago (server session/AUTH.md, Tokens that are no sign-in tokens).'
+        isPaused: false

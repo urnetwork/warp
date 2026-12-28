@@ -25,7 +25,7 @@
 # or more, and a grafana roll leaves recent data unreadable for 5-10 minutes,
 # which none of these windows notices. a missing series is not these rules'
 # to report (noDataState OK): with no taskworker exporting, other rules see
-# the outage.
+# the outage. ExtenderProbeNoResults alone also warns when its series ends.
 #
 # only rules are provisioned here. the slack contact point that
 # `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
@@ -466,6 +466,65 @@ groups:
           description: "Look first at urnetwork_url_probe_failure_steps_total by step and failure_stage in provider_egress_health_history by network: every network alike is the probe's path or a shared dependency (dns: the resolvers, urnetwork_url_probe_dns_attempts_total by resolver; tls: a site's certificate or pins), one network is that network."
         isPaused: false
 
+      # every provider gets a full test, a real download after its web check,
+      # every 8 hours (server model/provider_url_probe_full_test_turns.go).
+      # the schedule reaches that in stages: this rule judges only the stages
+      # whose cadence is 8 hours, and each from 10 hours after it began, since
+      # the stage before it tested less often or fewer providers. a stop (web
+      # checks behind, failed downloads, the day's limit) does not begin the
+      # stage again, so a stop that lasts is seen here. an earlier stage ends
+      # by itself after a full pass, a day or two; one that has not after three
+      # days counts as 0, since the schedule then never gets to 8 hours. the
+      # status is published by one taskworker and reported by all, so the
+      # largest copy; one that nobody has renewed for an hour counts as 0, as a
+      # schedule that has stopped tests nobody. until the server exports the
+      # series the rule reads nothing and stays quiet.
+      - uid: provider-full-test-behind
+        title: ProviderFullTestBehind
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                ((max by (env, stage) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage=~"offer_8h|all_8h"}) == 1)
+                * on (env) group_left() max by (env) (urnetwork_stats_provider_full_test_target_age_share{job="taskworker"})
+                * on (env) group_left() (time() - max by (env) (urnetwork_stats_provider_full_test_updated_timestamp_seconds{job="taskworker"}) < bool 3600)
+                and on (env) time() - max by (env) (urnetwork_stats_provider_full_test_stage_start_timestamp_seconds{job="taskworker"}) > 36000)
+                or
+                (0 * (max by (env, stage) (urnetwork_stats_provider_full_test_stage{job="taskworker",stage!~"offer_8h|all_8h"}) == 1)
+                and on (env) time() - max by (env) (urnetwork_stats_provider_full_test_stage_start_timestamp_seconds{job="taskworker"}) > 259200)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.9], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 30m
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "Only {{ $values.A }} of the providers in {{ $labels.env }} (as a share, 0.9 is the floor) had a full test in the last 8 hours, in stage {{ $labels.stage }}. Provider speeds are getting old; nobody loses a place through this."
+          description: "Look at the full test row of the provider quality probes dashboard. If it names a stop: overdue means the web checks themselves are behind (EgressProbeTurnsStalled), failures that over 40 % of the downloads of the last half hour failed (urnetwork_url_probe_downloads_by_site_total by host and outcome: one host or all?), day_limit that the day's downloads are used up until 00:00 UTC, offer that no complete score export has published the providers on offer. With no stop and a share that falls, the web checks don't reach the providers often enough or most of them fail before the download. A share of 0 in a stage other than offer_8h and all_8h means that this stage has not ended in three days: it was stopped for longer than it ran, its downloads kept failing, or its providers were not all tested. A share of 0 with no change in the panels means the schedule has not been advanced for an hour: the taskworker with url probe shard 0."
+        isPaused: false
+
   - orgId: 1
     name: extender-probe
     folder: urnetwork alerts
@@ -517,6 +576,58 @@ groups:
         annotations:
           summary: "More than 30% of the prober's checks of active extenders in {{ $labels.env }} failed over the last hour (share {{ $values.A }}): extenders fail fleet-wide, and the prober will revoke them."
           description: "Look first at urnetwork_taskworker_extender_probe_results_total by ip_version, then the prober's control checks (urnetwork_taskworker_extender_probe_control_total) and revocations (urnetwork_taskworker_extender_probe_revocations_total); one network's extenders or one family point at that network or that family's path."
+        isPaused: false
+
+      # no result at all from the uptime prober's checks of active extenders,
+      # by family, over 30 minutes: the prober stopped, its passes check
+      # nothing, or its counter is gone. ExtenderProbeFailuresHigh is then
+      # quiet, and extenders that are gone stay in the directory. a held
+      # failure is a result. a pass starts five minutes after the last one and
+      # may take ten, so 30 minutes hold at least one, also while the
+      # taskworkers are replaced. a family is judged when it had a result in
+      # the last 7 days: where its counter ended it stands at 0, not missing.
+      # an env with no extender online for 30 minutes has nothing to check;
+      # where that gauge is missing too, it is judged.
+      - uid: extender-probe-no-results
+        title: ExtenderProbeNoResults
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (sum by (env, ip_version) (increase(urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active"}[30m]))
+                or 0 * sum by (env, ip_version) (last_over_time(urnetwork_taskworker_extender_probe_results_total{job="taskworker",set="active"}[7d])))
+                unless on (env) (max by (env) (max_over_time(urnetwork_stats_online_extenders{job="taskworker"}[30m])) == 0)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: extender, severity: warn}
+        annotations:
+          summary: "The uptime prober in {{ $labels.env }} has had no result from any active IPv{{ $labels.ip_version }} extender for over 30 minutes: extenders are not being checked, and those that are gone stay listed."
+          description: "Look first at the taskworkers' logs for [extenderprobe] (no root key and no api host pause the probes) and whether the ExtenderProbe task still runs. Then urnetwork_taskworker_extender_probe_passes_total: with no passes either, the task did not run, is paused or found no active address; passes without results ended before any check. With every taskworker series missing, look at the taskworkers and their metrics push first. One family alone: urnetwork_stats_online_extenders_by_ip_family shows whether it still has extenders."
         isPaused: false
 
       # online extenders over the last 30 minutes against their median over
@@ -786,4 +897,74 @@ groups:
         annotations:
           summary: "Exits in {{ $values.A }} countries of {{ $labels.env }} began to fail together: working check results there are below 0.4 of their usual level. Clients that pick these countries may get exits that don't work."
           description: "Three countries at once are rarely chance. Look first at two things. (1) Is a roll in progress, or did one end in the last hours? Compare the start with the versions running (connect, taskworker, api); a change that let more clients connect or provide can overload exits hours after the roll, so hold the roll and look at what it changed. (2) Is it one operator or many? provider_egress_health_history of the last hour for the countries that fell, split by network and by hosting company. One operator in several countries points at that operator's hosts or at how many of its clients share an address (urnetwork_provider_intent_slot_decisions_total: did over_limit stop?); many operators point at our side: the checks (EgressProbeTurnsStalled, EgressProbeDnsAttemptsFailing) or the path (EdgeTcpRetransmitsHigh). The countries: sum by (country) (increase(urnetwork_egress_probe_health_results_total{state!=\"dead\"}[30m])) over the last day. The alert also goes quiet after about half a day at the lower level, once the median has followed it: check the countries before you call it over."
+        isPaused: false
+
+      # working exits lost in several countries right after a roll: the failed
+      # share of the site checks through exits in 15 minutes, by country, at
+      # 0.7 or more and 0.25 or more above the country's own median of the last
+      # 24 hours. four countries or more for 5 minutes warn, while a roll is
+      # running and for 3 hours after its last start. a roll can let in exits,
+      # or put a load on them, that then fail together; it can still be held in
+      # its first minutes. ExitsFailingInManyCountries waits about an hour, and
+      # catches the same without a roll.
+      #
+      # a roll is a tenth or more of the connect processes, or of the
+      # taskworkers, that started within the last 3 hours. it is the start that
+      # counts, not the version: a restart onto the same version moves clients
+      # to other exits just as well. a restarted host counts as well. one
+      # process that restarts by itself is less than a tenth of a fleet; in a
+      # very small one it counts as a roll.
+      # the rule ends by itself 3 hours after the last of these starts, also
+      # while exits still fail: from then on they are
+      # ExitsFailingInManyCountries' and CountryExitsCollapsed's.
+      #
+      # without a roll the rise alone isn't enough: a country's exits also fail
+      # for reasons of their own. four countries, not three: a few can rise by
+      # chance beside a roll. a country with fewer than 60 site checks in 15
+      # minutes is not judged, and one whose checks usually fail nearly that
+      # often doesn't count.
+      - uid: exits-failing-after-roll
+        title: ExitsFailingAfterRoll
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                count by (env) (
+                (sum by (env, country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class="site",result="fail"}[15m]))
+                / (sum by (env, country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class="site"}[15m])) >= 60) >= 0.7)
+                - quantile_over_time(0.5, (sum by (env, country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class="site",result="fail"}[15m]))
+                / (sum by (env, country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class="site"}[15m])) >= 60))[24h:30m]) >= 0.25)
+                and on (env) count by (env, job) (process_start_time_seconds{job=~"connect|taskworker"} > time() - 10800)
+                / count by (env, job) (process_start_time_seconds{job=~"connect|taskworker"}) >= 0.1
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: provider-pool, severity: warn}
+        annotations:
+          summary: "During or right after a roll, exits in {{ $values.A }} countries of {{ $labels.env }} began to fail together: 7 of 10 site checks or more fail there. Clients that pick these countries may get exits that don't work."
+          description: "If a roll is running, hold it first: start no further group, and don't undo anything yet. Then find what the roll changed about who is on offer (which providers are let in, how many clients an exit may get, the order of a list) or about the checks themselves. (1) Which processes started, and when: process_start_time_seconds of connect and taskworker beside the countries' rise. (2) One operator or many: provider_egress_health_history of the last hour for the countries that rose, split by network and by hosting company. Many operators point at our side: the checks (EgressProbeTurnsStalled, EgressProbeDnsAttemptsFailing) or the path (EdgeTcpRetransmitsHigh). (3) If the change can be switched off by its setting, switch it off; else go back to the version before in the groups that have the new one. The countries: sum by (country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class=\"site\",result=\"fail\"}[15m])) / sum by (country) (increase(urnetwork_egress_probe_health_checks_by_country_total{class=\"site\"}[15m])). The alert ends 3 hours after the last start even if exits still fail: look at the countries before you go on with the roll."
         isPaused: false
