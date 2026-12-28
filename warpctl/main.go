@@ -28,6 +28,7 @@ import (
 	"github.com/urnetwork/warp/warpctl/cloudwatchlogs"
 	"github.com/urnetwork/warp/warpctl/dynamo"
 	"github.com/urnetwork/warp/warpctl/loki"
+	"github.com/urnetwork/warp/yamlerror"
 	"golang.org/x/exp/maps"
 
 	"github.com/coreos/go-semver/semver"
@@ -2126,7 +2127,7 @@ func certsIssue(opts docopt.Opts) {
 				}
 				err = yaml.Unmarshal(data, &cfCredentials)
 				if err != nil {
-					return fmt.Errorf("parse cloudflare credentials %s: %w", cfCredentialsPath, err)
+					return yamlerror.Decode(cfCredentialsPath, data, &cfCredentials, err)
 				}
 				if token := cfCredentials.DnsApiTokens[domain]; token == "" {
 					return fmt.Errorf(

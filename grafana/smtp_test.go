@@ -55,7 +55,7 @@ func ordinaryGrafanaConfigForSmtpTests() GrafanaConfig {
 func mergedSmtpConfig(t *testing.T, vaultYaml string) GrafanaConfig {
 	t.Helper()
 	var secrets GrafanaConfig
-	if err := unmarshalSecretYaml([]byte(vaultYaml), &secrets); err != nil {
+	if err := unmarshalSecretYaml("grafana.yml", []byte(vaultYaml), &secrets); err != nil {
 		t.Fatal(err)
 	}
 	merged, err := mergeGrafanaConfig(ordinaryGrafanaConfigForSmtpTests(), secrets)
@@ -324,7 +324,7 @@ func TestSmtpLogsNoSecret(t *testing.T) {
 func TestSecretYamlErrorQuotesNoValue(t *testing.T) {
 	document := strings.Replace(vaultGrafanaYamlWithSmtp, "port: 587", "port: "+testSmtpPassword, 1)
 	var secrets GrafanaConfig
-	err := unmarshalSecretYaml([]byte(document), &secrets)
+	err := unmarshalSecretYaml("grafana.yml", []byte(document), &secrets)
 	if err == nil {
 		t.Fatal("a password in smtp.port decoded")
 	}
