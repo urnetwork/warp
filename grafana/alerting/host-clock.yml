@@ -6,8 +6,8 @@
 # host for its last NTP exchange every minute and writes
 # urnetwork_host_clock_* to a textfile that the host's Fluent Bit ships with
 # job node (xops files/host-clock/host-clock.py says what each series is): the
-# edges with crisp and fireside, edge-2, edge-5, edge-6, snow and planetoid,
-# every host that ships to Mimir but the offsite VPN server.
+# edges with crisp and fireside, edge-2, edge-5, edge-6, snow, planetoid and
+# passenger, every host that ships to Mimir but the offsite VPN server.
 #
 # Page when a clock stays more than a second off NTP for 5 minutes. timesyncd
 # slews the clock by each offset it measures, or beyond 0.4 s steps it and
@@ -131,7 +131,7 @@ groups:
               expr: >-
                 time() - (
                 max by (host) (urnetwork_host_clock_check_timestamp_seconds{env="main",job="node"})
-                or (0 * max by (host) (node_uname_info{env="main",job="node",host=~"by-us-fmt-5-edge-[0-6]|crisp|fireside|snow|planetoid"}))
+                or (0 * max by (host) (node_uname_info{env="main",job="node",host=~"by-us-fmt-5-edge-[0-8]|crisp|fireside|snow|planetoid|passenger"}))
                 )
               instant: true
               range: false
