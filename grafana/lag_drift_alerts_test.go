@@ -106,6 +106,7 @@ func lagDriftProcess(env string, service string, instance string) string {
 // the hour (its first push already counts one), or has since stopped; none, an
 // older failure, or another environment's stays quiet.
 func TestLagDriftTestFailedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, lagDriftAlertsFile)["lag-drift"], "lag-drift-test-failed")
 	failures := func(env string, service string, instance string) string {
 		return "urnetwork_lag_drift_failures_total{" + lagDriftProcess(env, service, instance) + "}"
@@ -156,6 +157,7 @@ func lagDriftSweepTimestamp(env string, service string, instance string) string 
 // another environment's, and a sweep that stopped (LagDriftSweepStopped's).
 // The api registers both gauges too and pushes 0.
 func TestLagDriftRunsStuckEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, lagDriftAlertsFile)["lag-drift"], "lag-drift-runs-stuck")
 	everyMinute := "0+60x70"
 	cases := []promtoolAlertCase{
@@ -209,6 +211,7 @@ func TestLagDriftRunsStuckEvaluate(t *testing.T) {
 // new taskworker before its first pass beside the old one's last, the api's
 // zeros, and another environment's stopped sweep stay quiet.
 func TestLagDriftSweepStoppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, lagDriftAlertsFile)["lag-drift"], "lag-drift-sweep-stopped")
 	everyMinute := "0+60x70"
 	cases := []promtoolAlertCase{
@@ -248,6 +251,7 @@ func TestLagDriftSweepStoppedEvaluate(t *testing.T) {
 // can be, 12 of 1,000, inconsistent verdicts 8 hours before, and another
 // environment's stay quiet.
 func TestLagDriftInconsistentSpikeEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, lagDriftAlertsFile)["lag-drift"], "lag-drift-inconsistent-spike")
 	verdicts := func(env string, instance string, verdict string, reason string) string {
 		return fmt.Sprintf("urnetwork_lag_drift_verdict_reasons_total{%s,verdict=%q,reason=%q}", lagDriftProcess(env, "api", instance), verdict, reason)
@@ -293,6 +297,7 @@ func TestLagDriftInconsistentSpikeEvaluate(t *testing.T) {
 // week's 14.5 days, past 15 days for only 25 minutes, a calibration that
 // applied 75 minutes before, and no calibration at all stay quiet.
 func TestLagDriftCalibrationStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, lagDriftAlertsFile)["lag-drift"], "lag-drift-calibration-stale")
 	age := func(env string, instance string) string {
 		return "urnetwork_stats_lag_drift_calibration_age_seconds{" + lagDriftProcess(env, "taskworker", instance) + "}"
@@ -334,6 +339,7 @@ func TestLagDriftCalibrationStaleEvaluate(t *testing.T) {
 // stay quiet, as does a series with no alarm. The rule speaks per continent and
 // kind, so each firing case's one alert is EU's tail.
 func TestLagDriftKAlarmEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, lagDriftAlertsFile)["lag-drift"], "lag-drift-k-alarm")
 	alarm := func(env string, instance string, continent string, kind string) string {
 		return fmt.Sprintf("urnetwork_lag_drift_calibration_k_alarm_total{%s,continent=%q,kind=%q}", lagDriftProcess(env, "taskworker", instance), continent, kind)

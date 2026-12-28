@@ -136,9 +136,8 @@ func TestDnsMultiAnswerGivesRussiaTheLbFrontsInOneAnswer(t *testing.T) {
 		if !multiSet.MultiValue || multiSet.Weight != 0 || multiSet.GeoLocation != "" || multiSet.AliasTarget != "" || multiSet.Ttl != 120 || !reflect.DeepEqual(multiSet.Values, []string{member.Ipv4}) {
 			t.Errorf("multi member %s = %s, want %s alone, multivalue, ttl 120", member.Id, multiSet, member.Ipv4)
 		}
-		// the health check of the front, the one its weighted member has:
-		// HTTPS with SNI on 443, as the sync makes every lb member's
-		wantCheck := route53HealthCheckConfig{Type: route53HealthCheckType, Address: member.Ipv4, Port: route53HealthCheckPort, Path: statusPath, Host: lbName, EnableSni: true, Name: "A-" + member.Id}
+		// the health check of the front, the one its weighted member has
+		wantCheck := route53HealthCheckConfig{Address: member.Ipv4, Port: 80, Path: statusPath, Host: lbName, Name: "A-" + member.Id}
 		if multiSet.HealthCheck == nil || *multiSet.HealthCheck != wantCheck || *lbSet.HealthCheck != wantCheck {
 			t.Errorf("multi member %s checks %+v, lb member %+v, want both %+v", member.Id, multiSet.HealthCheck, lbSet.HealthCheck, wantCheck)
 		}
@@ -536,9 +535,9 @@ func TestDnsCountryRunChangesOnlyTheCountrysAnswer(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		// the fronts whose check is missing, or a string match check: HTTPS with SNI on 443
-		"+ health check A-edge-3-ens1np0 https://[203.0.113.84]:443" + statusPath,
-		"+ health check A-edge-0-ens2 https://[198.51.100.42]:443" + statusPath,
+		// the fronts whose check is missing, or a string match check
+		"+ health check A-edge-3-ens1np0 http://[203.0.113.84]:80" + statusPath,
+		"+ health check A-edge-0-ens2 http://[198.51.100.42]:80" + statusPath,
 		"- A api.example.com -> " + lbName + " set=main-lb weight=100",
 		"- A api-v4.example.com -> " + env + "-api.example.com set=api-v4 weight=100",
 		"- A connect.example.com -> " + lbName + " set=main-lb weight=100 evaluate-target-health",
@@ -673,7 +672,7 @@ func TestDnsCountryRunChangesOnlyTheCountrysAnswer(t *testing.T) {
 	checkIds := map[string]string{}
 	for _, check := range fake.healthChecks {
 		config := check.HealthCheckConfig
-		if aws.ToString(config.ResourcePath) == statusPath && aws.ToString(config.FullyQualifiedDomainName) == lbName && config.Type == types.HealthCheckTypeHttps {
+		if aws.ToString(config.ResourcePath) == statusPath && aws.ToString(config.FullyQualifiedDomainName) == lbName && config.Type == types.HealthCheckTypeHttp {
 			if _, ok := checkIds[aws.ToString(config.IPAddress)]; ok {
 				t.Errorf("two checks of %s", aws.ToString(config.IPAddress))
 			}

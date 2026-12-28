@@ -49,6 +49,7 @@ func TestRetentionStalledRuleShape(t *testing.T) {
 // older process's probe still counts rows due, and before any taskworker
 // probes. It fires when the newest probe, on another process, counts rows due.
 func TestRetentionStalledEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/retention-stall.yml")
 	rule := provisionedAlertRuleByUID(t, groups["retention-stall"], "retention-stalled")
 	process := func(instance string) string {

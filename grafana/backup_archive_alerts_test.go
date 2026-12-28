@@ -13,9 +13,12 @@ import (
 // from 2026-12-05) is older than its objective: 7 days for pg (owner, 2026-11-15,
 // for edge-6's Sun/Thu runs of 40 to 75 hours and the day-long pull), 5 days
 // for the others. pg's is not judged while edge-6 makes the next generation
-// (owner, 2026-11-16; TestBackupArchivePostgresStaleEvaluate), so its query
-// is empty only when excused: it resolves on no data, and a missing series
-// counts from 1970 instead.
+// (owner, 2026-11-16; TestBackupArchivePostgresStaleEvaluate), and none is
+// judged while an archive host reports its archive locked (owner,
+// 2026-12-17: "Only 'locked' pages, escalate at 5 d";
+// TestBackupArchiveLockedIsTheOneSignalEvaluate). So each query is empty
+// only when held: it resolves on no data, and a missing series counts from
+// 1970 instead.
 func TestBackupArchiveAlertsFailClosedPastTheirObjective(t *testing.T) {
 	data, err := os.ReadFile("alerting/backup-archives.yml")
 	if err != nil {
@@ -46,8 +49,10 @@ func TestBackupArchiveAlertsFailClosedPastTheirObjective(t *testing.T) {
 			t.Errorf("%s wants a query and one threshold condition", rule.UID)
 			continue
 		}
-		expr := fmt.Sprintf(`time() - max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive=%q})`, archive)
-		noData := "Alerting"
+		const locked = `(min(urnetwork_backup_archive_zfs_dataset_key_loaded{env="main",host=~"planetoid|passenger"}` +
+			` * urnetwork_backup_archive_zfs_dataset_mounted{env="main",host=~"planetoid|passenger"}) < 1)`
+		expr := fmt.Sprintf(`(time() - (max(urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive=%q}) or vector(0)))`, archive) +
+			` unless on() ` + locked
 		if archive == "pg" {
 			const (
 				latest      = `urnetwork_backup_archive_latest_timestamp_seconds{env="main",host=~"planetoid|passenger",archive="pg"}`
@@ -60,8 +65,8 @@ func TestBackupArchiveAlertsFailClosedPastTheirObjective(t *testing.T) {
 				` and on() (max(max_over_time(` + pool + `[3h]) - min_over_time(` + pool + `[3h])) > 1000000000))` +
 				` or on() ((time() - max(` + lastSuccess + `)) < 187200))` +
 				` and on() (max(` + latest + `) >= max(max_over_time(` + lastSuccess + `[1h] offset 52h)) - 43200)` +
-				` and on() ((time() - max(` + latest + `)) < 1058400))`
-			noData = "OK"
+				` and on() ((time() - max(` + latest + `)) < 1058400))` +
+				` unless on() ` + locked
 		}
 		if got := rule.Data[0].Model.Expr; got != expr {
 			t.Errorf("%s expr = %s, want %s", rule.UID, got, expr)
@@ -70,8 +75,8 @@ func TestBackupArchiveAlertsFailClosedPastTheirObjective(t *testing.T) {
 		if evaluator.Type != "gt" || len(evaluator.Params) != 1 || evaluator.Params[0] != objective {
 			t.Errorf("%s threshold = %s %v, want gt %v", rule.UID, evaluator.Type, evaluator.Params, objective)
 		}
-		if rule.NoDataState != noData || rule.ExecErrState != "Error" {
-			t.Errorf("%s noDataState/execErrState = %s/%s, want %s/Error", rule.UID, rule.NoDataState, rule.ExecErrState, noData)
+		if rule.NoDataState != "OK" || rule.ExecErrState != "Error" {
+			t.Errorf("%s noDataState/execErrState = %s/%s, want OK/Error", rule.UID, rule.NoDataState, rule.ExecErrState)
 		}
 		if rule.Labels["service"] != "backup-archive" || rule.Labels["severity"] != "page" || rule.Labels["archive"] != archive {
 			t.Errorf("%s labels = %v", rule.UID, rule.Labels)
@@ -144,6 +149,7 @@ func (self planetoidPgHistory) series() map[string]string {
 // run, a run that stalls or fails, and an age past 12.25 days page, as does a
 // missing series.
 func TestBackupArchivePostgresStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")
 	rule := provisionedAlertRuleByUID(t, groups["planetoid-backup-archives"], "backup-archive-pg-stale")
 	// planetoid's copy and edge-6's archive as one history
@@ -199,6 +205,7 @@ func TestBackupArchivePostgresStaleEvaluate(t *testing.T) {
 // nothing: the check page needs a heartbeat from the last 30 days, and
 // without one BackupArchiveSn25ExportNeverRan warns.
 func TestBackupArchiveSn25ExportEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/backup-archives.yml")
 	group := groups["planetoid-backup-archives"]
 	behind := provisionedAlertRuleByUID(t, group, "backup-archive-sn25-export-behind")

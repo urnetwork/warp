@@ -216,6 +216,7 @@ func TestDbArchiveAlertsSelectNoJob(t *testing.T) {
 // hours is not judged. The title says 168h; the uid keeps the 30h it was
 // provisioned with, so the rule updates in place.
 func TestDbArchiveRunOver168hEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/db-archive.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-db-archive"], "db-archive-run-over-30h")
 	if rule.Title != "DbArchiveRunOver168h" {
@@ -359,6 +360,7 @@ func promtoolValues(values []string) string {
 // that skips with no PostgreSQL run, or a timer stopped after a skip once the
 // run has been over for 30 hours.
 func TestDbArchiveRedisCopyStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/db-archive.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-db-archive"], "db-archive-redis-copy-stale")
 	if rule.Title != "DbArchiveRedisCopyStale" {
@@ -425,6 +427,7 @@ func TestDbArchiveRunOver168hDoesNotSayToStopAHealthyFullCopy(t *testing.T) {
 // and stays quiet without one, for a refusal that lasted less than its for,
 // and once the next run has started and cleared it.
 func TestDbArchiveFullCopyRoomShortEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/db-archive.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-db-archive"], "db-archive-full-copy-room-short")
 	if rule.Title != "DbArchiveFullCopyRoomShort" {
@@ -534,6 +537,7 @@ func (self pgArchiveHistory) series() map[string]string {
 // writes under, no run, a pool that does not report, and an age past 10 days
 // page.
 func TestDbArchivePostgresStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/db-archive.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-db-archive"], "db-archive-pg-stale")
 	if rule.Title != "DbArchivePostgresStale" || rule.Labels["severity"] != "page" {

@@ -15,6 +15,8 @@ package main
 //	users                      <- max(urnetwork_stats_epoch_users)
 //	data_gib                   <- sum(increase(urnetwork_connect_transfer_bytes[<epoch elapsed>])) / 2^30
 //	total_networks             <- max(urnetwork_stats_total_networks)
+//	mcp_enclaves_created       <- max(urnetwork_stats_mcp_enclaves_created), every MCP enclave ever created (sidecar
+//	                              DESIGN-MCP.md §51.27); omitted until a collector publishes it
 //	online_providers           <- max(urnetwork_stats_online_providers)
 //	online_extenders           <- max(urnetwork_stats_online_extenders)
 //	online_providers_ipv4      <- max(urnetwork_stats_online_providers_by_ip_family{ip_family="ipv4"})
@@ -300,6 +302,7 @@ func statsQueries(env string, epoch statsEpoch, now time.Time) map[string]string
 		"users":                      m("urnetwork_stats_epoch_users"),
 		"data_gib":                   fmt.Sprintf(`sum(increase(%s[%ds])) / (1024 * 1024 * 1024)`, transferSelector, windowSeconds),
 		"total_networks":             m("urnetwork_stats_total_networks"),
+		"mcp_enclaves_created":       m("urnetwork_stats_mcp_enclaves_created"),
 		"online_providers":           m("urnetwork_stats_online_providers"),
 		"online_extenders":           m("urnetwork_stats_online_extenders"),
 		"online_providers_ipv4":      mFamily("urnetwork_stats_online_providers_by_ip_family", "ipv4"),
@@ -348,9 +351,11 @@ type statsSnapshot struct {
 	EpochStartBlock uint64 `json:"epoch_start_block"`
 	EpochEndBlock   uint64 `json:"epoch_end_block"`
 
-	Users               *float64 `json:"users,omitempty"`
-	DataGib             *float64 `json:"data_gib,omitempty"`
-	TotalNetworks       *float64 `json:"total_networks,omitempty"`
+	Users         *float64 `json:"users,omitempty"`
+	DataGib       *float64 `json:"data_gib,omitempty"`
+	TotalNetworks *float64 `json:"total_networks,omitempty"`
+	// every MCP enclave ever created, one number with nothing about any network behind it
+	McpEnclavesCreated  *float64 `json:"mcp_enclaves_created,omitempty"`
 	OnlineProviders     *float64 `json:"online_providers,omitempty"`
 	Countries           *float64 `json:"countries,omitempty"`
 	StakedAlpha         *float64 `json:"staked_alpha,omitempty"`
@@ -463,6 +468,7 @@ func (self *statsFeed) refresh(ctx context.Context) (statsSnapshot, error) {
 	snapshot.Users = values["users"]
 	snapshot.DataGib = values["data_gib"]
 	snapshot.TotalNetworks = values["total_networks"]
+	snapshot.McpEnclavesCreated = values["mcp_enclaves_created"]
 	snapshot.OnlineProviders = values["online_providers"]
 	snapshot.Countries = values["countries"]
 	snapshot.StakedAlpha = values["staked_alpha"]

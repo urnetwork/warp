@@ -70,6 +70,7 @@ func snShadowCloseAlertLabels(instance string, extra string) string {
 // Each rule evaluated at 30 minutes on 1-minute samples: it fires on its series
 // from the newest report, held for its duration, and not on an older report's.
 func TestSnShadowCloseEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-shadow-close.yml")
 	group := groups["sn-shadow-close"]
 	series := func(metric string, labels string, sample string, values string) map[string]string {

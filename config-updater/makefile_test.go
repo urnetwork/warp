@@ -2,11 +2,13 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Release wrappers may use umask 077 to protect logs and credentials. The
@@ -158,4 +160,114 @@ func TestWarpConfigTreeMarksRestartOnlyWhenAsked(t *testing.T) {
 	if content, ok := marker(); ok {
 		t.Fatalf("WARP_CONFIG_RESTART unset: config-updater.yml present: %q", content)
 	}
+}
+
+// The models' folder goes to shared/, with each file's time set from its
+// content: the same for a new checkout and another config version, and another
+// one for other content of the same size.
+func TestWarpConfigTreeMovesModelsToShared(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("make is not installed")
+	}
+	makefile, err := filepath.Abs("Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	sharedDir := filepath.Join(work, "build/main/shared")
+	// each run has a config checkout of its own, with new file times
+	run := func(version string, umask string, files map[string]testFile) map[string]time.Time {
+		t.Helper()
+		configHome := t.TempDir()
+		writeTestTree(t, configHome, files)
+		cmd := exec.Command("sh", "-c", "umask \"$1\"; shift; exec make \"$@\"", "shared-test", umask,
+			"-C", work, "-f", makefile, "warp_config_tree")
+		cmd.Env = append(os.Environ(), "WARP_ENV=main", "WARP_VERSION="+version, "WARP_CONFIG_HOME="+configHome, "WARP_CONFIG_RESTART=")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("make: %v\n%s", err, out)
+		}
+		checkTestTree(t, filepath.Join(work, "build/main/config", version), map[string]testFile{"settings.yml": files["main/settings.yml"]})
+		checkTestMissing(t, filepath.Join(work, "build/main/config", version, "models"))
+		info, err := os.Stat(sharedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0755 {
+			t.Errorf("shared has mode %s", info.Mode())
+		}
+		times := map[string]time.Time{}
+		err = filepath.Walk(sharedDir, func(path string, info os.FileInfo, err error) error {
+			if err == nil {
+				times[strings.TrimPrefix(path, sharedDir)] = info.ModTime()
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return times
+	}
+
+	model, manifest := testFile{"model bytes", 0644}, testFile{`{"size":1}`, 0444}
+	files := map[string]testFile{
+		"main/settings.yml":                {"version: 1\n", 0644},
+		"all/models/1.0.0+1/a.litertlm":    model,
+		"all/models/1.0.0+1/manifest.json": manifest,
+	}
+	first := run("1.0.0+1", "022", files)
+	checkTestTree(t, sharedDir, map[string]testFile{"models/1.0.0+1/a.litertlm": model, "models/1.0.0+1/manifest.json": manifest})
+
+	files["main/settings.yml"] = testFile{"version: 2\n", 0644}
+	second := run("1.0.0+2", "077", files)
+	if !maps.EqualFunc(first, second, time.Time.Equal) {
+		t.Errorf("times changed with the config version: %v and %v", first, second)
+	}
+
+	files["all/models/1.0.0+1/manifest.json"] = testFile{`{"size":2}`, 0444}
+	third := run("1.0.0+3", "022", files)
+	if manifestPath := "/models/1.0.0+1/manifest.json"; third[manifestPath].Equal(first[manifestPath]) {
+		t.Error("a changed file of the same size has the time of the old one")
+	}
+	if modelPath := "/models/1.0.0+1/a.litertlm"; !third[modelPath].Equal(first[modelPath]) {
+		t.Error("an unchanged file has a new time")
+	}
+
+	// a config without models leaves nothing of the build before it
+	delete(files, "all/models/1.0.0+1/manifest.json")
+	delete(files, "all/models/1.0.0+1/a.litertlm")
+	files["all/shared.yml"] = files["main/settings.yml"]
+	files["main/settings.yml"] = testFile{"version: 4\n", 0644}
+	configHome := t.TempDir()
+	writeTestTree(t, configHome, files)
+	cmd := exec.Command("make", "-C", work, "-f", makefile, "warp_config_tree")
+	cmd.Env = append(os.Environ(), "WARP_ENV=main", "WARP_VERSION=1.0.0+4", "WARP_CONFIG_HOME="+configHome, "WARP_CONFIG_RESTART=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("make: %v\n%s", err, out)
+	}
+	checkTestTree(t, sharedDir, map[string]testFile{})
+}
+
+func TestWarpConfigTreeLeavesModelsOutOfCommunity(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("make is not installed")
+	}
+	makefile, err := filepath.Abs("Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, configHome := t.TempDir(), t.TempDir()
+	files := map[string]testFile{"settings.yml": {"community: true\n", 0644}, "shared.yml": {"shared: true\n", 0644}}
+	writeTestTree(t, filepath.Join(configHome, "community"), map[string]testFile{"settings.yml": files["settings.yml"]})
+	writeTestTree(t, filepath.Join(configHome, "all"), map[string]testFile{
+		"shared.yml":              files["shared.yml"],
+		"models/1.0.0/a.litertlm": {"model bytes", 0644},
+	})
+	cmd := exec.Command("make", "-C", work, "-f", makefile, "warp_config_tree")
+	cmd.Env = append(os.Environ(), "WARP_ENV=community", "WARP_VERSION=1.0.0", "WARP_CONFIG_HOME="+configHome, "WARP_CONFIG_RESTART=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("make: %v\n%s", err, out)
+	}
+	checkTestTree(t, filepath.Join(work, "build/community/config/1.0.0"), files)
+	// the image copies this folder, so it stays, empty
+	checkTestTree(t, filepath.Join(work, "build/community/shared"), map[string]testFile{})
 }

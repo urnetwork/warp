@@ -94,6 +94,20 @@ type promtoolAlertCase struct {
 	alerts []map[string]string
 }
 
+// The processors that one promtool run may use. It computes one evaluation after
+// another, and a second or fourth processor makes no run faster.
+const promtoolMaxProcs = 1
+
+// One promtool run in directory. The tests that start one are parallel, so up
+// to the test's own GOMAXPROCS (go test -parallel) of them run at once, and
+// promtoolMaxProcs keeps each from taking the machine from the others.
+func promtoolCommand(ctx context.Context, promtool, directory string, args ...string) *exec.Cmd {
+	command := exec.CommandContext(ctx, promtool, args...)
+	command.Dir = directory
+	command.Env = append(os.Environ(), fmt.Sprintf("GOMAXPROCS=%d", promtoolMaxProcs))
+	return command
+}
+
 // Evaluates a rule whose noDataState is OK through promtool, the official
 // evaluator: the query, then its threshold, held for the rule's for. Grafana's
 // empty result and promtool's are both quiet, so the rule translates as is.
@@ -187,8 +201,7 @@ func evaluateAlertRuleWithPromtool(t *testing.T, rule provisionedAlertRule, inte
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, promtool, "test", "rules", "tests.yml")
-	command.Dir = directory
+	command := promtoolCommand(ctx, promtool, directory, "test", "rules", "tests.yml")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("promtool: %v\n%s", err, output)
 	}

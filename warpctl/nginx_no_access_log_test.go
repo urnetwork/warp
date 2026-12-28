@@ -468,6 +468,38 @@ func logUriNginxConfigs(t *testing.T, servicesYaml []byte, envAliases []string) 
 	return blockConfigs
 }
 
+// The access log's one format writes the request as its method, path and
+// protocol, and no variable that holds the query, the User-Agent or the Host a
+// client sent. Every access_log of the config uses it, so a log_uri service's
+// names, and every other name, log no query string.
+func TestNginxConfigLogsNoQueryStringOnAnyHost(t *testing.T) {
+	servicesYaml := testServicesYamlWith(t, testServicesYaml(t), "svc-a", logUriServiceYaml)
+	for block, config := range logUriNginxConfigs(t, servicesYaml, []string{"alias-env"}) {
+		// the directives alone: the config's comments name log_format too
+		if formats := nginxDirectives(config, "log_format"); len(formats) != 1 {
+			t.Fatalf("block %s has %d log formats, want 1", block, len(formats))
+		}
+		_, format, _ := strings.Cut(config, "log_format ")
+		format, _, ok := strings.Cut(format, ";")
+		if !ok || !strings.HasPrefix(format, "noclientaddr ") {
+			t.Fatalf("block %s log format %q", block, format)
+		}
+		if !strings.Contains(format, `"$request_method $warp_request_path $server_protocol"`) {
+			t.Errorf("block %s does not log the request's path alone: %s", block, format)
+		}
+		for _, variable := range []string{`$request"`, "$request ", "$request_uri", "$args", "$query_string", "$arg_", "$http_", "$host"} {
+			if strings.Contains(format, variable) {
+				t.Errorf("block %s logs %s: %s", block, variable, format)
+			}
+		}
+		for _, accessLog := range nginxDirectives(config, "access_log") {
+			if accessLog != "access_log off;" && !strings.HasPrefix(accessLog, "access_log /dev/stdout noclientaddr") {
+				t.Errorf("block %s writes %q", block, accessLog)
+			}
+		}
+	}
+}
+
 // The lb writes every request by its path alone, with no query and no
 // User-Agent, on every host (the log format's $warp_request_path; owner
 // 2026-12-01: no logs, full stop), which is all log_uri asked for, so the key

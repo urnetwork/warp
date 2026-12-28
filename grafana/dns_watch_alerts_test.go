@@ -71,6 +71,7 @@ func dnsWatchMismatchSeries(instance string, domain string, recordType string, s
 // change and without the watch; paging once an NS change holds for a minute,
 // from any source and whichever taskworker exported it.
 func TestDnsNsChangedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")["dns-watch"], "dns-ns-changed")
 	ns := dnsWatchMismatchSeries("i-1", "ur.io", "NS", "9.9.9.9")
 	mx := dnsWatchMismatchSeries("i-1", "ur.io", "MX", "9.9.9.9")
@@ -88,6 +89,7 @@ func TestDnsNsChangedEvaluate(t *testing.T) {
 
 // The MX rule pages on an MX change alone.
 func TestDnsMxChangedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")["dns-watch"], "dns-mx-changed")
 	ns := dnsWatchMismatchSeries("i-1", "ur.xyz", "NS", "authoritative")
 	mx := dnsWatchMismatchSeries("i-1", "ur.xyz", "MX", "authoritative")
@@ -102,6 +104,7 @@ func TestDnsMxChangedEvaluate(t *testing.T) {
 // The DKIM rule pages on a missing or repointed SES DKIM CNAME alone, from
 // any source: not on a key name's CNAME, not for under a minute.
 func TestDnsDkimChangedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")["dns-watch"], "dns-dkim-changed")
 	dkim := dnsWatchMismatchSeries("i-1", "ur.io", "DKIM", "authoritative")
 	cname := dnsWatchMismatchSeries("i-1", "ur.io", "CNAME", "authoritative")
@@ -120,6 +123,7 @@ func TestDnsDkimChangedEvaluate(t *testing.T) {
 // The other-records rule warns on an A, AAAA, CNAME, CAA, DS or HTTPS change,
 // labeled with its type, and leaves NS, MX and DKIM to the paging rules.
 func TestDnsRecordChangedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")["dns-watch"], "dns-record-changed")
 	address := dnsWatchMismatchSeries("i-1", "ur.io", "A", "8.8.8.8")
 	ns := dnsWatchMismatchSeries("i-1", "ur.io", "NS", "8.8.8.8")
@@ -137,6 +141,7 @@ func TestDnsRecordChangedEvaluate(t *testing.T) {
 // The unobserved rule warns once a source has left a domain's checks
 // unjudged for 30 minutes, not for a shorter outage.
 func TestDnsWatchUnobservedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")["dns-watch"], "dns-watch-unobserved")
 	unobserved := dnsWatchAlertSeries("urnetwork_taskworker_dns_watch_unobserved", "i-1", `domain="ur.io",record_type="NS",source="authoritative"`)
 	cases := []promtoolAlertCase{
@@ -150,6 +155,7 @@ func TestDnsWatchUnobservedEvaluate(t *testing.T) {
 // The stopped rule warns once main has had no run for 30 minutes: quiet while
 // runs are exported, and while the last one is recent.
 func TestDnsWatchStoppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/dns-watch.yml")["dns-watch"], "dns-watch-stopped")
 	runTimestamp := dnsWatchAlertSeries("urnetwork_taskworker_dns_watch_run_timestamp_seconds", "i-1", "")
 	testRunTimestamp := strings.Replace(runTimestamp, `env="main"`, `env="test"`, 1)

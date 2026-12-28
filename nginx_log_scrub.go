@@ -64,7 +64,7 @@ type NginxLogScrubberSettings struct {
 	// Bytes. An entry with no newline is flushed at this size, so a writer that
 	// never sends one cannot grow the buffer without bound. nginx caps an error
 	// entry at 2048 bytes (NGX_MAX_ERROR_STR) and a request line at
-	// large_client_header_buffers (8k in warpctl NginxConfig), so every real
+	// large_client_header_buffers (16k in warpctl NginxConfig), so every real
 	// entry is far below this and is matched whole.
 	MaxEntrySize int
 	// How many times percent-encoding is decoded, identifiers matched after
@@ -204,8 +204,10 @@ func (self *NginxLogScrubber) scrub(dst []byte, entries []byte) []byte {
 func scrubNginxErrorEntry(entry []byte, ids LogIdScrubber, now time.Time, settings *NginxLogScrubberSettings) []byte {
 	entry = removeClientField(entry)
 	entry = cutClientHeaderFields(entry)
-	entry = scrubErrorRequestLine(entry)
+	// first, since an http/0.9 request line takes the text up to the upstream's
+	// url with it
 	entry = dropUpstreamQuery(entry)
+	entry = scrubErrorRequestLine(entry)
 	return scrubClientText(entry, ids, now, settings)
 }
 
@@ -253,9 +255,9 @@ func cutClientHeaderFields(entry []byte) []byte {
 
 // The request line nginx quotes in an error entry is the client's, as sent:
 // its target passes through scrubRequestTarget. The target runs from the
-// method's space, and any more spaces nginx accepts there, to the next space;
-// a line without one (an http/0.9 request) runs to the end of the entry, so
-// whatever follows it loses its query too.
+// method's spaces, of which nginx takes a run, to the next space; a line
+// without one (an http/0.9 request) runs to the end of the entry, so whatever
+// follows it loses its query too.
 func scrubErrorRequestLine(entry []byte) []byte {
 	field := []byte(`, request: "`)
 	i := bytes.Index(entry, field)
@@ -269,7 +271,7 @@ func scrubErrorRequestLine(entry []byte) []byte {
 	}
 	targetStart := methodStart + methodLength + 1
 	for targetStart < len(entry) && entry[targetStart] == ' ' {
-		targetStart++
+		targetStart += 1
 	}
 	targetEnd := len(entry)
 	if targetLength := bytes.IndexByte(entry[targetStart:], ' '); 0 <= targetLength {
@@ -288,12 +290,9 @@ func scrubErrorRequestLine(entry []byte) []byte {
 
 // An http upstream's URL is the request's path and query sent on (`upstream:
 // "http://<addr>/<path>?<query>"`), and the field is the last one left once
-// the headers are cut, so its query runs to the field's closing quote. The
-// field is found by its name alone: an http/0.9 request line, which has no
-// protocol to end it, takes the comma before it with its query. The request
-// line's target, the one thing before it a client wrote, holds no space.
+// the headers are cut, so its query runs to the field's closing quote.
 func dropUpstreamQuery(entry []byte) []byte {
-	field := []byte(` upstream: "`)
+	field := []byte(`, upstream: "`)
 	i := bytes.Index(entry, field)
 	if i < 0 {
 		return entry

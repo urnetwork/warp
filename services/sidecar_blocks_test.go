@@ -77,9 +77,17 @@ var sidecarBlockFilledPlaceholders = map[string]string{
 	"fill-in-site-ipv4-range":         "192.0.2.0/24",
 	"fill-in-site-ipv6-range":         `"2001:db8::/32"`,
 	"fill-in-monitor-outside-address": "203.0.113.7/32",
-	"fill-in-searchsigner-host-1":     "edge-0.example.com",
-	"fill-in-searchsigner-host-2":     "edge-1.example.com",
+	"fill-in-feedback-triage-sha256":  sidecarBlockTriageDigest,
+
+	"fill-in-searchsigner-host-1":           "signer-0.example.com",
+	"fill-in-searchsigner-host-1-interface": "eth0",
+	"fill-in-searchsigner-host-2":           "signer-1.example.com",
+	"fill-in-searchsigner-host-2-interface": "eth0",
+	"fill-in-searchsigner-docker-network":   "warpeth0",
 }
+
+// The triage key's synthetic digest, the SHA-256 of nothing.
+const sidecarBlockTriageDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // The report host's synthetic names, as the placeholders fill in.
 const (
@@ -88,9 +96,9 @@ const (
 	// the two sending hosts
 	sidecarBlockSmtpHost1 = "edge-0.example.com"
 	sidecarBlockSmtpHost2 = "edge-1.example.com"
-	// the search signer's two hosts, which the synthetic base's two hosts stand in for
-	sidecarBlockSearchSignerHost1 = "edge-0.example.com"
-	sidecarBlockSearchSignerHost2 = "edge-1.example.com"
+	// the search signer's two hosts, of its own, which the base does not have
+	sidecarBlockSearchSignerHost1 = "signer-0.example.com"
+	sidecarBlockSearchSignerHost2 = "signer-1.example.com"
 )
 
 // A placeholder as fragments write one.
@@ -202,9 +210,9 @@ var sidecarBlockPrivateKeyServices = map[string][]string{
 
 // The services the fragments add (§19.4's rows by milestone): evs and gkm at M2, sockets, dns, each edge host's dns
 // signer, tlsedge and mxedge's platform listener at M5, mxedge's router at M7, smtpedge at M9, compute at M12 and
-// searchsigner at M13 (DESIGN-COMPUTE §14.2). dnsedge itself is no service: it runs in connect's blocks, which
+// searchsigner and feedback at M13 (DESIGN-COMPUTE §14.2, §28.10). dnsedge itself is no service: it runs in connect's blocks, which
 // connect-dnsedge.yml extends (owner decision 808).
-var sidecarBlockAddedServices = []string{"compute", "dns", "dnssigner-edge-0", "dnssigner-edge-1", "evs", "gkm", "mxedge", "mxedge-platform", "searchsigner", "smtpedge", "sockets", "tlsedge"}
+var sidecarBlockAddedServices = []string{"compute", "dns", "dnssigner-edge-0", "dnssigner-edge-1", "evs", "feedback", "gkm", "mxedge", "mxedge-platform", "searchsigner", "smtpedge", "sockets", "tlsedge"}
 
 // The outbound mail edge, which runs with no lb front on its two sending hosts.
 const sidecarBlockSmtpEdge = SmtpEdgeService
@@ -268,7 +276,7 @@ var sidecarBlockServiceUrlEnvVars = map[string]map[string]string{
 }
 
 // The services §19.4 names on the platform's own domain, each served on <service>.bringyour.com.
-var sidecarBlockNamedServices = []string{"compute", "dns", "evs", "gkm", "sockets"}
+var sidecarBlockNamedServices = []string{"compute", "dns", "evs", "feedback", "gkm", "sockets"}
 
 // Each block §19.4 adds: only config mounted, user 65532, the scoped vault home and the service urls its binary
 // reads, sorted secrets with its own metrics push credential; an lb service with beta 1 and g1 99, GET /status on port 80 and path-only logs, named
@@ -297,6 +305,10 @@ func TestSidecarBlocksFollowTheNewBlockRules(t *testing.T) {
 		wantEnvVars := map[string]string{"WARP_VAULT_HOME": "/srv/warp/secrets"}
 		for name, value := range sidecarBlockServiceUrlEnvVars[service] {
 			wantEnvVars[name] = value
+		}
+		if service == "feedback" {
+			// the triage key's digest alone, never the key
+			wantEnvVars["FEEDBACK_TRIAGE_SHA256"] = sidecarBlockTriageDigest
 		}
 		if !mapsEqualStrings(serviceConfig.EnvVars, wantEnvVars) {
 			t.Errorf("%s's env_vars are %v, want %v", service, serviceConfig.EnvVars, wantEnvVars)
@@ -436,7 +448,7 @@ func TestTlsedgeMountsThePublicChargeKeys(t *testing.T) {
 }
 
 // A block mounts a Postgres role only where it reads or writes rows, and at most one: dns, the platform
-// listener and compute the platform's pg.yml (§19.7; plan-SMTP-report-intake-home; DESIGN-COMPUTE §14.4); tlsedge and mxedge's router a restricted
+// listener, compute and feedback the platform's pg.yml (§19.7; plan-SMTP-report-intake-home; DESIGN-COMPUTE §14.4); tlsedge and mxedge's router a restricted
 // role in a vault file of their own, pg-<service>.yml, which server's pool reads first (QD-029, QD-992), and so
 // smtpedge for smtp_* (§19.4's own credentials) and searchsigner for MG-S1, on a database of its own (DESIGN-COMPUTE
 // §14.4); evs, gkm, sockets and the dns signers none (owner decision 2, §9.8, I-12).
@@ -445,6 +457,7 @@ func TestSidecarBlocksMountPostgresOnlyWhereTheyHoldIt(t *testing.T) {
 	want := map[string]string{
 		"compute":         "pg.yml",
 		"dns":             "pg.yml",
+		"feedback":        "pg.yml",
 		"mxedge-platform": "pg.yml",
 		"tlsedge":         "pg-tlsedge.yml",
 		"mxedge":          "pg-mxedge.yml",
@@ -525,6 +538,24 @@ func TestSidecarBlocksAddSearchSignerWithNoAlias(t *testing.T) {
 	}
 	if 0 < len(signer.PublicPorts) || signer.ServiceRateLimit != nil || 0 < len(signer.RouteRateLimits) || signer.InternalRoutes != nil {
 		t.Errorf("searchsigner has an lb or public setting: %+v", signer)
+	}
+	// each host is there for it alone: one transparent interface with no address and no router, so no lb, no dns name
+	// and no router rule, and a host_services that keeps every other service off, those that pin no hosts included
+	for _, host := range signer.Hosts {
+		interfaces := version.Lb.Interfaces[host]
+		if len(interfaces) != 1 {
+			t.Errorf("%s has the interfaces %v, want one", host, interfaces)
+		}
+		for interfaceName, lbBlock := range interfaces {
+			if want := (LbBlock{Transparent: true, DockerNetwork: lbBlock.DockerNetwork}); lbBlock.DockerNetwork == "" || !reflect.DeepEqual(*lbBlock, want) {
+				t.Errorf("%s %s is %+v, want a transparent interface with a docker network alone", host, interfaceName, *lbBlock)
+			}
+		}
+		for service := range version.Services {
+			if slices.Contains(HostsForService(version, service), host) != (service == sidecarBlockSearchSigner) {
+				t.Errorf("%s is placed on %q, and %s runs searchsigner alone", service, HostsForService(version, service), host)
+			}
+		}
 	}
 	// no lb stream mapping names it, on the lb or any interface
 	if version.Lb != nil {
@@ -834,7 +865,8 @@ func TestSmtpEdgeBlockCarriesItsRow(t *testing.T) {
 // A fragment holding a fill-in- placeholder parses, so it is checked here filled in, and applied unfilled it is
 // refused with the placeholder's line named, before anything is merged: api.yml's and dns.yml's internal route
 // sources, the site's ranges and the off-site monitor's address, dnssigner.yml's signer services and their hosts,
-// mxedge-platform.yml's report host interfaces and smtpedge.yml's two sending hosts wait for the owner, and no
+// mxedge-platform.yml's report host interfaces, searchsigner.yml's two hosts with their interfaces and smtpedge.yml's
+// two sending hosts wait for the owner, and no
 // other fragment holds one.
 func TestFragmentsWithPlaceholdersAreRefusedUnfilled(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("sidecar-blocks", "*.yml"))
@@ -863,7 +895,7 @@ func TestFragmentsWithPlaceholdersAreRefusedUnfilled(t *testing.T) {
 		}
 	}
 	sort.Strings(holding)
-	if want := []string{"api.yml", "dns.yml", "dnssigner.yml", "mxedge-platform.yml", "searchsigner.yml", "smtpedge.yml"}; !slices.Equal(holding, want) {
+	if want := []string{"api.yml", "dns.yml", "dnssigner.yml", "feedback.yml", "mxedge-platform.yml", "searchsigner.yml", "smtpedge.yml"}; !slices.Equal(holding, want) {
 		t.Errorf("the fragments holding placeholders are %q, want %q", holding, want)
 	}
 }
@@ -1540,8 +1572,12 @@ func TestInternalRoutesKeepTheGateAndTheDnsFeedToTheSite(t *testing.T) {
 			t.Errorf("%s's internal_routes are %+v, want %+v", service, serviceConfig.InternalRoutes, want[service])
 		}
 	}
-	// the base's lb hosts, which the blocks reach api from, are on the site's ranges
+	// the base's lb hosts, which the blocks reach api from, are on the site's ranges; the search signer's hosts run no
+	// lb, carry no address in the file and call api for nothing
 	for host, lbBlocks := range servicesConfig.Versions[0].Lb.Interfaces {
+		if host == sidecarBlockSearchSignerHost1 || host == sidecarBlockSearchSignerHost2 {
+			continue
+		}
 		for interfaceName, lbBlock := range lbBlocks {
 			for _, address := range []string{lbBlock.Ipv4, lbBlock.Ipv6} {
 				inside := slices.ContainsFunc(servicesConfig.Versions[0].Services["api"].GetInternalRouteAllowSubnets(), func(prefix netip.Prefix) bool {

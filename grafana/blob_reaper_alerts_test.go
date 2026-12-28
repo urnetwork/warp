@@ -56,6 +56,7 @@ func blobReaperAlertSeries(name string, instance string, prefix string) string {
 // hours past it, and without the reaper; warning by env and prefix once a run
 // left an object more than 6 hours past it for half an hour.
 func TestBlobReaperOverdueEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/blob-reaper.yml")["blob-reaper"], "blob-reaper-overdue")
 	const day = 86400
 	logsAge := blobReaperAlertSeries("urnetwork_blob_reaper_oldest_object_age_seconds", "i-1", "logs")
@@ -82,6 +83,7 @@ func TestBlobReaperOverdueEvaluate(t *testing.T) {
 // The stopped rule warns by prefix once env main has had no listing of it for
 // three hours.
 func TestBlobReaperStoppedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/blob-reaper.yml")["blob-reaper"], "blob-reaper-stopped")
 	logs := blobReaperAlertSeries("urnetwork_blob_reaper_run_timestamp_seconds", "i-1", "logs")
 	crash := blobReaperAlertSeries("urnetwork_blob_reaper_run_timestamp_seconds", "i-1", "crash")

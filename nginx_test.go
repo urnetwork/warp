@@ -173,6 +173,88 @@ func TestClientAddrScrubberMatchesBothFamilies(t *testing.T) {
 	}
 }
 
+// nginx writes each url of a request scoped entry with its query string, and
+// no access log format reaches these (DESIGN 19.13, D-OPS-8). These are the
+// shapes real nginx 1.31.6 writes, and every query comes out whatever is in it.
+func TestNginxErrorLogDropsQueryStrings(t *testing.T) {
+	for _, test := range []struct {
+		entry string
+		want  string
+	}{
+		// a failed upstream writes the request line and the url it proxied to
+		{
+			`[error] 7#7: *1 connect() failed, client: 203.0.113.9, server: , request: "GET /dead?q=secret HTTP/1.1", upstream: "http://10.0.0.4:7001/dead?q=secret", host: "evs.example.com"`,
+			`[error] 7#7: *1 connect() failed, server: , request: "GET /dead?[query] HTTP/1.1", upstream: "http://[scrubbed]:7001/dead?[query]"`,
+		},
+		// the referrer is the client's own header, which may hold a space
+		{
+			`[error] *1 connect() failed, request: "GET /dead?q=secret HTTP/1.1", upstream: "http://10.0.0.4:7001/dead?q=secret", host: "evs.example.com", referrer: "https://page.example.com/start?q=secret two"`,
+			`[error] *1 connect() failed, request: "GET /dead?[query] HTTP/1.1", upstream: "http://[scrubbed]:7001/dead?[query]"`,
+		},
+		// nginx refuses a body past the limit with no upstream at all
+		{
+			`[error] *5 client intended to send too large body: 4 bytes, client: 203.0.113.9, server: , request: "POST /big?q=secret HTTP/1.1", host: "evs.example.com"`,
+			`[error] *5 client intended to send too large body: 4 bytes, server: , request: "POST /big?[query] HTTP/1.1"`,
+		},
+		// the client wrote the query, so a quote or a comma in it proves nothing
+		{
+			`[error] *1 connect() failed, request: "GET /dead?q="secret",x HTTP/1.1", upstream: "http://10.0.0.4:7001/dead?q="secret",x", host: "evs.example.com"`,
+			`[error] *1 connect() failed, request: "GET /dead?[query] HTTP/1.1", upstream: "http://[scrubbed]:7001/dead?[query]"`,
+		},
+		// HTTP/0.9 has no protocol to end the line
+		{
+			`[error] *1 connect() failed, request: "GET /dead?q=secret", upstream: "http://10.0.0.4:7001/dead?q=secret", host: "evs.example.com"`,
+			`[error] *1 connect() failed, request: "GET /dead?[query] upstream: "http://[scrubbed]:7001/dead?[query]"`,
+		},
+		// nginx accepts runs of spaces around the url
+		{
+			`[error] *1 connect() failed, request: "GET   /dead?q=secret  HTTP/1.1", host: "evs.example.com"`,
+			`[error] *1 connect() failed, request: "GET   /dead?[query]  HTTP/1.1"`,
+		},
+		// h3 lines, and the absolute form
+		{
+			`[error] *1 connect() failed, request: "PUT /evs/v1?q=secret HTTP/3.0", host: "evs.example.com"`,
+			`[error] *1 connect() failed, request: "PUT /evs/v1?[query] HTTP/3.0"`,
+		},
+		{
+			`[error] *1 connect() failed, request: "GET http://evs.example.com/dead?q=secret HTTP/1.1", host: "evs.example.com"`,
+			`[error] *1 connect() failed, request: "GET http://[host]/dead?[query] HTTP/1.1"`,
+		},
+		// an empty query, and more than one question mark
+		{
+			`[error] *1 connect() failed, request: "GET /dead? HTTP/1.1", upstream: "http://10.0.0.4:7001/dead?a?b", host: "evs.example.com"`,
+			`[error] *1 connect() failed, request: "GET /dead?[query] HTTP/1.1", upstream: "http://[scrubbed]:7001/dead?[query]"`,
+		},
+		// a question mark outside a url field stays
+		{
+			`[error] *1 open() "/srv/what?" failed (2: No such file or directory), request: "GET /what HTTP/1.1", host: "evs.example.com"`,
+			`[error] *1 open() "/srv/what?" failed (2: No such file or directory), request: "GET /what HTTP/1.1"`,
+		},
+	} {
+		if got := scrubNginxLines(newTestingErrorLogScrubber, test.entry); got != test.want+"\n" {
+			t.Errorf("scrubbing\n  %s\ngave\n  %s\nwant\n  %s", test.entry, strings.TrimSuffix(got, "\n"), test.want)
+		}
+	}
+}
+
+// A query that arrives across writes comes out the same, and nothing of one
+// entry reaches into the next.
+func TestNginxErrorLogDropsQueryStringsAcrossWrites(t *testing.T) {
+	entries := `[error] *1 connect() failed, request: "GET /one?q=secret HTTP/1.1", host: "evs.example.com"` + "\n" +
+		`[error] *2 connect() failed, request: "GET /two?q=secret", upstream: "http://10.0.0.4:7001/two?q=secret"` + "\n"
+	want := `[error] *1 connect() failed, request: "GET /one?[query] HTTP/1.1"` + "\n" +
+		`[error] *2 connect() failed, request: "GET /two?[query] upstream: "http://[scrubbed]:7001/two?[query]"` + "\n"
+	for _, writeByteCount := range []int{1, len(entries)} {
+		out := &bytes.Buffer{}
+		scrubber := newTestingErrorLogScrubber(out)
+		for i := 0; i < len(entries); i += writeByteCount {
+			_, err := scrubber.Write([]byte(entries[i : i+writeByteCount]))
+			assert.Equal(t, err, nil)
+		}
+		assert.Equal(t, out.String(), want)
+	}
+}
+
 // A run of address bytes can hold more than one address, as a client can
 // write them: `192.0.2.1.198.51.100.7` is two, and `0.2.1.198` between them
 // a third. Each goes, and what holds no address stays as it was.
@@ -749,12 +831,11 @@ stream {
 	assert.Equal(t, strings.Contains(okEntry, "lb.example.com"), true)
 }
 
-// Drives a real nginx with the logging warpctl NginxConfig generates, its
-// streams through the scrubbers newNginxCmd puts on them. A request on any
-// host carries a query string through the access log and, by a failing
-// upstream and nginx's own refusal, through nginx's own error entries: none
-// of it survives on any sink, the Referer's included.
-func TestNginxLogsOmitQueryStrings(t *testing.T) {
+// Drives a real nginx with the logging warpctl NginxConfig generates. A request
+// with a query string whose upstream fails, and one nginx itself refuses for
+// its body's size, leave no query and no Referer on any sink, and their error
+// entries still say which route failed, and how.
+func TestNginxRefusedRequestsLogNoQueryString(t *testing.T) {
 	if _, err := exec.LookPath("nginx"); err != nil {
 		t.Skip("nginx not found in PATH")
 	}
@@ -795,11 +876,11 @@ http {
 	stderr := &bytes.Buffer{}
 	defaultErrorLogPath := filepath.Join(dir, "default-error.log")
 	cmd := exec.Command("nginx", "-g", "daemon off;", "-c", confPath, "-p", dir, "-e", defaultErrorLogPath)
-	// wired as newNginxCmd wires it, onto buffers
-	accessScrubber := newNginxAccessLogScrubber(stdout, testingLogIds(), DefaultNginxLogScrubberSettings())
-	errorScrubber := newNginxErrorLogScrubber(stderr, testingLogIds(), DefaultNginxLogScrubberSettings())
-	cmd.Stdout = accessScrubber
-	cmd.Stderr = errorScrubber
+	// wired exactly as Nginx() wires it
+	stdoutScrubber := newTestingAccessLogScrubber(stdout)
+	cmd.Stdout = stdoutScrubber
+	scrubber := newTestingErrorLogScrubber(stderr)
+	cmd.Stderr = scrubber
 
 	err = cmd.Start()
 	assert.Equal(t, err, nil)
@@ -832,7 +913,10 @@ http {
 	http.DefaultClient.CloseIdleConnections()
 	cmd.Process.Signal(syscall.SIGQUIT)
 	cmd.Wait()
-	assert.Equal(t, nginxLogScrubbers{accessScrubber, errorScrubber}.Flush(), nil)
+	err = scrubber.Flush()
+	assert.Equal(t, err, nil)
+	err = stdoutScrubber.Flush()
+	assert.Equal(t, err, nil)
 
 	for _, sink := range []string{stdout.String(), stderr.String()} {
 		for _, marker := range []string{"unlogged-marker", "other-marker", "referrer-marker", "page.example.com"} {
@@ -841,15 +925,28 @@ http {
 			}
 		}
 	}
+	for _, entry := range []string{
+		`lb.example.com "GET /ok HTTP/1.1" 200 `,
+		`lb.example.com "GET /dead HTTP/1.1" 502 `,
+		`lb.example.com "POST /dead HTTP/1.1" 413 `,
+	} {
+		if !strings.Contains(stdout.String(), entry) {
+			t.Errorf("the access log lacks %q:\n%s", entry, stdout.String())
+		}
+	}
+	for _, entry := range []string{
+		`request: "GET /dead?[query] HTTP/1.1", upstream: "http://[scrubbed]:`,
+		`client intended to send too large body`,
+		`request: "POST /dead?[query] HTTP/1.1"`,
+	} {
+		if !strings.Contains(stderr.String(), entry) {
+			t.Errorf("the error log lacks %q:\n%s", entry, stderr.String())
+		}
+	}
 	// the server's own name, never the Host the client sent: the start
 	// probe's, the lb name's and the other name's requests
 	assert.Equal(t, strings.Count(stdout.String(), `lb.example.com "GET /ok HTTP/1.1" 200 `), 3)
 	assert.Equal(t, strings.Contains(stdout.String(), "other.example.com"), false)
-
-	// the error entries still say which route failed, and how
-	assert.Equal(t, strings.Contains(stderr.String(), `request: "GET /dead?[query] HTTP/1.1", upstream: "http://[scrubbed]:`), true)
-	assert.Equal(t, strings.Contains(stderr.String(), `client intended to send too large body`), true)
-	assert.Equal(t, strings.Contains(stderr.String(), `request: "POST /dead?[query] HTTP/1.1"`), true)
 }
 
 func freePort(t *testing.T) int {
@@ -1240,7 +1337,7 @@ func TestNginxProcessStartsReloadsAndDrains(t *testing.T) {
 	settings := DefaultNginxSettings()
 	settings.WorkerCheckInterval = 10 * time.Millisecond
 	settings.DrainTimeout = 10 * time.Second
-	process := newNginxProcess("nginx", []string{"-p", dir + string(os.PathSeparator), "-g", "daemon off;", "-c", confPath}, testingLogIds(), settings)
+	process := newNginxProcess("nginx", []string{"-p", dir + string(os.PathSeparator), "-g", "daemon off;", "-c", confPath}, newTestingLogIdScrubber, settings)
 
 	// nginx -t needs no master
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1390,7 +1487,7 @@ func TestNginxRunConfigPathIsTheConvertedConfig(t *testing.T) {
 	if err != nil || !strings.Contains(string(converted), "listen 192.0.2.10:7080;") {
 		t.Errorf("converted %q %v", converted, err)
 	}
-	process := NewNginxProcess(path, testingLogIds(), DefaultNginxSettings())
+	process := NewNginxProcess(path, newTestingLogIdScrubber, DefaultNginxSettings())
 	if !slices.Equal(process.args, []string{"-g", "daemon off;", "-c", convertedConfigPath}) {
 		t.Errorf("nginx runs %v", process.args)
 	}

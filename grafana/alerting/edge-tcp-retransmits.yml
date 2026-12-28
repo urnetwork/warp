@@ -1,0 +1,84 @@
+# tcp retransmits on the service edges, file provisioned into grafana unified
+# alerting (written to <runDir>/provisioning/alerting by main.go at container
+# start).
+#
+# from 2026-12-22 about 22:45Z packets were lost inside the carrier's network,
+# beyond our routers. the service edges' tcp retransmits rose from about 4,500
+# to 14,000 a second, first bytes in the farthest countries measured took
+# about 60% longer, and the egress url probe failed some exits of networks
+# that are normally clean. nothing alerted; the loss was found by hand after a
+# report of slow connections.
+#
+# the rule reads the kernel's own counter, node_netstat_Tcp_RetransSegs, which
+# every host's Fluent Bit remote-writes with env/host/job=node. the hosts are
+# the service edges, the ones that talk to clients and providers. the database
+# and redis hosts (edge-2, edge-5, edge-6) are left out, and so are crisp and
+# fireside, which are retiring as proxy hosts. a new service edge needs an
+# edit of the host pattern, here and in edge_tcp_retransmits_alerts_test.go.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: edge-tcp-retransmits
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # the service edges' retransmits together over 5 minutes, against the
+      # median of the same hour on each of the last 7 days. the level follows
+      # the day, from about 3,000 a second at 01:00Z to 12,000 at 14:00Z, so
+      # a fixed threshold would miss a doubling at night. the median keeps up
+      # to three bad days out of the usual level.
+      # replayed on 2026-12-16 03:00Z to 12-23 03:00Z in 5-minute steps, the
+      # rule fires once, at 12-22 22:54Z, and stays on, at up to 4.6 times the
+      # usual level. nothing else in those 7 days stayed above twice for 10
+      # minutes, the connect roll of 12-21 included.
+      - uid: edge-tcp-retransmits-high
+        title: EdgeTcpRetransmitsHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (rate(node_netstat_Tcp_RetransSegs{job="node",host=~"by-us-fmt-5-edge-[013478]"}[5m]))
+                / quantile by (env) (0.5,
+                label_replace(sum by (env) (rate(node_netstat_Tcp_RetransSegs{job="node",host=~"by-us-fmt-5-edge-[013478]"}[1h] offset 1d)), "day", "1", "", "")
+                or label_replace(sum by (env) (rate(node_netstat_Tcp_RetransSegs{job="node",host=~"by-us-fmt-5-edge-[013478]"}[1h] offset 2d)), "day", "2", "", "")
+                or label_replace(sum by (env) (rate(node_netstat_Tcp_RetransSegs{job="node",host=~"by-us-fmt-5-edge-[013478]"}[1h] offset 3d)), "day", "3", "", "")
+                or label_replace(sum by (env) (rate(node_netstat_Tcp_RetransSegs{job="node",host=~"by-us-fmt-5-edge-[013478]"}[1h] offset 4d)), "day", "4", "", "")
+                or label_replace(sum by (env) (rate(node_netstat_Tcp_RetransSegs{job="node",host=~"by-us-fmt-5-edge-[013478]"}[1h] offset 5d)), "day", "5", "", "")
+                or label_replace(sum by (env) (rate(node_netstat_Tcp_RetransSegs{job="node",host=~"by-us-fmt-5-edge-[013478]"}[1h] offset 6d)), "day", "6", "", "")
+                or label_replace(sum by (env) (rate(node_netstat_Tcp_RetransSegs{job="node",host=~"by-us-fmt-5-edge-[013478]"}[1h] offset 7d)), "day", "7", "", ""))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: edge-tcp-retransmits, severity: page}
+        annotations:
+          summary: "The service edges in {{ $labels.env }} have resent more than twice their usual number of TCP segments for 10 minutes ({{ $values.A }} times the median of the same hour over the last 7 days): packets are being lost on the way to clients or providers."
+          description: "Check the carrier path first, before any service: from an edge outward, send sized pings (small and 1,400 bytes) and run mtr to a few far addresses in different regions, and note the hop where the loss begins. Then compare the edges (rate of node_netstat_Tcp_RetransSegs by host): all alike points at the carrier or a shared router, one alone at that edge's own uplink (EdgeLbReceiveCollapsed). Do not roll back services for this alert: a rollback cannot fix a lossy path, and it makes every client reconnect over it. While the loss lasts the egress url probe also fails some good exits, so read CountryExitsCollapsed with that in mind."
+        isPaused: false

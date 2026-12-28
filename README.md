@@ -167,13 +167,11 @@ versions:
             # service_rate_limit:
             #     requests_per_minute: 3000
             #     burst: 1000
-            # (default false) says the lb's access log must write a request to
-            # this service as its method, path and protocol, never its query
-            # string. The lb's access log now writes every request on every
-            # host that way, with no User-Agent, and nginx's error entries drop
-            # every query string, whatever the host, so this changes nothing
-            # in the generated config; a service whose urls may carry what no
-            # log may hold still sets it.
+            # (default false) says that no log may hold this service's query
+            # strings, as its urls may carry what none may. The lb's access log
+            # writes every request, on every host, as its method, path and
+            # protocol, never its query string, and nginx's error entries drop
+            # every query, so the key changes nothing in the lb's config today.
             # log_uri: true
             # path prefixes of this service the lb serves only to the sources
             # listed, answering every other source 403 before the service sees
@@ -268,6 +266,36 @@ versions:
 Instead of creating new service versions to deploy new configurations, new config is injected into existing versions using the config-updater. This is like changing the command line args but for all the config files.
 
 A new config version restarts every running service that mounts config, so it takes effect at once. A release does not want that, because its rollout redeploys every block anyway: it builds the config-updater with `warpctl build <env> warp/config-updater/Makefile --config_restart=no`, which writes `config-updater.yml` (`restart: false`) into the config version. A running block then keeps its current config until its own next deploy, whatever its service version, and that deploy brings the new config with it. This includes blocks the rollout skips, such as a hand-deployed build that stamps newer than the release: they take the config at their next deploy rather than restarting for it. The one exception is a block already on exactly the config's version (the release's deploy landed before the config reached its host), which restarts once for it. Config built without the flag, e.g. pushed by hand, restarts services as before.
+
+Each host keeps every config version it was given as a whole directory. A file that did not change since the newest version on the host is a hard link to that version's file, and only the other files are copied. So never edit a file of a published version on a host: that would change it in the other versions that link to it, and editors such as `vim` and `nano` do write into the linked file. Deleting a whole version is safe. `config/all/models/`, whose files are several GB, is in a layer of its own in the config-updater image, so a host pulls and stores it again only when the models change. The `community` env gets no models.
+
+
+### Changing one switch on running services
+
+A running block never sees a config version newer than the one it started with, so an edit of `config/<env>/sidecar.yml` closes nothing by itself. One switch is changed like this:
+
+1. Change it in `config/<env>/sidecar.yml`, and build and deploy the config so that nothing restarts: `warpctl build <env> warp/config-updater/Makefile --config_restart=no`, then `warpctl deploy <env> config-updater <version> --percent=100 --timeout 0`. Never leave out `--config_restart=no`: without it every block on every host restarts at once.
+2. On each host, wait until `$WARP_HOME/config/<version>` is there (`Config version ... is complete.` in the log of `warp-<env>-config-updater-main`).
+3. On that host, restart only the blocks that read the switch: `sudo systemctl restart warp-<env>-<service>-<block>`. The new container starts on the newest config version, and the old one drains. Go host by host when opening. When closing in an emergency don't wait for a slow host: do steps 2 and 3 on each host by itself.
+
+A config version can't be taken back: the newest one on the host always counts, also for a container that restarts on an older release. To go back, build a new config version with the old content.
+
+### Live switches
+
+For the switches that open and close the sidecar's services there is a quicker way than the one above, once every host's `warpctl` and every service has it:
+
+```
+warpctl switches close <env> <switch>... --why=<why>
+warpctl switches open <env> <switch>... --why=<why> [--percent=<percent>]
+warpctl switches status <env>
+```
+
+- `close` and `open` show what they change, ask for the env's name and write the switches to the `deployment-blocks` table, under the key `<env>-live-switches`. Whoever may write that table may already choose the version of every service.
+- On each host the run workers read that key every 10 s between them and keep it as `$WARP_HOME/switches/switches.yml`, which every block that mounts config sees read-only at `/srv/warp/switches`. The server lays it over its config version's `sidecar.yml` every 20 s. So a switch is everywhere within a minute, nothing restarts, and no host waits for another.
+- **A switch that was sent stands until it is sent again**, over every later config version, restart and release. Write the same state into the config repo afterwards; `status` names each switch that differs from it, and each block that does not go by the last send.
+- `switches/switches.go` lists the switches and what closing each one means. Any other name is refused. Checks, steps that can't be taken back, and what a service reads only at its start are not among them. `format2.deletes` and `downgrade_grace` stop deletions: opening one goes back to what `sidecar.yml` says and never turns a deletion on by itself.
+- When the table can't be read, or the file is broken, each host and each block keeps the last good one. A block that starts and finds only a broken file opens none of these switches. A host that has never had the file, because it started for the first time while the table couldn't be read, goes by its config version until the table answers.
+- The first send of an env needs `--first`. Without it the command refuses to write to a table that holds nothing, since the table may have lost what was sent.
 
 
 ## What is vault?
@@ -664,6 +692,25 @@ robin sets name no members. A note in each zone counts the changes it held
 back. It publishes a new edge while the zone's other pending changes wait for
 review.
 
+Before a `sync` changes anything, even a health check, it plans every domain.
+When the plan writes an lb address that its zone holds in no A or AAAA record
+yet (a new edge or interface), a preflight first checks every lb host (each
+host with an `lb.interfaces` entry) and refuses the sync unless each one holds
+a `/srv/warp/<env>/vault/services.yml` whose head version lists the address
+among its lb interfaces. The hosts' services read their own copy, not the
+controller's: the taskworker's dns watch takes its lb addresses as the answers
+it expects, and connect places clients on the edges it lists. So deliver the
+vault's `services.yml` to every edge first, then sync. The preflight reads only
+each host's checksum, owner and mode, with an ansible `stat` through
+`<WARP_HOME>/xops/<env>/ansible/inventory.yml`, never the file. It matches the
+checksum to the controller's `services.yml` or to a revision of the vault's
+history (`git cat-file --filters`), whose lb interfaces it reads locally. A
+host it cannot read, one with no file, and one whose file is no vault revision
+refuse too. The refusal names the hosts and prints the single-file delivery
+command for them (`--check` first). A run that publishes no new address, such
+as a weight change or a removal, reads no host. `plan` prints the same
+verdict without failing.
+
 `plan` prints every derived name and the changes each registrar would make;
 `sync` applies them. The primary domain `P` (`domain`) carries the whole
 pattern: `<env>-lb.P`, the interfaces that run an LB front (not the
@@ -698,18 +745,18 @@ services the `dns` block lists in `other_domain_services` (the web service).
 On cloudflare an alias is a CNAME, a single family alias carries the
 addresses since a CNAME cannot, and the sync never flips whether a name is
 proxied: an existing proxied name stays proxied (with the automatic ttl), a
-new name starts unproxied. The exception is the names that are never proxied
-(`cloudflareNeverProxiedNames` in `warpctl/dns_cloudflare.go`:
-`sidecar.ur.io`), which are served only from the LB fronts: their records
-are always unproxied, an alias of one carries its target's addresses rather
+new name starts unproxied. A name the `dns` block lists in `unproxied` must
+never be proxied, since a proxy terminates its TLS: while cloudflare proxies
+one, `plan` and `sync` refuse that domain before any change, whether or not
+the version derives the name, so a person turns the proxy off (QD-012's key
+origin). The names in `cloudflareNeverProxiedNames`
+(`warpctl/dns_cloudflare.go`: `sidecar.ur.io`), which are served only from
+the LB fronts, need no listing, and the sync corrects them itself: their
+records are always unproxied, an alias of one carries its target's addresses rather
 than a CNAME, whose answer would be the target's, proxied or not, and a
 proxied record found at one is set unproxied, with a note, even when the
-derivation does not produce the name or lists it as `unmanaged`. A name the
-`dns` block lists in `unproxied` must never be proxied either, since a proxy
-terminates its TLS: while cloudflare proxies one, `plan` and `sync` refuse
-that domain before any change, whether or not the version derives the name,
-so a person turns the proxy off (QD-012's key origin). The `dns` block also
-sets the record `ttl` (60)
+derivation does not produce the name or lists it as `unmanaged`. One that is
+also listed in `unproxied` is refused like any other. The `dns` block also sets the record `ttl` (60)
 and lists `unmanaged` names the sync never touches even though they are
 derived, such as an apex that fronts a CDN. Its `records` declare names the
 version cannot derive (§19.5's W11): each a `name` under a registrar domain,

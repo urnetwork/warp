@@ -85,6 +85,13 @@ import (
 //go:embed alerting/*.yml
 var alertingFs embed.FS
 
+// recording rules for the mimir ruler, written to its local rule store at
+// start (see writeMimirRecordingRules). They pre-aggregate the heavy panels of
+// the server repo's default dashboards.
+//
+//go:embed recording/*.yml
+var recordingFs embed.FS
+
 // this value is set via the linker, e.g.
 // -ldflags "-X main.Version=$WARP_VERSION-$WARP_VERSION_CODE"
 var Version string
@@ -645,12 +652,7 @@ func main() {
 	childWaitGroup.Add(1)
 	go func() {
 		defer childWaitGroup.Done()
-		mimirSettings := warp.DefaultChildSettings()
-		// flush blocks to minio on stop
-		mimirSettings.StopTimeout = 120 * time.Second
-		mimirSettings.HealthCheck = childHealthCheck(requireChildReadyCheck(readyChecks, "mimir"))
-		mimirSettings.HealthCheckInterval = childHealthCheckInterval
-		mimirSettings.UnhealthyTimeout = childUnhealthyTimeout
+		mimirSettings := mimirChildSettings(readyChecks)
 		warp.Child(childEvent, "mimir", mimirSettings, "/usr/local/sbin/mimir", fmt.Sprintf("-config.file=%s", mimirConfigPath))
 	}()
 
@@ -660,7 +662,7 @@ func main() {
 		warp.Child(
 			childEvent,
 			"grafana",
-			warp.DefaultChildSettings(),
+			grafanaChildSettings(),
 			"/usr/share/grafana/bin/grafana",
 			"server",
 			fmt.Sprintf("--config=%s", grafanaIniPath),
@@ -1329,14 +1331,31 @@ func mimirQuerierConfig() map[string]any {
 func mimirBucketStoreConfig() map[string]any {
 	return map[string]any{
 		"sync_dir": "/var/lib/mimir/tsdb-sync",
-		// Every replica runs both a querier and a store-gateway. With Mimir's
-		// 15-minute default plus independent jitter, a querier that had loaded a
-		// new bucket index sent that version to store-gateways still carrying the
-		// previous generation. Each affected query then emitted the same warning
-		// (an observed 882-second gap) and prolonged incomplete block discovery.
-		// There is one tenant and one small index, so refresh it every minute to
-		// bound convergence without hiding a warning that remains actionable.
-		"sync_interval": "1m",
+		// Every replica runs both a querier and a store-gateway, and both
+		// refresh the bucket index at this interval. With Mimir's 15-minute
+		// default plus independent jitter, a querier that had loaded a new
+		// bucket index sent that version to store-gateways still carrying the
+		// previous generation. Each affected query then emitted the same
+		// warning (an observed 882-second gap) and prolonged incomplete block
+		// discovery.
+		//
+		// It also sets how long a new block may go unserved. The querier
+		// fails a query that touches a block uploaded more than 3 ×
+		// sync_interval ago unless a store-gateway serves it (Mimir 3.1.1
+		// blocks_consistency_checker.go), and a store-gateway serves a block
+		// only after the compactor's next cleanup lists it in the bucket index
+		// (mimirCompactorConfig) and its own next sync reads that index. At 1m,
+		// that grace (3 minutes) was shorter than the 5-minute cleanup, so the
+		// queries of a querier that reloaded the index before the
+		// store-gateways synced it failed with
+		// err-mimir-store-consistency-check-failed. Ingesters ship a block
+		// every two hours, and on 2026-12-17 at 05:04:50Z, 29 alert rules went
+		// to Error on the blocks shipped at 05:00 (172 rule errors from 12-14
+		// to 12-17). At 2m with the 2-minute cleanup, a store-gateway serves a
+		// new block within 2.2 + 2.4 minutes of its upload, inside the
+		// 6-minute grace, and both copies of the index still converge within
+		// a few minutes (TestMimirStoreGatewaysServeANewBlockBeforeQueriersRequireIt).
+		"sync_interval": "2m",
 		// Load every block that a querier can ask for. Mimir's 10h default skips
 		// young, uncompacted blocks because its 12h query_store_after default
 		// never reads them. With the store queried for every range
@@ -1368,7 +1387,14 @@ func mimirTSDBConfig() map[string]any {
 // the new compactor's first update can run before the old ingesters finish
 // their shutdown flush. With Mimir's 15m default, the flushed blocks then
 // stayed unreadable for up to 16.5 minutes after the deploy (10% jitter). One
-// tenant with about 150 index entries keeps a 5-minute update cheap.
+// tenant with about 150 index entries keeps a 2-minute update cheap: two
+// listings, the new blocks' meta.json and one small index write.
+//
+// The update must also list a new block well inside the querier's
+// consistency grace (3 × the bucket store's sync_interval, see
+// mimirBucketStoreConfig). At 5m it could list the block only after the
+// 3-minute grace had passed, and queries failed until the store-gateways
+// synced it.
 //
 // It also bounds the compactor's transfers to object storage, which Mimir
 // cannot rate-limit. With Mimir's defaults a job downloads up to 8 source
@@ -1384,7 +1410,7 @@ func mimirTSDBConfig() map[string]any {
 func mimirCompactorConfig(lanIp string, grpcPort int) map[string]any {
 	return map[string]any{
 		"data_dir":         "/var/lib/mimir/compactor",
-		"cleanup_interval": "5m",
+		"cleanup_interval": "2m",
 		// one source block at a time
 		"block_sync_concurrency": 1,
 		"sharding_ring": map[string]any{
@@ -1392,6 +1418,76 @@ func mimirCompactorConfig(lanIp string, grpcPort int) map[string]any {
 			"instance_port": grpcPort,
 		},
 	}
+}
+
+// The ruler reads its rule groups from the local rule store, the recording
+// rules this image carries (writeMimirRecordingRules), instead of from the
+// bucket: they change only with a deploy, as the alert rules do, and nothing
+// writes rules through the ruler API. In the store each directory is a tenant
+// and each file a namespace; without multitenancy the tenant is Mimir's
+// no-auth tenant.
+const mimirRulesDir = runDir + "/mimir-rules"
+const mimirNoAuthTenant = "anonymous"
+
+func mimirRulerStorageConfig() map[string]any {
+	return map[string]any{
+		"backend": "local",
+		"local": map[string]any{
+			"directory": mimirRulesDir,
+		},
+	}
+}
+
+// mimirRulerConfig evaluates every rule group each minute, on one ruler: the
+// ring gives each group to one replica.
+//
+// The ruler stages rule files on local disk at rule_path, which defaults to
+// the RELATIVE ./data-ruler/ -- the working directory is "/" (the image sets
+// no WORKDIR), so the default is unwritable to the unprivileged runtime uid and
+// mimir's startup sanity-check fails the whole process: "ruler: failed to
+// access directory ./data-ruler/: open .check: permission denied". That took
+// every mimir down on 2026-08-11. It was latent for as long as the container
+// still ran as root and only surfaced when the bundle moved to USER 65532. Pin
+// it under /var/lib/mimir like every other directory here -- the image chowns
+// that tree to the runtime uid.
+//
+// The ring advertises the external ring grpc port like the other rings. The
+// default is the internal grpc_listen_port on the detected address, where
+// nothing listens (the child binds loopback), so a ruler could not reach the
+// others and every rules API read failed: "unable to retrieve rules from
+// ruler ...: connection refused".
+func mimirRulerConfig(lanIp string, grpcPort int) map[string]any {
+	return map[string]any{
+		"rule_path":           "/var/lib/mimir/ruler",
+		"evaluation_interval": "1m",
+		"ring": map[string]any{
+			"instance_addr": lanIp,
+			"instance_port": grpcPort,
+		},
+	}
+}
+
+// writeMimirRecordingRules stages the embedded recording rules in the ruler's
+// local rule store under rulesDir, one namespace per file.
+func writeMimirRecordingRules(rulesDir string) error {
+	tenantDir := filepath.Join(rulesDir, mimirNoAuthTenant)
+	if err := os.MkdirAll(tenantDir, 0755); err != nil {
+		return err
+	}
+	entries, err := recordingFs.ReadDir("recording")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		rulesYaml, err := recordingFs.ReadFile(fmt.Sprintf("recording/%s", entry.Name()))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(tenantDir, entry.Name()), rulesYaml, 0644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func mimirLimitsConfig(settings *MimirConfig) map[string]any {
@@ -1535,22 +1631,8 @@ func mimirConfig(host string, lanIp string, mimirHttpPort int, grpcListenPort in
 			"tsdb":           mimirTSDBConfig(),
 			"bucket_store":   mimirBucketStoreConfig(),
 		},
-		"ruler_storage": map[string]any{
-			"storage_prefix": "ruler",
-		},
-		// The ruler stages rule files on local disk at rule_path, which
-		// defaults to the RELATIVE ./data-ruler/ -- the working directory is
-		// "/" (the image sets no WORKDIR), so the default is unwritable to the
-		// unprivileged runtime uid and mimir's startup sanity-check fails the
-		// whole process: "ruler: failed to access directory ./data-ruler/:
-		// open .check: permission denied". That took every mimir down on
-		// 2026-08-11. It was latent for as long as the container still ran as
-		// root and only surfaced when the bundle moved to USER 65532. Pin it
-		// under /var/lib/mimir like every other directory here -- the image
-		// chowns that tree to the runtime uid.
-		"ruler": map[string]any{
-			"rule_path": "/var/lib/mimir/ruler",
-		},
+		"ruler_storage": mimirRulerStorageConfig(),
+		"ruler":         mimirRulerConfig(lanIp, grpcPort),
 		"activity_tracker": map[string]any{
 			"filepath": "/var/lib/mimir/metrics-activity.log",
 		},
@@ -1591,6 +1673,9 @@ func renderMimirConfig(host string, lanIp string, mimirHttpPort int, hostSetting
 	writeFile(mimirConfigPath, string(mimirConfigYaml), 0600)
 
 	if err := os.MkdirAll("/var/lib/mimir", 0755); err != nil {
+		panic(err)
+	}
+	if err := writeMimirRecordingRules(mimirRulesDir); err != nil {
 		panic(err)
 	}
 
@@ -2352,6 +2437,23 @@ func childHealthCheck(check childReadyCheck) func(ctx context.Context) error {
 }
 
 // lokiChildSettings supervises loki on exit and on lokiHealthCheck.
+// Each child of the bundle starts from warp.DefaultChildSettings, so each
+// starts with GOMAXPROCS bounded by warp.DefaultChildMaxProcs when the block
+// has no core limit (and with the block's limit when it has one).
+func mimirChildSettings(readyChecks []childReadyCheck) *warp.ChildSettings {
+	mimirSettings := warp.DefaultChildSettings()
+	// flush blocks to minio on stop
+	mimirSettings.StopTimeout = 120 * time.Second
+	mimirSettings.HealthCheck = childHealthCheck(requireChildReadyCheck(readyChecks, "mimir"))
+	mimirSettings.HealthCheckInterval = childHealthCheckInterval
+	mimirSettings.UnhealthyTimeout = childUnhealthyTimeout
+	return mimirSettings
+}
+
+func grafanaChildSettings() *warp.ChildSettings {
+	return warp.DefaultChildSettings()
+}
+
 func lokiChildSettings(readyChecks []childReadyCheck, lokiHttpPort int) *warp.ChildSettings {
 	lokiSettings := warp.DefaultChildSettings()
 	// flush chunks to minio on stop

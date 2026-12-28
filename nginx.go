@@ -128,7 +128,7 @@ func NginxRunConfigPath(configPath string, convertedConfigPath string) (string, 
 // since nothing could keep identifiers out of its logs.
 func Nginx(configPath string, convertedConfigPath string, newLogIdScrubber NewLogIdScrubberFunction, settings *NginxSettings) (error, int) {
 	if newLogIdScrubber == nil {
-		return errors.New("nginx logs need an identifier scrubber"), -1
+		return errNoLogIdScrubber, -1
 	}
 
 	path, err := NginxRunConfigPath(configPath, convertedConfigPath)
@@ -140,7 +140,7 @@ func Nginx(configPath string, convertedConfigPath string, newLogIdScrubber NewLo
 	eventClose := event.SetOnSignals(syscall.SIGQUIT, syscall.SIGTERM)
 	defer eventClose()
 
-	process := NewNginxProcess(path, LoadNginxLogIdScrubber(newLogIdScrubber, settings), settings)
+	process := NewNginxProcess(path, newLogIdScrubber, settings)
 	if err := process.Start(event.Ctx); err != nil {
 		return err, -1
 	}
@@ -153,17 +153,7 @@ func nginxArgs(path string) []string {
 	return []string{"-g", "daemon off;", "-c", path}
 }
 
-// The identifier scrubber of nginx's logs: what newLogIdScrubber makes of
-// the vault's log id key, found as the services find it and read once, as
-// nginx starts (loadLogIdScrubber). Without a usable key every identifier
-// becomes its kind's marker.
-func LoadNginxLogIdScrubber(newLogIdScrubber NewLogIdScrubberFunction, settings *NginxSettings) LogIdScrubber {
-	return loadLogIdScrubber(
-		vaultHomes(VaultHomeRoot(), os.Getenv("WARP_ENV")),
-		newLogIdScrubber,
-		settings.LogIdKey,
-	)
-}
+var errNoLogIdScrubber = errors.New("nginx logs need an identifier scrubber")
 
 // nginx with both of its streams passing through scrubbers
 // (nginx_log_scrub.go): the access log on stdout and the error log on stderr,
@@ -180,17 +170,6 @@ func newNginxCmdWithArgs(binary string, args []string, ids LogIdScrubber, settin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	return cmd, nginxLogScrubbers{stdout, stderr}
-}
-
-// nginx's stdout and stderr scrubbers, flushed together
-type nginxLogScrubbers []*NginxLogScrubber
-
-func (self nginxLogScrubbers) Flush() error {
-	var errs []error
-	for _, scrubber := range self {
-		errs = append(errs, scrubber.Flush())
-	}
-	return errors.Join(errs...)
 }
 
 // The nginx master an lb process runs, as lbmap tests and reloads it
@@ -242,50 +221,55 @@ type NginxMaster struct {
 // nginx as this process runs it: started once, then waited for. Safe for
 // concurrent use; Start and Wait are each called once.
 type NginxProcess struct {
-	binary   string
-	args     []string
-	ids      LogIdScrubber
-	settings *NginxSettings
+	binary           string
+	args             []string
+	newLogIdScrubber NewLogIdScrubberFunction
+	settings         *NginxSettings
 
 	stateLock sync.Mutex
 	// set at Start: the master and its control
 	control *nginxMasterControl
 	// closed when Start has run, whether or not it started nginx
 	started chan struct{}
-	// closed once the master has exited and its stderr is flushed
+	// closed once the master has exited and its logs are flushed
 	exited   chan struct{}
 	waitErr  error
 	exitCode int
 }
 
-// nginx on path, in the foreground, as the lb runs it, its logs hashed with
-// ids (LoadNginxLogIdScrubber). Not yet started.
-func NewNginxProcess(path string, ids LogIdScrubber, settings *NginxSettings) *NginxProcess {
-	return newNginxProcess("nginx", nginxArgs(path), ids, settings)
+// nginx on path, in the foreground, as the lb runs it, its logs hashed as
+// Nginx says. Not yet started.
+func NewNginxProcess(path string, newLogIdScrubber NewLogIdScrubberFunction, settings *NginxSettings) *NginxProcess {
+	return newNginxProcess("nginx", nginxArgs(path), newLogIdScrubber, settings)
 }
 
-func newNginxProcess(binary string, args []string, ids LogIdScrubber, settings *NginxSettings) *NginxProcess {
+func newNginxProcess(binary string, args []string, newLogIdScrubber NewLogIdScrubberFunction, settings *NginxSettings) *NginxProcess {
 	return &NginxProcess{
-		binary:   binary,
-		args:     slices.Clone(args),
-		ids:      ids,
-		settings: settings,
-		started:  make(chan struct{}),
-		exited:   make(chan struct{}),
+		binary:           binary,
+		args:             slices.Clone(args),
+		newLogIdScrubber: newLogIdScrubber,
+		settings:         settings,
+		started:          make(chan struct{}),
+		exited:           make(chan struct{}),
 	}
 }
 
-// Starts the master, its stdout and stderr through the log scrubbers
-// (newNginxCmd). Once stopCtx
+// Starts the master, its logs through the scrubbers, which without the
+// identifier scrubber it refuses. Once stopCtx
 // ends the master gets SIGQUIT, a graceful drain, and is killed if it is still
 // running after the settings' DrainTimeout.
 func (self *NginxProcess) Start(stopCtx context.Context) error {
 	defer close(self.started)
-	if self.ids == nil {
+	if self.newLogIdScrubber == nil {
 		close(self.exited)
-		return errors.New("nginx logs need an identifier scrubber")
+		return errNoLogIdScrubber
 	}
-	cmd, logScrubbers := newNginxCmdWithArgs(self.binary, self.args, self.ids, self.settings.LogScrubber)
+	ids := loadLogIdScrubber(
+		vaultHomes(VaultHomeRoot(), os.Getenv("WARP_ENV")),
+		self.newLogIdScrubber,
+		self.settings.LogIdKey,
+	)
+	cmd, logScrubbers := newNginxCmdWithArgs(self.binary, self.args, ids, self.settings.LogScrubber)
 	if err := cmd.Start(); err != nil {
 		close(self.exited)
 		return err
@@ -298,9 +282,8 @@ func (self *NginxProcess) Start(stopCtx context.Context) error {
 	}()
 	go func() {
 		err := cmd.Wait()
-		// Wait joins the goroutines feeding the scrubbers, so a trailing entry
-		// with no final newline is complete and can be flushed here without a
-		// race
+		// Wait joins the goroutines feeding the scrubbers, so a trailing entry with
+		// no final newline is complete and can be flushed here without a race
 		if flushErr := logScrubbers.Flush(); flushErr != nil {
 			Err.Printf("Could not flush nginx logs: %s", flushErr)
 		}
@@ -593,6 +576,17 @@ func runNginxTest(ctx context.Context, binary string, args []string) error {
 		return fmt.Errorf("nginx -t: %w: %s", err, strings.TrimSpace(string(ScrubAddrs(output))))
 	}
 	return nil
+}
+
+// nginx's stdout and stderr scrubbers, flushed together
+type nginxLogScrubbers []*NginxLogScrubber
+
+func (self nginxLogScrubbers) Flush() error {
+	var errs []error
+	for _, scrubber := range self {
+		errs = append(errs, scrubber.Flush())
+	}
+	return errors.Join(errs...)
 }
 
 type HostNetwork struct {

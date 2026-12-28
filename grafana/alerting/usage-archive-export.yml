@@ -10,6 +10,12 @@
 # succeeded only when systemd ended it with SERVICE_RESULT success and exit
 # status 0.
 #
+# Since server c5f4bbe99 (2026-12-21) the export copies a week in parts and
+# resumes it: a part is kept once it reads back from storage and matches
+# PostgreSQL, and the next run starts after the last kept part. A run that
+# reaches --max-duration having kept a part exits 0, so a week that takes
+# several nights neither warns nor pages; one that kept none fails as before.
+#
 # The export last succeeded on 2026-11-29 at 17:31 UTC; its runs of 11-30,
 # 12-01 and 12-02 failed or were stopped, its timer was left stopped, and
 # nothing said so until a disk check on 12-12. Meanwhile every batch of the
@@ -77,7 +83,10 @@ groups:
       # The last run ended after the last success, so it failed (systemd's
       # result or its exit status), and no run is in progress. The next
       # timer run, or one started by hand, clears it once it starts; it warns
-      # again if that run fails too.
+      # again if that run fails too. A failed run keeps the parts it verified
+      # (the next run resumes after them) unless it set the week's export
+      # aside as unreadable, which removes its parts and starts the week again
+      # from its first batch; the journal names the reason.
       - uid: usage-archive-export-failed
         title: UsageArchiveExportFailed
         condition: B
@@ -116,5 +125,5 @@ groups:
         for: 10m
         labels: {service: usage-archive-export, severity: warn, archive: usage}
         annotations:
-          summary: 'The last usage archive export run on by-us-fmt-5-edge-6 failed or was stopped ({{ $values.A }} s ago) and none is in progress. A week it stopped inside left no file and waits for the next run. Read `journalctl -u usage-archive-export.service` on edge-6; UsageArchiveExportStale pages if no run succeeds within 30 hours of the last success.'
+          summary: 'The last usage archive export run on by-us-fmt-5-edge-6 failed or was stopped ({{ $values.A }} s ago) and none is in progress. The parts of a week it verified are kept and the next run resumes after them, unless the run set the export of that week aside as unreadable and started the week again (the journal says which). A run that stops at its deadline having kept a part exits 0 and does not warn. Read `journalctl -u usage-archive-export.service` on edge-6; UsageArchiveExportStale pages if no run succeeds within 30 hours of the last success.'
         isPaused: false

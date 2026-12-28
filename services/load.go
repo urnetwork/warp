@@ -165,6 +165,10 @@ func ParseServicesConfig(data []byte, servicesConfigPath string, env string) (*S
 		return nil, fmt.Errorf("services config %s: %w", servicesConfigPath, err)
 	}
 
+	if err := validateLbStatusTokens(&servicesConfig); err != nil {
+		return nil, fmt.Errorf("services config %s: %w", servicesConfigPath, err)
+	}
+
 	requestBodySettings := DefaultRequestBodySettings()
 	lbAltVersions := lbAltDeclaringVersions(&servicesConfig)
 	for versionIndex, version := range servicesConfig.Versions {
@@ -1208,7 +1212,7 @@ func LoadGrafanaConfig(env string) (*GrafanaConfig, error) {
 
 // Checks §13.4's split block (W1). Its roots are exact DNS names, none under
 // another, so one wildcard each covers them. Its service declares tcp stream
-// port 443 and runs on every lb host, since every interface renders the
+// port 443 and runs on every host with an lb front, since each front renders the
 // split's upstream to it and a variable proxy_pass to an upstream that is not
 // there fails per connection while `nginx -t` passes. TCP 443 stays among the
 // lb's http ports, whose servers the split moves to the socket, and no stream
@@ -1246,6 +1250,13 @@ func validateTlsSplit(version *ServicesConfigVersion) error {
 	lbHosts := maps.Keys(version.Lb.Interfaces)
 	sort.Strings(lbHosts)
 	for _, host := range lbHosts {
+		// a host whose interfaces are all transparent runs no lb, so no split
+		// there needs the service (the proxy's hosts, the search signer's)
+		if !slices.ContainsFunc(maps.Values(version.Lb.Interfaces[host]), func(lbBlock *LbBlock) bool {
+			return lbBlock == nil || !lbBlock.Transparent
+		}) {
+			continue
+		}
 		if !slices.Contains(serviceHosts, host) {
 			return fmt.Errorf("tls_split service %q does not run on lb host %s, whose split would send to nothing", service, host)
 		}
@@ -1660,4 +1671,35 @@ func hasDuplicate(values []string) bool {
 		seen[value] = true
 	}
 	return false
+}
+
+// The bounds of an lb status token. The lower one keeps a token that is only
+// compared as a hash far from guessable; both fit a header line and an nginx
+// map key.
+const (
+	minLbStatusTokenBytes = 32
+	maxLbStatusTokenBytes = 96
+)
+
+// Checks the operator status tokens: each of letters, digits, '-' and '_',
+// which any header and nginx map key holds as written, within the bounds, and
+// listed once, compared without case, as nginx's map compares. A refusal
+// names the entry and never the token.
+func validateLbStatusTokens(servicesConfig *ServicesConfig) error {
+	tokenIndexes := map[string]int{}
+	for i, token := range servicesConfig.LbStatusTokens {
+		if len(token) < minLbStatusTokenBytes || maxLbStatusTokenBytes < len(token) {
+			return fmt.Errorf("lb_status_tokens[%d] must be %d to %d characters", i, minLbStatusTokenBytes, maxLbStatusTokenBytes)
+		}
+		for _, r := range token {
+			if !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '-' || r == '_') {
+				return fmt.Errorf("lb_status_tokens[%d] may hold only letters, digits, '-' and '_'", i)
+			}
+		}
+		if firstIndex, ok := tokenIndexes[strings.ToLower(token)]; ok {
+			return fmt.Errorf("lb_status_tokens[%d] duplicates lb_status_tokens[%d]", i, firstIndex)
+		}
+		tokenIndexes[strings.ToLower(token)] = i
+	}
+	return nil
 }

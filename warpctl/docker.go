@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"regexp"
+	"slices"
 	"sort"
 	// "context"
 	"bytes"
@@ -599,13 +602,14 @@ func pollStatusUntil(
 	statusUrls []string,
 	targetVersion string,
 	timeout time.Duration,
+	fronts ...string,
 ) error {
 	if pollStatusUntilFunc != nil {
 		return pollStatusUntilFunc(env, service, sampleCount, statusUrls, targetVersion, timeout)
 	}
 	startTime := time.Now()
 	for {
-		statusVersions := sampleStatusVersions(sampleCount, statusUrls)
+		statusVersions := sampleStatusVersions(statusToken(env, statusUrls), sampleCount, statusUrls, fronts...)
 
 		serviceCount := 0
 		serviceVersions := []semver.Version{}
@@ -689,7 +693,7 @@ func pollStatus(
 	configVersionPercents = map[semver.Version]float32{}
 	errorMessageCounts = map[string]int{}
 
-	statusVersions := sampleStatusVersions(sampleCount, statusUrls)
+	statusVersions := sampleStatusVersions(statusToken(env, statusUrls), sampleCount, statusUrls, statusFrontAddresses(env, service)...)
 
 	serviceCount := 0
 	serviceVersions := []semver.Version{}
@@ -733,6 +737,9 @@ type WarpStatusResponse struct {
 	// set by a front that answers an lb status route itself in place of an
 	// nginx lb; see warpStatusFrontLbAlt
 	Front string `json:"front"`
+	// the live switches the block goes by (switches_cmd.go); nil from a program
+	// that knows none
+	Switches *string `json:"switches"`
 }
 
 // The front of connect's lb_alt status answer on an lb interface it fronts
@@ -760,7 +767,84 @@ type StatusVersions struct {
 
 const statusRequestFailed = "error status request failed"
 
-func sampleStatusVersions(sampleCount int, statusUrls []string) *StatusVersions {
+// A front only serves the services on its own host. When placement excludes
+// some DNS load-balancer members, use the configured fronts that do serve the
+// service. The URL still supplies the control-plane HTTP host and TLS name.
+func statusFrontAddresses(env string, service string) []string {
+	if service == "lb" {
+		return nil
+	}
+	return placedStatusFrontAddresses(getServicesConfig(env).Latest(), service)
+}
+
+func placedStatusFrontAddresses(version *services.ServicesConfigVersion, service string) []string {
+	serviceConfig := version.Services[service]
+	if version.Lb == nil || serviceConfig == nil {
+		return nil
+	}
+	frontHosts := map[string]bool{}
+	for _, host := range services.HostsForService(version, service) {
+		frontHosts[host] = serviceConfig.HostInterface(host) == ""
+	}
+	var addresses []string
+	excluded := false
+	for host, interfaces := range version.Lb.Interfaces {
+		var hostAddresses []string
+		for _, front := range interfaces {
+			// Match the DNS LB member set. Its IPv4 address also works for a
+			// builder that lacks an IPv6 route to a particular front.
+			if !front.Transparent && front.Ipv4 != "" {
+				hostAddresses = append(hostAddresses, front.Ipv4)
+			}
+		}
+		if len(hostAddresses) == 0 {
+			continue
+		}
+		if !frontHosts[host] {
+			excluded = true
+			continue
+		}
+		sort.Strings(hostAddresses)
+		addresses = append(addresses, hostAddresses[0])
+	}
+	if !excluded {
+		return nil
+	}
+	sort.Strings(addresses)
+	return addresses
+}
+
+// The request header of the operator status token, without which an lb front
+// that lists tokens answers its hidden `/by/` routes as unknown paths (server
+// nginx/route_http_operator.go).
+const lbStatusTokenHeader = "X-UR-Status-Token"
+
+// The operator status token the env's services config has warpctl send with the
+// samples of statusUrls, or "" for none. The token goes over https only
+// (sampleStatusVersions), so without an https url there is none to send, and
+// the services config, which holds secrets, is not opened.
+func statusToken(env string, statusUrls []string) string {
+	if !slices.ContainsFunc(statusUrls, statusUrlCarriesToken) {
+		return ""
+	}
+	return getServicesConfig(env).GetLbStatusToken()
+}
+
+// Whether a sample of statusUrl may carry the operator status token: over plain
+// http anyone on the path would read it.
+func statusUrlCarriesToken(statusUrl string) bool {
+	return strings.HasPrefix(statusUrl, "https://")
+}
+
+// The trust of the status samples' TLS connections. Nil verifies against the
+// system roots; a test sets the roots of its own front.
+var sampleStatusTlsConfig *tls.Config
+
+// Samples each status url from new connections. Each request carries token,
+// when it isn't empty, over https only: on plain http anyone on the path would
+// read it. No redirect is followed, since a status route never answers with
+// one and the header would go along to wherever it led.
+func sampleStatusVersions(token string, sampleCount int, statusUrls []string, fronts ...string) *StatusVersions {
 	resultsMutex := sync.Mutex{}
 	versions := map[semver.Version]int{}
 	configVersions := map[semver.Version]int{}
@@ -808,20 +892,32 @@ func sampleStatusVersions(sampleCount int, statusUrls []string) *StatusVersions 
 		}
 	}
 
-	sample := func(statusUrl string, complete chan string) {
+	sample := func(statusUrl string, front string, count int, complete chan struct{}) {
+		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 5 * time.Second}
+		dial := dialer.DialContext
+		if front != "" {
+			dial = func(ctx context.Context, network string, addr string) (net.Conn, error) {
+				_, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(front, port))
+			}
+		}
 		// do not use connection re-use or keep alives
 		// each request should be a new connection
 		httpClient := &http.Client{
 			Transport: &http.Transport{
-				DialContext: (&net.Dialer{
-					Timeout:   5 * time.Second,
-					KeepAlive: 5 * time.Second,
-				}).DialContext,
+				DialContext:           dial,
+				TLSClientConfig:       sampleStatusTlsConfig.Clone(),
 				TLSHandshakeTimeout:   5 * time.Second,
 				ResponseHeaderTimeout: 5 * time.Second,
 				ExpectContinueTimeout: 1 * time.Second,
 				DisableKeepAlives:     true,
 				MaxIdleConnsPerHost:   -1,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
 			},
 		}
 
@@ -831,6 +927,9 @@ func sampleStatusVersions(sampleCount int, statusUrls []string) *StatusVersions 
 				return &WarpStatusResponse{
 					Status: "error could not create request",
 				}
+			}
+			if token != "" && statusUrlCarriesToken(statusUrl) {
+				statusRequest.Header.Set(lbStatusTokenHeader, token)
 			}
 
 			var remoteAddr net.Addr
@@ -875,18 +974,31 @@ func sampleStatusVersions(sampleCount int, statusUrls []string) *StatusVersions 
 			return &warpStatusResponse
 		}
 
-		for i := 0; i < sampleCount; i += 1 {
+		for i := 0; i < count; i += 1 {
 			addResults(sampleOne())
 		}
 
-		complete <- statusUrl
+		complete <- struct{}{}
 	}
 
-	complete := make(chan string, len(statusUrls))
-	for _, statusUrl := range statusUrls {
-		go sample(statusUrl, complete)
+	if len(fronts) == 0 {
+		fronts = []string{""}
 	}
-	for range statusUrls {
+	numJobs := len(statusUrls) * len(fronts)
+	complete := make(chan struct{}, numJobs)
+	for _, statusUrl := range statusUrls {
+		for index, front := range fronts {
+			count := sampleCount / len(fronts)
+			if index < sampleCount%len(fronts) {
+				count++
+			}
+			if sampleCount > 0 {
+				count = max(1, count)
+			}
+			go sample(statusUrl, front, count, complete)
+		}
+	}
+	for range numJobs {
 		<-complete
 	}
 
@@ -941,7 +1053,7 @@ func pollLbBlockStatusUntil(env string, service string, blocks []string, targetV
 		blockStatusUrls = append(blockStatusUrls, blockStatusUrl)
 	}
 
-	if err := pollStatusUntil(env, service, 20, blockStatusUrls, targetVersion, timeout); err != nil {
+	if err := pollStatusUntil(env, service, 20, blockStatusUrls, targetVersion, timeout, statusFrontAddresses(env, service)...); err != nil {
 		panic(err)
 	}
 }
@@ -1010,7 +1122,7 @@ func pollLbServiceStatusUntil(env string, service string, targetVersion string, 
 			)
 		}
 
-		if err := pollStatusUntil(env, service, 20, []string{serviceStatusUrl}, targetVersion, timeout); err != nil {
+		if err := pollStatusUntil(env, service, 20, []string{serviceStatusUrl}, targetVersion, timeout, statusFrontAddresses(env, service)...); err != nil {
 			panic(err)
 		}
 	}

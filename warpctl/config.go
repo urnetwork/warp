@@ -944,10 +944,7 @@ func (self *NginxConfig) addNginxConfig() {
             ssl_prefer_server_ciphers on;
             ssl_dhparam /etc/nginx/dhparam.pem; # openssl dhparam -out /etc/nginx/dhparam.pem 4096
             ssl_ciphers EECDH+AESGCM:EDH+AESGCM;
-            # hybrid post-quantum first, as on the Go front: X25519MLKEM768, which a
-            # sidecar's own client requires and which needs OpenSSL >= 3.5
-            # (lb/Dockerfile); the older groups stay for older apps and browsers
-            # (sidecar DESIGN §19, owner decision 821's answer 4)
+            # hybrid post-quantum first, as on the Go front; X25519MLKEM768 needs OpenSSL >= 3.5 (lb/Dockerfile)
             ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1; # Requires nginx >= 1.11.0 for a list
             ssl_session_timeout  10m;
             ssl_session_cache shared:SSL:10m;
@@ -1091,6 +1088,8 @@ func (self *NginxConfig) addNginxConfig() {
 				})
 			})
 
+			self.addLbStatusOperator()
+
 			self.addLbBlock()
 
 			self.addServiceBlocks()
@@ -1137,8 +1136,8 @@ func (self *NginxConfig) lbHosts() []string {
 // order: the service's env host in every domain, each followed by its env
 // aliases' hosts, then the service's expose aliases and expose domains as
 // listed. Keeping this in one helper keeps the server_name lists and the
-// no_success_access_log map from drifting apart, which would log the
-// successes of a name only one of them knew.
+// no_success_access_log map from drifting apart, which would log the successes
+// of a name only one of them knew.
 func (self *NginxConfig) serviceHosts(service string) []string {
 	serviceConfig := self.servicesConfig.Versions[0].Services[service]
 	serviceHosts := []string{}
@@ -1696,6 +1695,72 @@ func (self *NginxConfig) addUpstreamBlocks() {
 //  return domains
 // }
 
+// Where an lb container writes the operator status tokens at its start, from
+// the vault it mounts (lb/status_tokens.go), as the entries of the
+// $lb_status_operator map. A pattern, since nginx starts without a file that
+// only a pattern names; the map then has no token, and the routes stay shut.
+const lbStatusTokenMapPattern = "/srv/warp/nginx.conf/lb-status-tokens*.map"
+
+// Whether the lb's hidden `/by/` routes are for operators only: whether
+// services.yml lists operator status tokens. connect's front applies the same
+// rule from the route file (server nginx/route_http_operator.go).
+func (self *NginxConfig) lbRoutesNeedOperator() bool {
+	return self.servicesConfig.GetLbStatusToken() != ""
+}
+
+// Declares $lb_status_operator, 1 for a request that carries a listed token
+// and 0 for any other. The config itself holds no token: it is built into the
+// lb image and kept beside it for reference, which the vault never is.
+func (self *NginxConfig) addLbStatusOperator() {
+	if !self.lbRoutesNeedOperator() {
+		return
+	}
+	self.raw(`
+    map $http_x_ur_status_token $lb_status_operator {
+        default 0;
+        include {{.pattern}};
+    }
+    `, map[string]any{
+		"pattern": lbStatusTokenMapPattern,
+	})
+}
+
+// Opens a hidden `/by/` location on 443: without a listed token it is the 404
+// of a path that doesn't exist. A nested location inherits neither this nor
+// any other rewrite directive, so it needs its own.
+func (self *NginxConfig) addLbOperatorGuard() {
+	if !self.lbRoutesNeedOperator() {
+		return
+	}
+	self.raw(`
+    if ($lb_status_operator = 0) {
+        return 404;
+    }
+    `)
+}
+
+// Hides connect's private /status headers in a location that proxies a
+// block's status through the lb: its sockets' addresses, its container, route
+// file, certificates' expiry and listeners. The worker reads them on the
+// services network (lbalt_worker.go). lbAltFrontReadyHeader passes, for the
+// monitor. connect's front hides the same ones (server nginx/forward.go).
+func (self *NginxConfig) addLbHiddenResponseHeaders() {
+	for _, header := range []string{
+		lbAltFrontSocketsHeader,
+		lbAltFrontGenerationHeader,
+		lbAltFrontRouteRevisionHeader,
+		lbAltFrontCertExpiryHeader,
+		connectListenersReadyHeader,
+		connectUdpListenersHeader,
+	} {
+		self.raw(`
+        proxy_hide_header {{.header}};
+        `, map[string]any{
+			"header": header,
+		})
+	}
+}
+
 func (self *NginxConfig) addLbBlock() {
 	httpPortBlocks := self.httpPortBlocks()
 	lbHosts := self.lbHosts()
@@ -1719,11 +1784,27 @@ func (self *NginxConfig) addLbBlock() {
 			)
 
 			self.block(statusLocation, func() {
+				if self.lbRoutesNeedOperator() {
+					// plain http carries no token, so everyone gets the status
+					// without the version: Route53's health check and the
+					// worker's poll need no more
+					self.raw(`
+                    default_type application/json;
+                    return 200 '{"status":"ok"}';
+                    `)
+					return
+				}
 				self.raw(`
                 alias /srv/warp/status/status.json;
                 add_header 'Content-Type' 'application/json';
                 `)
 			})
+
+			// a hidden route for operators only is on 443 only, where a token
+			// can be sent; here its path is any other
+			if self.lbRoutesNeedOperator() {
+				continue
+			}
 
 			// expose each block status via http so that an exact ip-service-block can be monitored
 			for _, service := range self.services() {
@@ -1753,6 +1834,7 @@ func (self *NginxConfig) addLbBlock() {
 							"serviceHost": serviceHost,
 						})
 						self.addProxyRequestHeaders(serviceConfig.IsStreamable())
+						self.addLbHiddenResponseHeaders()
 						self.raw(`
                         add_header 'Content-Type' 'application/json';
                         `)
@@ -1829,6 +1911,14 @@ func (self *NginxConfig) addLbBlock() {
 				)
 
 				self.block(statusLocation, func() {
+					if self.lbRoutesNeedOperator() {
+						self.raw(`
+                        default_type application/json;
+                        if ($lb_status_operator = 0) {
+                            return 200 '{"status":"ok"}';
+                        }
+                        `)
+					}
 					self.raw(`
                     alias /srv/warp/status/status.json;
                     add_header 'Content-Type' 'application/json';
@@ -1855,6 +1945,13 @@ func (self *NginxConfig) addLbBlock() {
 				blocks := maps.Keys(httpPortBlocks[service])
 				sort.Strings(blocks)
 
+				// an internal route's `^~` location stands beside the hidden
+				// prefix location, so it opens to operators only as that does
+				addLbInternalRoute := func() {
+					self.addLbOperatorGuard()
+					self.addLbHiddenResponseHeaders()
+				}
+
 				for _, routePrefix := range self.getLbRoutePrefixes() {
 					locationPrefix := templateString(
 						`{{.routePrefix}}/by/service/{{.service}}`,
@@ -1867,17 +1964,19 @@ func (self *NginxConfig) addLbBlock() {
 
 					self.addRouteRequestBodyLocations(locationPrefix, upstream, serviceConfig)
 					self.block("location "+locationPrefix+"/", func() {
+						self.addLbOperatorGuard()
 						self.raw(`
                         proxy_pass http://{{.upstream}}/;
                         `, map[string]any{
 							"upstream": upstream,
 						})
 						self.addProxyRequestHeaders(serviceConfig.IsStreamable())
+						self.addLbHiddenResponseHeaders()
 						self.addProxyMode(serviceConfig)
-						self.addStreamablePathsLocation(locationPrefix, upstream, serviceConfig, nil)
+						self.addStreamablePathsLocation(locationPrefix, upstream, serviceConfig, self.addLbOperatorGuard)
 					})
 					// the service's internal routes stay the site's here too, as on its own hosts
-					self.addInternalRouteLocations(locationPrefix, upstream, serviceConfig, nil)
+					self.addInternalRouteLocations(locationPrefix, upstream, serviceConfig, addLbInternalRoute)
 
 					for _, block := range blocks {
 						blockLocationPrefix := templateString(
@@ -1892,16 +1991,18 @@ func (self *NginxConfig) addLbBlock() {
 
 						self.addRouteRequestBodyLocations(blockLocationPrefix, blockUpstream, serviceConfig)
 						self.block("location "+blockLocationPrefix+"/", func() {
+							self.addLbOperatorGuard()
 							self.raw(`
                             proxy_pass http://{{.upstream}}/;
                             `, map[string]any{
 								"upstream": blockUpstream,
 							})
 							self.addProxyRequestHeaders(serviceConfig.IsStreamable())
+							self.addLbHiddenResponseHeaders()
 							self.addProxyMode(serviceConfig)
-							self.addStreamablePathsLocation(blockLocationPrefix, blockUpstream, serviceConfig, nil)
+							self.addStreamablePathsLocation(blockLocationPrefix, blockUpstream, serviceConfig, self.addLbOperatorGuard)
 						})
-						self.addInternalRouteLocations(blockLocationPrefix, blockUpstream, serviceConfig, nil)
+						self.addInternalRouteLocations(blockLocationPrefix, blockUpstream, serviceConfig, addLbInternalRoute)
 					}
 				}
 			}
@@ -2152,14 +2253,17 @@ func (self *NginxConfig) addServiceBlocks() {
 							// progress, 503 unavailable). The allow list must ship
 							// before any browser client sends a key: a preflight
 							// that does not allow it stops the request in the
-							// browser.
+							// browser. And WWW-Authenticate: an mcp 401 names the
+							// protected resource metadata in its challenge
+							// (rfc 9728 5.1), and a browser client reads it there
+							// to find where to authorize; it is not safelisted.
 							if 0 < len(corsOrigins) {
 								self.raw(`
 	                            # see https://enable-cors.org/server_nginx.html
 	                            add_header 'Access-Control-Allow-Origin' $cors_origin always;
 	                            add_header 'Access-Control-Allow-Methods' 'GET, POST, PUT, DELETE, OPTIONS' always;
 	                            add_header 'Access-Control-Allow-Headers' 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,X-Client-Version,X-UR-ClientInfo,X-UR-Intended-Network-Id,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,DPoP,If-Match,If-None-Match,X-UR-X402,PAYMENT-SIGNATURE,X-PAYMENT,Idempotency-Key,X-UR-Idempotency-Key' always;
-	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,ETag,Retry-After,Date,Sidecar-Tls-Group,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE,Idempotent-Replayed' always;
+	                            add_header 'Access-Control-Expose-Headers' 'Content-Length,Content-Range,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,ETag,Retry-After,Date,Sidecar-Tls-Group,PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE,Idempotent-Replayed,WWW-Authenticate' always;
 	                            `)
 								// The page Worker at the key origin (sidecar §18.8) refreshes and exchanges
 								// its token with a DPoP proof, writes evs objects with PUT and DELETE under
@@ -2334,8 +2438,8 @@ func (self *NginxConfig) addServiceBlocks() {
 // address, and answers every other source 403 in its access phase, before
 // anything reaches upstream. An allowed request reaches upstream at the same
 // uri the prefix location would send. No exact location shares a path with one
-// (services.ValidateInternalRoutes). body adds what the location needs beside
-// the proxy, nil for nothing.
+// (services.ValidateInternalRoutes). body opens the location with what it needs
+// beside the proxy.
 func (self *NginxConfig) addInternalRouteLocations(
 	locationPrefix string,
 	upstream string,
@@ -2345,6 +2449,7 @@ func (self *NginxConfig) addInternalRouteLocations(
 	allowSubnets := serviceConfig.GetInternalRouteAllowSubnets()
 	for _, prefix := range serviceConfig.GetInternalRoutePrefixes() {
 		self.block("location ^~ "+locationPrefix+prefix, func() {
+			body()
 			for _, allowSubnet := range allowSubnets {
 				self.raw(`
                 allow {{.subnet}};
@@ -2355,9 +2460,6 @@ func (self *NginxConfig) addInternalRouteLocations(
 			self.raw(`
             deny all;
             `)
-			if body != nil {
-				body()
-			}
 			// the location's own uri part replaces the matched prefix, so the
 			// route prefix comes off and the path reaches upstream unchanged
 			self.raw(`
@@ -2386,6 +2488,7 @@ func (self *NginxConfig) addProxyRequestHeaders(streamed bool) {
     proxy_set_header X-Forwarded-Source-Port "";
     proxy_set_header Host $host;
     proxy_set_header Early-Data $ssl_early_data;
+    proxy_set_header X-UR-Status-Token "";
     `)
 	if streamed {
 		self.raw(`
@@ -2563,6 +2666,7 @@ func (self *NginxConfig) addRouteRequestBodyLocations(
 	for _, routeRequestBody := range serviceConfig.RouteRequestBodies {
 		streamed := serviceConfig.IsStreamable() || streamablePathsMatch(serviceConfig, routeRequestBody.Path)
 		self.block("location = "+locationPrefix+routeRequestBody.Path, func() {
+			self.addLbOperatorGuard()
 			self.raw(`
             proxy_pass http://{{.upstream}}{{.path}};
             `, map[string]any{
@@ -2571,6 +2675,7 @@ func (self *NginxConfig) addRouteRequestBodyLocations(
 			})
 			self.addRouteRequestBody(routeRequestBody)
 			self.addProxyRequestHeaders(streamed)
+			self.addLbHiddenResponseHeaders()
 			self.addProxyMode(serviceConfig)
 			if streamed && !serviceConfig.IsStreamable() {
 				self.addStreamableProxy()

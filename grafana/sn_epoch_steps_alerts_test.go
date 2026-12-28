@@ -129,6 +129,7 @@ func snEpochStepRule(t *testing.T, uid string) provisionedAlertRule {
 // last. A report never seen counts from 2026-12-17 00:00 UTC, so before then
 // it is quiet (promtool's clock starts at 0).
 func TestSnEpochStepReportStaleEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := snEpochStepRule(t, "sn-epoch-step-report-stale")
 	evaluateAlertRuleWithPromtool(t, rule, "1m", map[string]string{}, []promtoolAlertCase{
 		{name: "a taskworker reports every minute", series: snEpochStepSeries{}.sample("t1", "0+60x100"), evalTime: "90m"},
@@ -142,6 +143,7 @@ func TestSnEpochStepReportStaleEvaluate(t *testing.T) {
 // The nothing-recorded rule warns 30 minutes into an epoch with no row, held
 // 5 minutes, and only from the newest report.
 func TestSnEpochNothingRecordedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := snEpochStepRule(t, "sn-epoch-nothing-recorded")
 	unrecorded := "urnetwork_st_publish_epoch_unrecorded_since_timestamp_seconds"
 	epoch10 := map[string]string{"epoch": "10"}
@@ -155,6 +157,7 @@ func TestSnEpochNothingRecordedEvaluate(t *testing.T) {
 // The late rule at 200 minutes (12,000 s): each step against its own window,
 // held 5 minutes, any step this file does not name against an hour.
 func TestSnEpochStepLateEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := snEpochStepRule(t, "sn-epoch-step-late")
 	outstanding := "urnetwork_st_publish_step_outstanding_since_timestamp_seconds"
 	due := func(epoch int, step string, since int) snEpochStepSeries {
@@ -179,6 +182,7 @@ func TestSnEpochStepLateEvaluate(t *testing.T) {
 
 // The three deadline rules: each pages inside its own lead, of its own step.
 func TestSnEpochStepDeadlineNearEvaluate(t *testing.T) {
+	t.Parallel()
 	deadline := "urnetwork_st_publish_step_deadline_timestamp_seconds"
 	at := func(epoch int, step string, value int) snEpochStepSeries {
 		return snEpochStepSeries{}.sample("t1", "0+60x70").gauge(deadline, "t1", fmt.Sprintf(`,epoch="%d",step="%s"`, epoch, step), fmt.Sprintf("%dx70", value))
@@ -207,6 +211,7 @@ func TestSnEpochStepDeadlineNearEvaluate(t *testing.T) {
 // a streak; missed pages and skipped warns for a day after; each only from the
 // newest report.
 func TestSnEpochStepOutcomesEvaluate(t *testing.T) {
+	t.Parallel()
 	outcome := "urnetwork_st_publish_step_outcome_timestamp_seconds"
 	report := func(step string, kind string, value int) snEpochStepSeries {
 		return snEpochStepSeries{}.sample("t1", "0+60x1510").gauge(outcome, "t1", fmt.Sprintf(`,epoch="9",step="%s",outcome="%s"`, step, kind), fmt.Sprintf("%dx1510", value))
@@ -235,6 +240,7 @@ func TestSnEpochStepOutcomesEvaluate(t *testing.T) {
 // a deposit blocked on the newest turn for 10 minutes pages with its epoch;
 // one blocked only on an older turn, or for 5 minutes, does not.
 func TestSnEpochDepositBlockedEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := snEpochStepRule(t, "sn-epoch-deposit-blocked")
 	turn := func(instance string, sample string, blocked string) map[string]string {
 		return map[string]string{
@@ -264,6 +270,7 @@ func TestSnEpochDepositBlockedEvaluate(t *testing.T) {
 // The v2 epoch step's failures: three in 30 minutes page, two do not, and
 // another kind's do not.
 func TestSnEpochCommitAttemptsFailingEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := snEpochStepRule(t, "sn-epoch-commit-attempts-failing")
 	failures := func(kind string, values string) map[string]string {
 		return map[string]string{`urnetwork_st_ledger_v2_step_failures_total{` + snEpochStepAlertLabels("t1", `,kind="`+kind+`"`) + `}`: values}
@@ -286,6 +293,7 @@ func TestSnEpochCommitAttemptsFailingEvaluate(t *testing.T) {
 // was StLedgerV2CommitWindowAtRisk from 19:21Z, in the default receiver,
 // read at 22:22Z.
 func TestSnEpochStepsReplayEpoch9MissedCommit(t *testing.T) {
+	t.Parallel()
 	series := snEpochStepSeries{}.
 		sample("t1", "0+60x300").
 		gauge("urnetwork_st_publish_epoch_unrecorded_since_timestamp_seconds", "t1", `,epoch="10"`, "0x300").

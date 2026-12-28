@@ -142,18 +142,21 @@ Usage:
         --desired=<desired_dir> --in=<indir>
     warpctl dns plan <env>
         [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
-        [--country=<country>] [--undo-out=<path>]
-        [--cloudflare-token-file=<path>]
+        [--skip-host=<skiphost>] [--country=<country>] [--undo-out=<path>]
+        [--names=<names>] [--cloudflare-token-file=<path>]
     warpctl dns sync <env>
         [--envalias=<envalias>] [--domain=<domain>] [--host=<host>]
-        [--country=<country>] [--undo-out=<path>]
-        [--cloudflare-token-file=<path>]
+        [--skip-host=<skiphost>] [--country=<country>] [--undo-out=<path>]
+        [--names=<names>] [--cloudflare-token-file=<path>]
     warpctl logs <env> <service> [<blocks>...]
         [--query=<query>] [--since=<since>] [--until=<until>] [--limit=<n>] [-f]
     	[--source=<source>] [--utc]
     warpctl certs issue <env> [--names=<names>] [--dns-resolvers=<resolvers>]
     warpctl oauth keygen <env> [--set=<set>]
     warpctl oauth promote <env> [--set=<set>]
+    warpctl switches close <env> <switch>... --why=<why> [--yes] [--first]
+    warpctl switches open <env> <switch>... --why=<why> [--percent=<percent>] [--yes] [--first]
+    warpctl switches status <env>
 
 Options:
     -h --help                  Show this screen.
@@ -170,6 +173,7 @@ Options:
                                at its next deploy instead of restarting for it, whatever its service version.
     --percent=<percent>        Deploy to a percent of blocks, ordered lexicographically with beta first.
                                The block count is rounded up to the nearest int. 
+                               For switches open, the share of networks, 0 to 100, that the switch lets in; without it the share stays.
     -b                         Include the build timestamp in the version. Use this for builds.
     -d                         Docker safe version (converts + to -).
     --portblocks=<portblocks>
@@ -205,9 +209,10 @@ Options:
     --desired=<desired_dir>    Use the already-rendered <router>-config.boot in this dir for migration and protection, without reloading configuration. Requires an explicit router.
     --commit-confirm=<minutes>  Commit the vyos migration with commit-confirm, so the router reboots into its saved configuration unless the change is confirmed within this many minutes.
     --domain=<domain>          Only this registrar domain. For dns plan and sync.
+    --skip-host=<skiphost>     A full run that holds this host's route53 records (its names, lb set members, any set with its address or its health check) and skips the cloudflare zones, e.g. a new edge whose front does not serve yet. For dns plan and sync.
     --country=<country>        Only this multi-answer country's answer in the route53 zones (e.g. RU): the A sets of the names it splits and the multi answer with its health checks. For dns plan and sync.
     --undo-out=<path>          With --country, write the route53 change batch that undoes the run at the names it splits, for aws route53 change-resource-record-sets. For dns plan and sync.
-    --names=<names>            Comma-separated hostnames for certs issue, in place of every hostname of the env, e.g. new expose aliases, whose certificates must exist before they are added. Each must be under one of the env's domains.
+    --names=<names>            Comma-separated hostnames for certs issue, in place of every hostname of the env, e.g. new expose aliases, whose certificates must exist before they are added. Each must be under one of the env's domains. For dns plan and sync, only the records at these derived names in the cloudflare zones (e.g. a dns lb_ipv4_names or ech_names name kept by hand until now), skipping the route53 zones.
     --dns-resolvers=<resolvers>  Comma-separated host:port resolvers for certs issue, through which lego finds each domain's zone and checks its dns challenge, trying them in order; by default 9.9.9.9:53,8.8.8.8:53,1.1.1.1:53.
     --cloudflare-token-file=<path>  The file holding the cloudflare api token, else CLOUDFLARE_API_TOKEN or <WARP_HOME>/root/servers/cloudflare.
     --arg=<arg>                Arg to pass to the service binary.
@@ -222,6 +227,9 @@ Options:
                                0 promotes the version without polling; negative waits indefinitely.
     --query=<query>            Log query.
     --set=<set>                The oauth signer key set: mcp (mcp and legacy id tokens, no kid prefix), adm (admin tokens), svc (service tokens), id (edge login) or chg (TLS charge grants). The named sets use a kid prefix [default: mcp].
+    --why=<why>                Why a switch is sent. It is kept beside the switch, for whoever finds it later.
+    --yes                      Send the switches without asking.
+    --first                    Send though the table holds no switches yet.
    	--since=<since>            Lookback duration (5m, 2h30m) or start timestamp. A timestamp carrying an offset or Z is read at that offset; one without is read in local time, or utc with --utc. A time with no date is today. Accepted: 2006-01-02T15:04:05.999-07:00, 2006-01-02T15:04:05.999, 2006-01-02 15:04, 2006-01-02, 15:04:05, 15:04
         --until=<until>            Exclusive RFC3339 source timestamp for a bounded Grafana search. A duration given to --since is relative to this end.
    	--limit=<n>                Lookback record count.
@@ -317,6 +325,12 @@ func main() {
 	} else if certs, _ := opts.Bool("certs"); certs {
 		if issue, _ := opts.Bool("issue"); issue {
 			certsIssue(opts)
+		}
+	} else if switches_, _ := opts.Bool("switches"); switches_ {
+		if status, _ := opts.Bool("status"); status {
+			switchesStatus(opts)
+		} else {
+			switchesSend(opts)
 		}
 	} else if oauth, _ := opts.Bool("oauth"); oauth {
 		if keygen, _ := opts.Bool("keygen"); keygen {
@@ -1599,6 +1613,7 @@ func serviceRun(opts docopt.Opts) {
 		lbAltOps:              defaultLbAltWorkerOps(),
 		pollSettings:          defaultRunPollSettings(),
 		dockerEngine:          engine,
+		switchesHost:          newSwitchesHost(state.warpSettings, env, configMountMode, dc),
 	}
 	runWorker.Run()
 }

@@ -36,6 +36,13 @@ type fakeCloudflareRequest struct {
 // records every request it is sent.
 func newFakeCloudflareZone(t *testing.T, records []map[string]any) (*cloudflareProvider, *[]fakeCloudflareRequest) {
 	t.Helper()
+	return newFakeCloudflareZoneOf(t, "ur.io", "zone-io", records)
+}
+
+// A cloudflare v4 api holding the one zone zoneName, with id zoneId and
+// records, that records every request it is sent.
+func newFakeCloudflareZoneOf(t *testing.T, zoneName string, zoneId string, records []map[string]any) (*cloudflareProvider, *[]fakeCloudflareRequest) {
+	t.Helper()
 	requests := &[]fakeCloudflareRequest{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -45,8 +52,9 @@ func newFakeCloudflareZone(t *testing.T, records []map[string]any) (*cloudflareP
 		*requests = append(*requests, fakeCloudflareRequest{method: r.Method, path: r.URL.Path, body: body})
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/zones":
-			fmt.Fprint(w, `{"success":true,"errors":[],"result":[{"id":"zone-io","name":"ur.io"}]}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/zones/zone-io/dns_records":
+			data, _ := json.Marshal(map[string]any{"success": true, "errors": []any{}, "result": []map[string]any{{"id": zoneId, "name": zoneName}}})
+			w.Write(data)
+		case r.Method == http.MethodGet && r.URL.Path == "/zones/"+zoneId+"/dns_records":
 			data, _ := json.Marshal(map[string]any{"success": true, "errors": []any{}, "result": records, "result_info": map[string]any{"page": 1, "total_pages": 1}})
 			w.Write(data)
 		default:

@@ -24,6 +24,7 @@ import (
 
 	"github.com/urnetwork/warp"
 	"github.com/urnetwork/warp/services"
+	"github.com/urnetwork/warp/switches"
 	"golang.org/x/exp/maps"
 
 	"github.com/coreos/go-semver/semver"
@@ -131,6 +132,8 @@ type RunWorker struct {
 	nextDuplicateRedirectReconcile time.Time
 	// the poll line last logged (run_poll_log.go)
 	polledVersionsLog polledVersionsLog
+	// after a pull that found the disk full (run_pull_space.go)
+	pullSpaceWait pullSpaceWait
 
 	// the defaults when nil (getRunPollSettings)
 	pollSettings *runPollSettings
@@ -142,6 +145,9 @@ type RunWorker struct {
 	// whether the last engine listing failed and the loop listed with the
 	// docker client instead; logged on each change
 	dockerEngineFailed bool
+
+	// keeps the env's live switches on this host (run_switches.go). nil: none.
+	switchesHost *switches.Host
 
 	quitEvent *warp.Event
 
@@ -276,28 +282,25 @@ func resolveScopedSecretFile(scopedVaultHome string, vaultHome string, env strin
 }
 
 // The scoped secret mounts of a service's block. A dns signer's resolve from the
-// signer-only home, outside the vault tree, and every other service's from the vault
-// home (sidecar DESIGN §12.6's keys, owner decision 809), so the current ZSK reaches
-// no whole-vault mount. A ZSK file named by any service but a signer is refused, the
-// loader's rule again for a unit written by hand or left from an older config.
+// signer-only home, outside the vault tree, and every other service's from the scoped
+// vault home and the vault home (sidecar DESIGN §12.6's keys, owner decision 809), so
+// the current ZSK reaches no whole-vault mount. A ZSK file named by any service but a
+// signer is refused, the loader's rule again for a unit written by hand or left from an
+// older config. The tlsedge may start before its public charge keys are there.
 func serviceSecretMountArgs(warpSettings *WarpSettings, env string, service string, secretFiles []string) ([]string, error) {
 	for _, secretFile := range secretFiles {
 		if !services.MayMountSecretFile(service, secretFile) {
 			return nil, fmt.Errorf("service %q cannot mount the zone's signing key file %q", service, secretFile)
 		}
 	}
-	// a signer reads its files from the signer-only home alone, never from the
-	// scoped vault home a vault-mounting service's files come from first
-	scopedVaultHome := warpSettings.RequireScopedVaultHome()
-	secretHome := warpSettings.RequireVaultHome()
 	if services.IsDnsSignerService(service) {
-		scopedVaultHome = ""
-		secretHome = warpSettings.RequireSignerVaultHome()
+		return scopedSecretMountArgs("", warpSettings.RequireSignerVaultHome(), env, secretFiles)
 	}
+	optionalSecretFiles := []string{}
 	if service == "tlsedge" {
-		return scopedSecretMountArgs(scopedVaultHome, secretHome, env, secretFiles, oauthChargePublicJwksFileName)
+		optionalSecretFiles = append(optionalSecretFiles, oauthChargePublicJwksFileName)
 	}
-	return scopedSecretMountArgs(scopedVaultHome, secretHome, env, secretFiles)
+	return scopedSecretMountArgs(warpSettings.RequireScopedVaultHome(), warpSettings.RequireVaultHome(), env, secretFiles, optionalSecretFiles...)
 }
 
 // The run mount of a service's block (sidecar DESIGN §19.5's W12): the host's run
@@ -359,6 +362,7 @@ func (self *RunWorker) Run() {
 	}
 
 	initNetwork()
+	self.startSwitches(self.quitEvent.Ctx)
 	if self.hasDaemon() && self.hostNetworking {
 		if err := self.reconcileOrphanedServiceBlockContainers(true); err != nil {
 			// Reconciliation is deliberately fail-safe: a discovery/parsing error
@@ -473,6 +477,9 @@ func (self *RunWorker) Run() {
 					return false
 				}()
 			}
+			if deployable && self.pullSpaceWait.holds(latestVersion, time.Now()) {
+				deployable = false
+			}
 
 			if deployable {
 				// deploy new version
@@ -504,6 +511,7 @@ func (self *RunWorker) Run() {
 							return true
 						}
 						Err.Printf("Deploy fail version=%s, configVersion=%s: %s\n", self.deployedVersion, self.deployedConfigVersion, err)
+						self.pullSpaceWait.deployFailed(self.deployedVersion, err, time.Now())
 						announceRunFail()
 						// at this point, the previous version is still running
 						return false
@@ -2338,9 +2346,7 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		convertVersionToDocker(self.deployedVersion.String()),
 	)
 
-	pullCmd := docker("pull", imageName)
-	err := runAndLog(pullCmd)
-	if err != nil {
+	if err := self.pullImage(imageName); err != nil {
 		return "", err
 	}
 	imageDigest, err := inspectPulledImageDigest(imageName)
@@ -2450,6 +2456,9 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 		}...)
 	}
 
+	switchesMountArgs := self.switchesMountArgs()
+	args = append(args, switchesMountArgs...)
+
 	switch self.siteMountMode {
 	case MOUNT_MODE_YES:
 		args = append(args, []string{
@@ -2556,6 +2565,9 @@ func (self *RunWorker) startContainer(servicePortsToInternalPort map[int]int) (s
 	}
 	if self.configMountMode != MOUNT_MODE_NO {
 		env["WARP_CONFIG"] = configMount
+	}
+	if 0 < len(switchesMountArgs) {
+		env[switches.DirEnv] = switches.MountDir
 	}
 	if self.siteMountMode != MOUNT_MODE_NO {
 		env["WARP_SITE"] = siteMount

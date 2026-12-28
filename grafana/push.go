@@ -103,8 +103,11 @@ var statsPushJobClasses = map[string]struct{}{
 // Mimir 3.1.1 (a3d6c90f25) exposes these immutable error IDs in fixed
 // distributor/ingester messages. Anchored structure prevents an echoed caller
 // label from impersonating a capacity error. Unknown revisions fail untyped.
+// The ingester samples its series-limit errors (-ingester.error-sample-rate,
+// 10 by default) and appends the rate, " (sampled 1/10)", to the error it
+// returns, so the distributor's body ends with it.
 var (
-	mimirSeriesLimitBodyRe    = regexp.MustCompile(`^(?:(?:send data to ingesters: )?failed pushing to ingester [^[:space:]]+: )?(?:user=[^[:space:]:]+: )?per-user series limit of [1-9][0-9]* exceeded \(err-mimir-max-series-per-user\)\. To adjust the related per-tenant limit, configure -ingester\.max-global-series-per-user, or contact your service administrator\.$`)
+	mimirSeriesLimitBodyRe    = regexp.MustCompile(`^(?:(?:send data to ingesters: )?failed pushing to ingester [^[:space:]]+: )?(?:user=[^[:space:]:]+: )?per-user series limit of [1-9][0-9]* exceeded \(err-mimir-max-series-per-user\)\. To adjust the related per-tenant limit, configure -ingester\.max-global-series-per-user, or contact your service administrator\.(?: \(sampled 1/[1-9][0-9]*\))?$`)
 	mimirIngestionRateBodyRe  = regexp.MustCompile(`^the request has been rejected because the tenant exceeded the ingestion rate limit, set to [0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)? items/s with a maximum allowed burst of [0-9]+\. This limit is applied on the total number of samples, exemplars and metadata received across all distributors \(err-mimir-tenant-max-ingestion-rate\)\. To adjust the related per-tenant limits, configure -distributor\.ingestion-rate-limit and -distributor\.ingestion-burst-size, or contact your service administrator\.$`)
 	mimirIngestionBurstBodyRe = regexp.MustCompile(`^the request has been rejected because the tenant exceeded the ingestion burst size limit, set to [0-9]+, with [0-9]+ items\. This limit is applied on the total number of samples, exemplars and metadata received across all distributors \(err-mimir-tenant-max-ingestion-rate\)\. To adjust the related per-tenant limit, configure -distributor\.ingestion-burst-size, or contact your service administrator\.$`)
 )

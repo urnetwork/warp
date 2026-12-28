@@ -345,9 +345,7 @@ func TestDnsRoute53Desired(t *testing.T) {
 	if lbA == nil || lbA.Weight != 100 || lbA.Ttl != 120 || !reflect.DeepEqual(lbA.Values, []string{"203.0.113.84"}) || lbA.HealthCheck == nil {
 		t.Fatalf("lb member = %+v", lbA)
 	}
-	// HTTPS with SNI on 443, so a check crosses the lb's SNI split (§19 W7)
-	if lbA.HealthCheck.Type != types.HealthCheckTypeHttps || !lbA.HealthCheck.EnableSni ||
-		lbA.HealthCheck.Address != "203.0.113.84" || lbA.HealthCheck.Port != 443 || lbA.HealthCheck.Path != "/synthetic-lb-hidden-prefix/status" || lbA.HealthCheck.Host != env+"-lb.example.com" || lbA.HealthCheck.Name != "A-edge-3-ens1np0" {
+	if lbA.HealthCheck.Address != "203.0.113.84" || lbA.HealthCheck.Port != 80 || lbA.HealthCheck.Path != "/synthetic-lb-hidden-prefix/status" || lbA.HealthCheck.Host != env+"-lb.example.com" || lbA.HealthCheck.Name != "A-edge-3-ens1np0" {
 		t.Fatalf("health check = %+v", lbA.HealthCheck)
 	}
 	lbAAAA := byKey[env+"-lb.example.com|AAAA|edge-0-ens2"]
@@ -387,8 +385,7 @@ type fakeRoute53 struct {
 	// the writes in order: create, change and delete
 	writes []string
 	// like route53, refuse an alias whose target this zone does not hold
-	// before the batch (InvalidChangeBatch), and apply each accepted batch
-	// to rrsets, so a later batch sees what an earlier one wrote
+	// before the batch (InvalidChangeBatch)
 	checkAliasTargets bool
 	// the batches as sent, the change ids handed out and the GetChange calls
 	batches      [][]types.Change
@@ -437,16 +434,12 @@ func (f *fakeRoute53) ChangeResourceRecordSets(ctx context.Context, params *rout
 		if 0 < len(missing) {
 			return nil, &types.InvalidChangeBatch{Message: aws.String("[" + strings.Join(missing, ", ") + "]"), Messages: missing}
 		}
-		f.apply(params.ChangeBatch.Changes)
 	}
 	f.changes = append(f.changes, params.ChangeBatch.Changes...)
 	f.writes = append(f.writes, "change")
-	// apply them, so a later sync reads what this one left (an alias-checking
-	// zone has applied them above)
-	if !f.checkAliasTargets {
-		f.apply(params.ChangeBatch.Changes)
-	}
 	f.batches = append(f.batches, params.ChangeBatch.Changes)
+	// apply them, so a later batch or sync reads what this one left
+	f.apply(params.ChangeBatch.Changes)
 	f.nextChangeId++
 	return &route53.ChangeResourceRecordSetsOutput{ChangeInfo: &types.ChangeInfo{Id: aws.String(fmt.Sprintf("/change/C%d", f.nextChangeId)), Status: types.ChangeStatusPending}}, nil
 }
@@ -526,18 +519,9 @@ func (f *fakeRoute53) ChangeTagsForResource(ctx context.Context, params *route53
 	return &route53.ChangeTagsForResourceOutput{}, nil
 }
 
-// A check as earlier syncs and the manual setup made them: on port 80, with no SNI.
 func route53HealthCheckFixture(id string, checkType types.HealthCheckType, address string, path string, host string) types.HealthCheck {
 	return types.HealthCheck{Id: aws.String(id), HealthCheckConfig: &types.HealthCheckConfig{
 		Type: checkType, IPAddress: aws.String(address), Port: aws.Int32(80), ResourcePath: aws.String(path), FullyQualifiedDomainName: aws.String(host),
-	}}
-}
-
-// A check as this sync makes them: HTTPS with SNI on 443.
-func route53HttpsHealthCheckFixture(id string, address string, path string, host string) types.HealthCheck {
-	return types.HealthCheck{Id: aws.String(id), HealthCheckConfig: &types.HealthCheckConfig{
-		Type: types.HealthCheckTypeHttps, IPAddress: aws.String(address), Port: aws.Int32(443), ResourcePath: aws.String(path),
-		FullyQualifiedDomainName: aws.String(host), EnableSNI: aws.Bool(true),
 	}}
 }
 
@@ -569,7 +553,7 @@ func newFakeRoute53InManualState(statusPath string, lbHost string) *fakeRoute53 
 		},
 		healthChecks: []types.HealthCheck{
 			route53HealthCheckFixture("hc-legacy", types.HealthCheckTypeHttpStrMatch, "203.0.113.84", statusPath, lbHost),
-			route53HttpsHealthCheckFixture("hc-keep", "203.0.113.85", statusPath, lbHost),
+			route53HealthCheckFixture("hc-keep", types.HealthCheckTypeHttp, "203.0.113.85", statusPath, lbHost),
 			route53HealthCheckFixture("hc-stale", types.HealthCheckTypeHttp, "203.0.113.99", statusPath, lbHost),
 			route53HealthCheckFixture("hc-other", types.HealthCheckTypeHttp, "203.0.113.99", "/status", "other.example.net"),
 		},
@@ -602,7 +586,7 @@ func TestDnsRoute53Reconciles(t *testing.T) {
 	}
 	planText := strings.Join(plan, "\n")
 	for _, want := range []string{
-		"+ health check A-edge-3-ens1np0 https://[203.0.113.84]:443" + statusPath,
+		"+ health check A-edge-3-ens1np0 http://[203.0.113.84]:80" + statusPath,
 		"- A " + lbHost + " -> r-us-tst-5-8-edge-3.example.com set=r-us-tst-5-8-edge-3 weight=100",
 		"~ A edge-3-ens1np0.example.com 203.0.113.84 ttl=120 (was A edge-3-ens1np0.example.com 203.0.113.84 ttl=300)",
 		"- A api.example.com -> " + lbHost + " set=main-lb weight=100",
@@ -635,7 +619,7 @@ func TestDnsRoute53Reconciles(t *testing.T) {
 	created := map[string]bool{}
 	for _, config := range fake.created {
 		created[aws.ToString(config.IPAddress)] = true
-		if config.Type != types.HealthCheckTypeHttps || !aws.ToBool(config.EnableSNI) || aws.ToInt32(config.Port) != 443 ||
+		if config.Type != types.HealthCheckTypeHttp || aws.ToInt32(config.Port) != 80 ||
 			aws.ToInt32(config.RequestInterval) != 10 || aws.ToInt32(config.FailureThreshold) != 3 {
 			t.Errorf("health check config = %+v", config)
 		}
@@ -715,8 +699,7 @@ func TestDnsRoute53ReconcilesOneHost(t *testing.T) {
 	}
 	planText := strings.Join(plan, "\n")
 	for _, want := range []string{
-		// the sync's checks are HTTPS with SNI on 443 (§19 W7)
-		"+ health check A-edge-3-ens1np0 https://[203.0.113.84]:443" + statusPath,
+		"+ health check A-edge-3-ens1np0 http://[203.0.113.84]:80" + statusPath,
 		"~ A edge-3-ens1np0.example.com 203.0.113.84 ttl=120 (was A edge-3-ens1np0.example.com 203.0.113.84 ttl=300)",
 	} {
 		if !strings.Contains(planText, want) {
@@ -855,6 +838,12 @@ func TestDnsCloudflareReconciles(t *testing.T) {
 			t.Errorf("plan lacks %q:\n%s", want, planText)
 		}
 	}
+	// what the sync publishes for the first time, for its preflight: the
+	// members the zone holds in no record, not the one it holds
+	published := dnsPublishedAddresses(planned)
+	if !slices.Contains(published, "203.0.113.85") || !slices.Contains(published, "2001:db8:a0:5880:200:5eff:fe00:5320") || slices.Contains(published, "203.0.113.84") {
+		t.Errorf("published = %v", published)
+	}
 	// names outside the pattern stay, however they look
 	for _, absent := range []string{"other.example.net", env + "-web.example.net", "203.0.113.84 ttl=120 (was"} {
 		if strings.Contains(planText, absent) {
@@ -944,12 +933,9 @@ func TestDnsCloudflareTokenSources(t *testing.T) {
 	}
 }
 
-// The move from the HTTP checks on port 80 that earlier syncs made to HTTPS
-// with SNI on 443 (§19 W7): every member gets its new check first, its set
-// moves to it, and only then does the old one go, so no set ever references a
-// deleted check and no check of ours is left behind; a second sync changes
-// nothing.
-func TestDnsRoute53MovesHttpChecksToHttps(t *testing.T) {
+// A sync keeps the HTTP checks on port 80 that earlier syncs made: over a zone
+// one left as derived, it creates, moves and deletes nothing.
+func TestDnsRoute53KeepsTheHttpChecksOfEarlierSyncs(t *testing.T) {
 	input := newDnsTestInput(t, dnsFixtureWithDns)
 	domains, err := dnsDerive(input)
 	if err != nil {
@@ -961,102 +947,33 @@ func TestDnsRoute53MovesHttpChecksToHttps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// the zone as the last HTTP sync left it: every desired set in place, each
-	// member on a plain HTTP check of port 80
 	fake := &fakeRoute53{zone: "Z1"}
-	oldCheckIds := []string{}
 	for _, rrset := range desired {
 		set := route53RecordSet(rrset, "Z1", nil)
 		if rrset.HealthCheck != nil {
-			oldId := fmt.Sprintf("hc-http-%d", len(oldCheckIds))
-			oldCheckIds = append(oldCheckIds, oldId)
-			fake.healthChecks = append(fake.healthChecks, route53HealthCheckFixture(oldId, types.HealthCheckTypeHttp, rrset.HealthCheck.Address, statusPath, lbHost))
-			set.HealthCheckId = aws.String(oldId)
+			checkId := fmt.Sprintf("hc-http-%d", len(fake.healthChecks))
+			fake.healthChecks = append(fake.healthChecks, route53HealthCheckFixture(checkId, types.HealthCheckTypeHttp, rrset.HealthCheck.Address, statusPath, lbHost))
+			set.HealthCheckId = aws.String(checkId)
 		}
 		fake.rrsets = append(fake.rrsets, *set)
 	}
-	if len(oldCheckIds) < 4 {
-		t.Fatalf("%d members in the fixture", len(oldCheckIds))
+	if len(fake.healthChecks) < 4 {
+		t.Fatalf("%d members in the fixture", len(fake.healthChecks))
 	}
-	provider := &route53Provider{api: fake, ctx: context.Background()}
 
+	provider := &route53Provider{api: fake, ctx: context.Background()}
 	planned, err := provider.Plan(domains[0], input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	creates, moves, deletes := 0, 0, 0
-	for _, change := range planned {
-		text := change.String()
-		switch {
-		case strings.HasPrefix(text, "+ health check ") && strings.Contains(text, "https://") && strings.Contains(text, ":443"+statusPath):
-			creates++
-		case strings.HasPrefix(text, "~ ") && strings.Contains(text, " set=") && strings.Contains(text, "health-check"):
-			moves++
-		case strings.HasPrefix(text, "- health check hc-http-") && strings.Contains(text, "http://") && strings.Contains(text, ":80"+statusPath):
-			deletes++
-		default:
-			t.Errorf("unexpected change %s", text)
-		}
+	if len(planned) != 0 {
+		t.Errorf("the sync plans %v", planned)
 	}
-	if creates != len(oldCheckIds) || moves != len(oldCheckIds) || deletes != len(oldCheckIds) {
-		t.Fatalf("%d creates, %d moves, %d deletes for %d members", creates, moves, deletes, len(oldCheckIds))
+	if applied, err := provider.Apply(domains[0], input); err != nil || len(applied) != 0 {
+		t.Fatalf("the sync applied %v, %v", applied, err)
 	}
-
-	if _, err := provider.Apply(domains[0], input); err != nil {
-		t.Fatal(err)
-	}
-	// every create before the first change, every delete after the last
-	lastCreate, firstChange, lastChange, firstDelete := -1, len(fake.writes), -1, len(fake.writes)
-	for i, write := range fake.writes {
-		switch write {
-		case "create":
-			lastCreate = i
-		case "change":
-			firstChange = min(firstChange, i)
-			lastChange = i
-		case "delete":
-			firstDelete = min(firstDelete, i)
-		}
-	}
-	if !(lastCreate < firstChange && lastChange < firstDelete) {
-		t.Errorf("writes out of order: %v", fake.writes)
-	}
-	if !slices.Equal(fake.deleted, oldCheckIds) {
-		t.Errorf("deleted %v, want %v", fake.deleted, oldCheckIds)
-	}
-	// no set references a check that is gone, and no check of ours is unreferenced
-	checkIds := map[string]bool{}
-	for _, check := range fake.healthChecks {
-		checkIds[aws.ToString(check.Id)] = true
-		if check.HealthCheckConfig.Type != types.HealthCheckTypeHttps || !aws.ToBool(check.HealthCheckConfig.EnableSNI) || aws.ToInt32(check.HealthCheckConfig.Port) != 443 {
-			t.Errorf("check %s is %s on %d", aws.ToString(check.Id), check.HealthCheckConfig.Type, aws.ToInt32(check.HealthCheckConfig.Port))
-		}
-	}
-	referenced := map[string]bool{}
-	for _, set := range fake.rrsets {
-		if set.HealthCheckId == nil {
-			continue
-		}
-		if !checkIds[aws.ToString(set.HealthCheckId)] {
-			t.Errorf("%s references a deleted check", aws.ToString(set.Name))
-		}
-		referenced[aws.ToString(set.HealthCheckId)] = true
-	}
-	if len(referenced) != len(fake.healthChecks) {
-		t.Errorf("%d checks, %d referenced", len(fake.healthChecks), len(referenced))
-	}
-
-	// a rerun is a no-op
-	replanned, err := provider.Plan(domains[0], input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(replanned) != 0 {
-		t.Fatalf("a rerun plans %v", replanned)
-	}
-	writes := len(fake.writes)
-	if changes, err := provider.Apply(domains[0], input); err != nil || len(changes) != 0 || len(fake.writes) != writes {
-		t.Fatalf("a rerun applied %v, %v, %d writes", changes, err, len(fake.writes)-writes)
+	if 0 < len(fake.writes) {
+		t.Errorf("the sync wrote %v", fake.writes)
 	}
 }
 
@@ -1217,6 +1134,38 @@ func TestDnsRoute53DrainKeepsTheHealthCheck(t *testing.T) {
 	}
 	if replanned, err := provider.Plan(domains[0], input); err != nil || len(replanned) != 0 {
 		t.Fatalf("a rerun of the rejoin plans %v, %v", replanned, err)
+	}
+}
+
+// A --host run deletes only an AAAA set whose A set stays, so of a drained
+// member of the host it deletes neither set: taking its AAAA alone would
+// drain the interface by half. The full sync drains it.
+func TestDnsRoute53HostRunLeavesADrainedMemberWhole(t *testing.T) {
+	input := newDnsTestInput(t, dnsFixtureWithDns)
+	domains, err := dnsDerive(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeRoute53{zone: "Z1"}
+	provider := &route53Provider{api: fake, ctx: context.Background()}
+	if _, err := provider.Apply(domains[0], input); err != nil {
+		t.Fatal(err)
+	}
+
+	input.Drained = []string{"edge-3-ens1np0"}
+	input.OnlyHost = "edge-3"
+	if domains, err = dnsDerive(input); err != nil {
+		t.Fatal(err)
+	}
+	planned, err := provider.Plan(domains[0], input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planned) != 0 {
+		t.Errorf("--host=edge-3 plans %v", planned)
+	}
+	if notes := strings.Join(domains[0].Notes, "\n"); !strings.Contains(notes, "--host=edge-3: 2 other changes held back") {
+		t.Errorf("the drain's two deletes are not held: %s", notes)
 	}
 }
 
@@ -1605,21 +1554,27 @@ func (self *recordingDnsProvider) Apply(domain *dnsDomain, input dnsPlanInput) (
 	return nil, nil
 }
 
-// Runs a plan and a sync of domains through recorder, returning what they
-// printed and the registrars a provider was made for.
-func dnsReconcileRecorded(t *testing.T, domains []*dnsDomain, input dnsPlanInput, recorder *recordingDnsProvider) (string, []string) {
+// Runs a plan and a sync of every domain through recorder, returning what they
+// printed and the registrars a provider was asked for.
+func dnsRunRecorded(t *testing.T, input dnsPlanInput, recorder *recordingDnsProvider) (string, []string) {
 	t.Helper()
 	previousOutput := Out.Writer()
 	output := &strings.Builder{}
 	Out.SetOutput(output)
 	t.Cleanup(func() { Out.SetOutput(previousOutput) })
 	registrars := []string{}
-	provider := func(registrar string) (dnsProvider, error) {
-		registrars = append(registrars, registrar)
-		return recorder, nil
+	runner := &dnsRunner{
+		input: input,
+		provider: func(registrar string) (dnsProvider, error) {
+			registrars = append(registrars, registrar)
+			return recorder, nil
+		},
+		edges: func() (dnsEdgeVaults, error) {
+			return nil, fmt.Errorf("a run that publishes nothing read the lb hosts")
+		},
 	}
 	for _, apply := range []bool{false, true} {
-		if err := dnsReconcile(domains, input, provider, apply); err != nil {
+		if err := runner.run(apply); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1659,11 +1614,10 @@ func TestDnsSelfHostedDomainPlansNoChange(t *testing.T) {
 	}
 
 	recorder := &recordingDnsProvider{}
-	output, registrars := dnsReconcileRecorded(t, domains, input, recorder)
-	for _, asked := range [][]string{recorder.planned, recorder.applied} {
-		if !slices.Equal(asked, []string{"example.com", "example.net"}) {
-			t.Errorf("the provider was asked about %v", asked)
-		}
+	output, registrars := dnsRunRecorded(t, input, recorder)
+	// the sync plans every domain before it applies any
+	if !slices.Equal(recorder.planned, []string{"example.com", "example.net", "example.com", "example.net"}) || !slices.Equal(recorder.applied, []string{"example.com", "example.net"}) {
+		t.Errorf("the provider was asked to plan %v and to apply %v", recorder.planned, recorder.applied)
 	}
 	// a provider for each of the two other domains, in each run
 	if len(registrars) != 4 {
@@ -1702,7 +1656,7 @@ func TestDnsWithoutSelfHostedTheRootIsPlanned(t *testing.T) {
 	findDnsName(t, root, input.Env+"-lb.example.org")
 	findDnsName(t, root, "api.example.org")
 	recorder := &recordingDnsProvider{}
-	dnsReconcileRecorded(t, domains, input, recorder)
+	dnsRunRecorded(t, input, recorder)
 	if !slices.Contains(recorder.planned, "example.org") || !slices.Contains(recorder.applied, "example.org") {
 		t.Errorf("planned %v, synced %v", recorder.planned, recorder.applied)
 	}
@@ -1710,8 +1664,8 @@ func TestDnsWithoutSelfHostedTheRootIsPlanned(t *testing.T) {
 
 // The list refuses the primary domain, whose records the sync derives, a name
 // that is no registrar domain, which a typo would otherwise leave reconciled,
-// and a declared record under a self-hosted domain, which the sync could no
-// longer publish.
+// and a declared record, an ech name and an lb IPv4 name under a self-hosted
+// domain, which the sync could no longer publish.
 func TestDnsSelfHostedRefusesWhatItCannotLeaveAlone(t *testing.T) {
 	for _, test := range []struct {
 		mutate func(string) string
@@ -1735,6 +1689,20 @@ func TestDnsSelfHostedRefusesWhatItCannotLeaveAlone(t *testing.T) {
 					"    other_domain_services:\n        - web\n    records:\n        -   name: _dmarc.example.org\n            txt:\n                - v=DMARC1\n", 1)
 			},
 			"dns record _dmarc.example.org is under example.org",
+		},
+		{
+			func(servicesYaml string) string {
+				return strings.Replace(dnsFixtureWithSelfHosted(servicesYaml, true), "    other_domain_services:\n        - web\n",
+					"    other_domain_services:\n        - web\n    ech_names:\n        - api.example.org\n", 1)
+			},
+			"dns ech_names: api.example.org is under example.org, which the dns edges serve",
+		},
+		{
+			func(servicesYaml string) string {
+				return strings.Replace(dnsFixtureWithSelfHosted(servicesYaml, true), "    other_domain_services:\n        - web\n",
+					"    other_domain_services:\n        - web\n    lb_ipv4_names:\n        - whodis.example.org\n", 1)
+			},
+			"dns lb_ipv4_names: whodis.example.org is under example.org, which the dns edges serve",
 		},
 	} {
 		if _, err := dnsDerive(newDnsTestInput(t, test.mutate)); err == nil || !strings.Contains(err.Error(), test.want) {

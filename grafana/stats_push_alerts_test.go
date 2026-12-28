@@ -128,6 +128,7 @@ func statsPushRejectedSeries(host string, jobClass string, reason string) string
 // what a push says; firing once refusals for size or rate have kept coming for
 // 5 minutes.
 func TestStatsPushRejectedEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/stats-push.yml")["stats-push"], "stats-push-rejected")
 	for _, reason := range []string{"body-too-large", "rate-limit"} {
 		series := statsPushRejectedSeries("h1", "taskworker", reason)
@@ -152,6 +153,7 @@ func TestStatsPushRejectedEvaluates(t *testing.T) {
 // none and for a spell under 5 minutes, firing when one process of ten is
 // refused, the state of 2026-12-02 22:01Z.
 func TestStatsPushRefusedSourcesEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/stats-push.yml")["stats-push"], "stats-push-refused-sources")
 	refusedSources := func(host string) string {
 		return fmt.Sprintf(
@@ -172,6 +174,7 @@ func TestStatsPushRefusedSourcesEvaluates(t *testing.T) {
 // firing over half of it, against the smaller limit while two fronts of a
 // deploy have different ones.
 func TestStatsPushNearLimitEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/stats-push.yml")["stats-push"], "stats-push-near-limit")
 	bodyBytes := `urnetwork_stats_push_body_bytes{env="main",service="grafana",block="g1",host="h1",instance="f-1",job="grafana",job_class="taskworker"}`
 	limitBytes := func(instance string) string {
@@ -201,6 +204,7 @@ func buildInfoSeries(service string, block string, host string, instance string)
 // the other services report, the state of the taskworkers on 2026-12-03. A
 // series of no process is not read, nor is another service's host.
 func TestServiceMetricsMissingEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/stats-push.yml")["stats-push"], "service-metrics-missing")
 	api := buildInfoSeries("api", "g1", "h1", "a-1")
 	taskworker1 := buildInfoSeries("taskworker", "g1", "h1", "t-1")

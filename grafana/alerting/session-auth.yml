@@ -4,16 +4,29 @@
 #
 # Owner decision 3 of 2026-11-18 (server session/REVOKE-FINAL.md §15): when a
 # credential check cannot reach its Redis keys, the check accepts the
-# credential, counts it and alerts on the rate. It never answers 503 for
-# that reason, at the api or at connect. A credential revoked during the
-# failure keeps working until Redis answers again. A mint that cannot reach
+# credential, counts it and alerts on the rate. A mint that cannot reach
 # Redis issues an untagged credential, as before sessions, which gets its
 # session at its next refresh.
+#
+# The bound (owner 2026-12-15, "Narrow fix + build option B" and "Merge B
+# with 15 min"; server session/revocation_refusal_memory.go and
+# revocation_unchecked_cap.go, in every service built from server 82580a563
+# or later): an unanswered check refuses a credential that a check of the
+# same process was answered a refusal for within ten minutes, and once a
+# credential's checks in a process have gone unanswered for fifteen minutes
+# with none answered (RevocationUncheckedCap), each further unanswered check
+# answers 503, and a lease recheck closes its transport with 4002. A
+# credential revoked during a failure keeps working on the failing host for
+# at most those fifteen minutes. A lease recheck that goes unanswered admits
+# nothing new: it holds the admitted transport and rechecks within 5 to 60
+# seconds.
 #
 # The rules read the counters every service pushes with env, service, block,
 # host and instance labels (server grafana.go):
 # - urnetwork_session_check_unavailable_total{path,credential}: credentials
 #   accepted unchecked. A caller that cancelled is not counted.
+# - urnetwork_session_check_unavailable_capped_total{path,credential}:
+#   unanswered checks answered 503 at the fifteen-minute cap.
 # - urnetwork_jwt_state_record_checks_total{caller,operation,credential,outcome}:
 #   every revocation record check, the denominator.
 # - urnetwork_session_mint_untagged_total{kind}: mints that fell back to an
@@ -64,7 +77,19 @@
 #   12-14 it fires on the 12-12 pool timeout bursts from 05:50Z, on the
 #   regression from 12-13 13:40Z, and on 12-14 as the unanswered checks stayed
 #   high; held 60 minutes it would also have fired for 5 minutes on a burst of
-#   the normal week (12-06 00:05Z, connect).
+#   the normal week (12-06 00:05Z, connect). On 2026-12-17 from 00:21Z it
+#   fired on connect at 16,000 to 32,000 an hour, 0.08% of its record checks:
+#   85% were lease rechecks, which admit nothing; edge-1, whose CPU starves
+#   its Redis pools, made 40%, and every other edge rose about 4 times with
+#   few pool timeouts, after the fleet's client step of 2026-12-12, which the
+#   hour a week before predates.
+# - SessionChecksCapped (warn): unanswered checks answered 503 at the
+#   fifteen-minute cap, more than 0.05 a second on one host's service for 10
+#   minutes. Each one is a credential whose checks that process has not had
+#   answered for fifteen minutes: a Redis master down that long (RedisNodeDown
+#   pages for it) or one host's Redis pool starved that long, which nothing
+#   else names. Its clients get 503 and reconnect elsewhere. Quiet until the
+#   services run server 82580a563 or later (noDataState OK).
 #
 # Read them beside the server signals dashboard's session rollout row: the
 # unchecked acceptances with the Redis pool timeouts on one axis, the Redis
@@ -125,7 +150,7 @@ groups:
         for: 10m
         labels: {severity: warn}
         annotations:
-          summary: 'Service {{ $labels.service }} has accepted more than 5% of its tagged credentials without their revocation check for 10 minutes, because Redis could not be reached (share {{ $values.A }}). A credential revoked meanwhile still works until Redis answers again. See the signals dashboard session rollout row: unchecked acceptances beside the Redis pool timeouts and dial failures.'
+          summary: 'Service {{ $labels.service }} has accepted more than 5% of its tagged credentials without their revocation check for 10 minutes, because Redis could not be reached (share {{ $values.A }}). A credential revoked meanwhile still works on the failing host until Redis answers, for at most 15 minutes (RevocationUncheckedCap). See the signals dashboard session rollout row: unchecked acceptances beside the Redis pool timeouts and dial failures.'
         isPaused: false
       - uid: session-checks-unchecked-severe
         title: SessionChecksUncheckedSevere
@@ -168,7 +193,7 @@ groups:
         for: 5m
         labels: {severity: page}
         annotations:
-          summary: 'Service {{ $labels.service }} has accepted more than 25% of its tagged credentials without their revocation check for 5 minutes (share {{ $values.A }}): a revocation made meanwhile is not enforced for those credentials until Redis answers. Check RedisNodeDown and AppRedisPoolTimeouts, then the signals dashboard session rollout row.'
+          summary: 'Service {{ $labels.service }} has accepted more than 25% of its tagged credentials without their revocation check for 5 minutes (share {{ $values.A }}): a revocation made meanwhile is not enforced for those credentials until Redis answers, for at most 15 minutes on each host (RevocationUncheckedCap). Check RedisNodeDown and AppRedisPoolTimeouts, then the signals dashboard session rollout row.'
         isPaused: false
       - uid: session-checks-unchecked-rising
         title: SessionChecksUncheckedRising
@@ -218,6 +243,44 @@ groups:
         labels: {severity: warn}
         annotations:
           summary: 'Service {{ $labels.service }} has accepted {{ $values.A }} times as many credentials without their revocation check in the last hour as in the same hour a week before, over the floor (10,000 an hour on connect, 2,000 elsewhere), for 90 minutes. A credential revoked meanwhile may be accepted: find what multiplies the unanswered checks (AppRedisPoolTimeouts, CPU stalls, a recent roll), then audit the window from the services'' samples within 7 days (server session/REVOKE-OPERATIONS.md, bringyourctl log unchecked-audit).'
+        isPaused: false
+      - uid: session-checks-capped
+        title: SessionChecksCapped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, service, host) (rate(urnetwork_session_check_unavailable_capped_total[5m]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.05], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {severity: warn}
+        annotations:
+          summary: 'Service {{ $labels.service }} on {{ $labels.host }} has answered 503 to {{ $values.A }} credential checks a second for 10 minutes, because their revocation checks had gone unanswered by Redis for 15 minutes in the process (RevocationUncheckedCap, server session/revocation_unchecked_cap.go). Its clients cannot authenticate there until Redis answers: check RedisNodeDown for a master down that long, else AppRedisPoolTimeouts and the host''s CPU for a starved pool.'
         isPaused: false
       - uid: session-mints-untagged
         title: SessionMintsUntagged

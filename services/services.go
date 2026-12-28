@@ -9,6 +9,8 @@
 package services
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -31,6 +33,13 @@ type ServicesConfig struct {
 	ExposeAliases    []string          `yaml:"expose_aliases,omitempty"`
 	HiddenPrefixes   []string          `yaml:"hidden_prefixes,omitempty"`
 	LbHiddenPrefixes []string          `yaml:"lb_hidden_prefixes,omitempty"`
+	// Secret: the operator status tokens of the lb's hidden `/by/` routes.
+	// With any set, the lb fronts answer those routes only to a request that
+	// carries one over TLS, so the hidden prefix alone opens nothing. The
+	// fronts take every listed token; warpctl and the monitor send the first.
+	// To replace one, put the new token first and keep the old one listed
+	// until every front has started with both.
+	LbStatusTokens []string `yaml:"lb_status_tokens,omitempty"`
 	// The document-level limits the lb blocks alias. Parsed so a service that
 	// runs without an lb in front of it can apply the same limits itself.
 	DefaultRateLimit *RateLimit `yaml:"default_rate_limit,omitempty"`
@@ -150,11 +159,19 @@ type DnsConfig struct {
 	// the names whose HTTPS record publishes the edge's encrypted client
 	// hello configs (server nginx/ech.go, connect/ECH.md §4), such as the
 	// api and connect names: each a name the derivation produces on a
-	// route53 domain that resolves to the lb set. The configs are the
-	// advertised keys of the vault's ech/ech.yml. While it advertises none,
-	// or an lb set member is not lb_alt (nginx serves no ECH), no name
-	// carries a record, and a sync removes the ones there.
+	// route53 or cloudflare domain that resolves to the lb set. The configs
+	// are the advertised keys of the vault's ech/ech.yml. While it
+	// advertises none, or an lb set member is not lb_alt (nginx serves no
+	// ECH), no name carries a record, and a sync removes the ones there. On
+	// cloudflare a name that is proxied carries none either: cloudflare
+	// answers its own HTTPS record for a proxied name.
 	EchNames []string `yaml:"ech_names,omitempty"`
+	// dns-only names, under any registrar domain, that carry the IPv4
+	// addresses of the env's lb set: A records only, never proxied, with no
+	// certificate or server name, such as the H3DnsPump hosts (connect
+	// transport.go), whose pump is IPv4 only. On route53 each is an A alias
+	// of `<env>-lb.<domain>`; on cloudflare, the lb set's IPv4 addresses.
+	LbIpv4Names []string `yaml:"lb_ipv4_names,omitempty"`
 }
 
 // The self-hosted domains, spelled as NoAccessLogHosts spells its hosts:
@@ -232,6 +249,20 @@ func (self *ServicesConfig) DnsRecords() []*DnsRecord {
 		return nil
 	}
 	return self.Dns.Records
+}
+
+// DnsLbIpv4Names returns the dns-only names of the lb set's IPv4
+// addresses, lowercase without a trailing dot, sorted and without repeats.
+func (self *ServicesConfig) DnsLbIpv4Names() []string {
+	if self.Dns == nil {
+		return nil
+	}
+	names := []string{}
+	for _, name := range self.Dns.LbIpv4Names {
+		names = append(names, strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), "."))
+	}
+	sort.Strings(names)
+	return slices.Compact(names)
 }
 
 // DnsEchNames returns the names whose HTTPS record publishes the edge's ECH
@@ -669,6 +700,26 @@ func (self *ServicesConfig) GetLbHiddenPrefix() string {
 		return prefixes[0]
 	}
 	return ""
+}
+
+// The operator status token warpctl's status polls send, or "" for none.
+func (self *ServicesConfig) GetLbStatusToken() string {
+	if len(self.LbStatusTokens) == 0 {
+		return ""
+	}
+	return self.LbStatusTokens[0]
+}
+
+// The lowercase hex sha256 of each operator status token, sorted: what a
+// front is given in place of the tokens. Empty without tokens.
+func (self *ServicesConfig) LbStatusTokenSha256s() []string {
+	tokenSha256s := []string{}
+	for _, token := range self.LbStatusTokens {
+		tokenHash := sha256.Sum256([]byte(token))
+		tokenSha256s = append(tokenSha256s, hex.EncodeToString(tokenHash[:]))
+	}
+	slices.Sort(tokenSha256s)
+	return tokenSha256s
 }
 
 func (self *ServicesConfig) GetLbHiddenPrefixes() []string {
@@ -1159,11 +1210,9 @@ type ServiceConfig struct {
 	// a zone of its own instead of its interface's shared `rate_limit`. See
 	// ServiceRateLimit.
 	ServiceRateLimit *ServiceRateLimit `yaml:"service_rate_limit,omitempty"`
-	// the lb logs a request to this service by its method, path and protocol,
-	// never its query string or User-Agent. The lb now logs every request on
-	// every host so (warpctl NginxConfig's log format, $warp_request_path), so
-	// this changes nothing in the generated config; it stays so the sidecar
-	// blocks and fragments that set it parse and keep saying what they need.
+	// no log may hold the query string of a request to this service. The lb
+	// logs every request, on every host, by its method, path and protocol
+	// alone, so this changes nothing in its config.
 	LogUri bool `yaml:"log_uri,omitempty"`
 	// path prefixes of the service the lb serves only to the sources it
 	// lists, answering every other source 403. See InternalRoutes.

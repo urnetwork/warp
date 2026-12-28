@@ -224,6 +224,7 @@ func TestStatsFeedSnapshot(t *testing.T) {
 		"[108000s])":                                   "345.75",
 		"[604920s] offset 108000s":                     "512.25",
 		"urnetwork_stats_total_networks":               "250000",
+		"urnetwork_stats_mcp_enclaves_created":         "3",
 		"urnetwork_stats_online_providers{":            "95000",
 		"urnetwork_stats_online_extenders{":            "1800",
 		"urnetwork_stats_epoch_users{":                 "125000",
@@ -260,6 +261,7 @@ func TestStatsFeedSnapshot(t *testing.T) {
 	assert.Equal(t, 345.75, *snapshot.DataGib)
 	assert.Equal(t, 512.25, *snapshot.PrevDataGib)
 	assert.Equal(t, 250000.0, *snapshot.TotalNetworks)
+	assert.Equal(t, 3.0, *snapshot.McpEnclavesCreated)
 	assert.Equal(t, 95000.0, *snapshot.OnlineProviders)
 	assert.Equal(t, 125000.0, *snapshot.Users)
 	assert.Equal(t, 118000.0, *snapshot.PrevUsers)
@@ -343,6 +345,10 @@ func TestStatsFeedFallsBackToTheBuiltInEpoch(t *testing.T) {
 	assert.Equal(t, uint64(9_297_628), snapshot.EpochEndBlock)
 	assert.Equal(t, 345.75, *snapshot.DataGib)
 	assert.Equal(t, 40.5, *snapshot.PrevDataGib)
+	// a collector that publishes no MCP enclave count leaves the field out, never a zero
+	if snapshot.McpEnclavesCreated != nil {
+		t.Errorf("mcp_enclaves_created must be omitted")
+	}
 	assert.Equal(t, 95000.0, *snapshot.OnlineProviders)
 	if snapshot.Users != nil || snapshot.PrevUsers != nil || snapshot.DemandDepositsAlpha != nil {
 		t.Errorf("an older collector's block accumulators must not be served as the epoch's")

@@ -10,9 +10,11 @@
 # and the slowdown was found two hours later. these rules watch what users
 # see, and each annotation says what to look at first.
 #
-# each rule here would have fired during that incident. the levels each
-# comment names were read from Mimir for 2026-11-28 22:30Z to 2026-11-30
-# 22:30Z, and api_user_impact_alerts_test.go replays their shapes. besides
+# each rule here would have fired during that incident as first written;
+# ConnectClientsDropped has since left the hosted proxy's sessions and rolls
+# out (its comment). the levels each comment names were read from Mimir for
+# 2026-11-28 22:30Z to 2026-11-30 22:30Z unless it says otherwise, and
+# api_user_impact_alerts_test.go replays their shapes. besides
 # the incident, those 48 hours held five other slowdowns that went
 # unalerted: about 00:04-00:10Z on both days, one during the 2026-11-29
 # nightly roll (11:04-11:13Z), and the 2026-11-29 network stall
@@ -150,8 +152,8 @@ groups:
         isPaused: false
 
       # user sessions across all of connect fell by more than a tenth from
-      # their highest level of the last 5 minutes, and stayed down for a
-      # minute. a user session is a connected client that is not one of the
+      # their highest level of the last 8 minutes, and stayed down for 90
+      # seconds. a user session is a connected client that is not one of the
       # hosted proxy's window clients: connect's count less the window
       # clients the proxy's processes hold, each an h1 session into connect.
       # those were more than half of connect's sessions in 2026-12, and they
@@ -160,37 +162,56 @@ groups:
       # at 08:08Z and 21:42Z such a wave took connect's total 10-12% below
       # its 5-minute high while the user sessions stayed within 2% of theirs,
       # and the rule paged for the total; the owner's answer (2026-12-16) was
-      # to leave the proxy's sessions out. from 2026-12-15 18:00Z to
-      # 2026-12-16 22:30Z the user sessions' fall stayed under 6% (the
-      # proxy counts a window client a little before or after connect counts
-      # its session), and under 8% through the proxy's last roll (2026-12-15
-      # 02:40-07:50Z, seven blocks at a time), which took the total 11-13%
-      # down. the proxy's blocks are counted as connect's are, by the larger
-      # of a block's processes (below), so a proxy process that exits is not
-      # counted twice. without proxy series there is no user count, and the
-      # rule stays quiet (noDataState OK).
+      # to leave the proxy's sessions out. without proxy series there is no
+      # user count, and the rule stays quiet (noDataState OK).
       #
-      # the 2026-11 levels below are of connect's total. each block's
-      # processes are counted by the larger of them
-      # (max by host and block), not summed: a roll's old container drains
-      # while the new one fills, and a process that exits leaves its last
-      # value in queries for 5 minutes while its clients reconnect to
-      # another. a plain sum counted those clients twice, then fell 12-21% as
-      # the old series aged out, four times within an hour on the evening of
-      # 2026-11-29, while the block-by-block count held within 5%. the larger
-      # of the two hides at most the smaller of a rolling block's two counts;
-      # rolling many blocks at once reads as a deeper fall than the clients
-      # saw (wave 1, 20 blocks: 25% against 13%), and that is the kind of
-      # roll the postmortem retires. outside the slowdowns named above, the
-      # fall from the 5-minute high stayed under 9% in the 48 hours (99.9th
-      # percentile 6.8%). wave 2 fell 20% at once; the rule would have paged
-      # at 17:15:00 and 17:35:00, and on 2026-11-29 for the network stall
-      # (11:51) and the empty location list (12:31). wave 3 came back within
-      # a minute, which ConnectHostClientsDropped sees, and the router
-      # change's slow 9% fall over 8 minutes stays under it; the api rules
-      # fired first there. a 5-minute window, not 2: clients drained by a
-      # roll or lost to a slow api leave over minutes (wave 1's own total
-      # fell at most 8.5% within any 2).
+      # a roll runs a block's old and new process side by side, and a process
+      # that exits leaves its last value in queries for 5 minutes. counting
+      # each block by the larger of its processes, as this rule did until
+      # 2026-12-23, is wrong both ways: side by side it misses the smaller
+      # process's clients, and after an exit it can keep the old process's
+      # value. in the proxy's roll of 2026-12-23 (09:18-09:59Z, four waves of
+      # up to a third of its processes) the user count read up to 18% too
+      # many before a wave ended and 10% too few after it, and the rule paged
+      # in all four, while the processes that still reported added up to a
+      # level count. so the count takes all processes, and errs to the quiet
+      # side at both ends:
+      # - now: the most connect may hold (every process that reported within
+      #   45 seconds, or the larger of each block's processes within 5
+      #   minutes, so a host whose metrics pause that long is no fall), less
+      #   the proxy processes that reported within 30 seconds. a process
+      #   reports every 15 seconds. with no proxy process reporting there is
+      #   no user count after those 30 seconds, not after 5 minutes as before,
+      #   and the rule is quiet.
+      # - the high: connect's processes that reported within 45 seconds, less
+      #   the proxy processes that reported within 2 minutes (one whose
+      #   metrics pause that long adds no users), and only a level held for a
+      #   minute: when connect containers exit with clients left, those count
+      #   twice for up to 45 seconds, at the old and the new process (up to a
+      #   third more users on the evening of 2026-11-29).
+      # - 8 minutes: users who go with their processes, on a host that fails
+      #   or in a roll they don't come back from, leave "now" 5 minutes after
+      #   the last report, and the high 45 seconds and this window after it.
+      #   between the two the fall shows, and the rule pages 6 to 7 minutes
+      #   after the loss, as it did before. with a window of 5 minutes the
+      #   two ends met and such a loss never paged, nor did a fall in the third
+      #   minute after a proxy wave, whose high then still leaves the exited
+      #   processes' clients out.
+      # - 90 seconds: a proxy process's sessions leave connect up to half a
+      #   minute before its last value leaves the count, and a wave's
+      #   processes exit over a minute (up to three evaluations over 10%).
+      #
+      # replayed on Mimir's samples (14 days between 2026-11-29 and
+      # 2026-12-22, and the roll of 2026-12-23) the former count paged 39
+      # times, nearly always in a roll of the proxy or of connect; this one
+      # pages once. falls shorter than the hold stay quiet: the network stall
+      # of 2026-11-29 and wave 2, which ConnectHostClientsDropped sees. when a
+      # whole site goes dark the metrics stop with the users, and no count
+      # here can fall.
+      #
+      # the page ends by itself once the high has forgotten the level from
+      # before the fall, also when the users are still gone; the description
+      # says so.
       - uid: connect-clients-dropped
         title: ConnectClientsDropped
         condition: B
@@ -201,10 +222,12 @@ groups:
             model:
               editorMode: code
               expr: >-
-                1 - (sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))
-                - sum by (env) (max by (env, host, block, window, ip, protocol) (urnetwork_proxy_window_clients{job="proxy"})))
-                / max_over_time((sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))
-                - sum by (env) (max by (env, host, block, window, ip, protocol) (urnetwork_proxy_window_clients{job="proxy"})))[5m:30s])
+                1 - ((sum by (env) (last_over_time(urnetwork_connect_connected_clients{job="connect"}[45s]))
+                > sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"}))
+                or sum by (env) (max by (env, host, block) (urnetwork_connect_connected_clients{job="connect"})))
+                - sum by (env) (last_over_time(urnetwork_proxy_window_clients{job="proxy"}[30s])))
+                / max_over_time(min_over_time((sum by (env) (last_over_time(urnetwork_connect_connected_clients{job="connect"}[45s]))
+                - sum by (env) (last_over_time(urnetwork_proxy_window_clients{job="proxy"}[2m])))[90s:30s])[8m:30s])
               instant: true
               range: false
               intervalMs: 1000
@@ -227,11 +250,11 @@ groups:
                   type: query
         noDataState: OK
         execErrState: Error
-        for: 1m
+        for: 90s
         labels: {service: connect, severity: page}
         annotations:
-          summary: "User sessions in {{ $labels.env }} (connected clients less the hosted proxy's window clients) fell more than 10% below their 5-minute high and stayed down for a minute (fall {{ $values.A }})."
-          description: "Look first at connected clients by host and block (urnetwork_connect_connected_clients) against the hosted proxy's window clients (urnetwork_proxy_window_clients): a fall spread over every host is the clients' path or the api (ApiSlowRequests, ApiUnansweredRequests); one host is an address or that host. Then stop any roll or network change that moves clients."
+          summary: "User sessions in {{ $labels.env }} (connected clients less the hosted proxy's window clients) fell more than 10% below their 8-minute high and stayed down for 90 seconds (fall {{ $values.A }})."
+          description: "Look first at connected clients by host and block (urnetwork_connect_connected_clients) against the hosted proxy's window clients (urnetwork_proxy_window_clients): a fall spread over every host is the clients' path or the api (ApiSlowRequests, ApiUnansweredRequests); one host is an address or that host. Then stop any roll or network change that moves clients. The alert ends by itself about 8 minutes after the fall, also when the users are still gone: check the user count before you call it over."
         isPaused: false
 
       # one connect host lost clients worth more than a tenth of all

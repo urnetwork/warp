@@ -155,6 +155,7 @@ func (self *sessionUncheckedHistory) at(t *testing.T, clock string) string {
 // its floor. Before the roll, in the roll's own reconnect wave and while
 // pending, nothing fires.
 func TestSessionChecksUncheckedRisingReplay1213(t *testing.T) {
+	t.Parallel()
 	fixture := loadSessionUncheckedFixture(t)
 	history := fixture.Replay1213
 	series := history.series(t, fixture.StepSeconds)
@@ -195,6 +196,7 @@ func TestSessionChecksUncheckedRisingReplay1213(t *testing.T) {
 // (connect 12-06 00:05Z; the api's 105 minutes from 12-05 23:20Z stay under
 // its floor of 2,000 but for minutes), under the 90-minute hold.
 func TestSessionChecksUncheckedRisingQuietOnANormalWeek(t *testing.T) {
+	t.Parallel()
 	fixture := loadSessionUncheckedFixture(t)
 	history := fixture.NormalWeek
 	series := history.series(t, fixture.StepSeconds)
@@ -216,6 +218,7 @@ func TestSessionChecksUncheckedRisingQuietOnANormalWeek(t *testing.T) {
 // two hours, another rate for some minutes after it, then the first again,
 // sampled and evaluated every 5 minutes.
 func TestSessionChecksUncheckedRisingEvaluate(t *testing.T) {
+	t.Parallel()
 	rule := provisionedAlertRuleByUID(t, loadProvisionedAlertGroups(t, "alerting/session-auth.yml")["session-auth"], "session-checks-unchecked-rising")
 	const step = 5
 	const before = 7*24*60 + 120

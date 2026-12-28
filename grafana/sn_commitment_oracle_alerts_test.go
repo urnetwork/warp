@@ -286,6 +286,7 @@ func snOracleSeries(replacements map[string]string) map[string]string {
 // evaluator. Run it with URNETWORK_PROMTOOL naming promtool 3.5.0 (server
 // grafana/promtool.sh prints one); the structure tests above run without it.
 func TestSnCommitmentOracleAlertsEvaluate(t *testing.T) {
+	t.Parallel()
 	promtool := os.Getenv("URNETWORK_PROMTOOL")
 	if promtool == "" {
 		var err error
@@ -601,8 +602,7 @@ func TestSnCommitmentOracleAlertsEvaluate(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, promtool, "test", "rules", "tests.yml")
-	command.Dir = directory
+	command := promtoolCommand(ctx, promtool, directory, "test", "rules", "tests.yml")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("promtool: %v\n%s", err, output)
 	}

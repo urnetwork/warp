@@ -1,0 +1,155 @@
+# country check rules: the derivation's check of the country each provider is
+# listed in against its pings (server taskworker/work
+# derive_location_country_check.go), file provisioned into grafana unified
+# alerting (written to <runDir>/provisioning/alerting by main.go at container
+# start).
+#
+# the check runs with the derivation, every 8 hours, and every taskworker
+# publishes the last run's counts, so a value stands for 8 hours. it is counted
+# only: nothing is moved or dropped by it, so the rules warn and none pages. a
+# derivation that no longer runs keeps its last counts; the monitor reports
+# that by its age.
+#
+# alert exprs carry no env filter, as in redis-cluster.yml, so each env is
+# judged by itself. until a taskworker with the check runs there is no series
+# and all stay quiet (noDataState OK), as they do through a grafana roll.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: derive-country-check
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # more than 20 providers and more than 1 % of the measured newly
+      # disagreed in one run. their verdicts are held for three days before
+      # they are confirmed, and the gauge stays 1 while any of them waits.
+      - uid: derive-country-check-held
+        title: DeriveCountryCheckHeld
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env) (urnetwork_stats_derive_country_check_held)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: derive-country-check, severity: warn}
+        annotations:
+          summary: "The country check in {{ $labels.env }} holds verdicts: too many providers newly disagreed at once"
+          description: "Look at which countries newly disagree on the extender dashboard's country check panels before the held verdicts are confirmed, three days after they came. Many networks in one listed country at once point at a carrier outage or a bad place list; a group that is still there the next day points at new providers listed where they are not. Nothing is moved or dropped by the check, so nothing needs to be undone."
+      # the providers the check could judge, at less than half their usual number.
+      # the usual number is the median of the same hour on the last 7 days, so
+      # one bad day does not become the measure; with no day before, or a usual
+      # number of 200 or less, the rule says nothing.
+      - uid: derive-country-check-measured-halved
+        title: DeriveCountryCheckMeasuredHalved
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 605400, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"})) /
+                (quantile by (env) (0.5, label_replace(sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"} offset 1d)), "day", "1", "", "") or
+                label_replace(sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"} offset 2d)), "day", "2", "", "") or
+                label_replace(sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"} offset 3d)), "day", "3", "", "") or
+                label_replace(sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"} offset 4d)), "day", "4", "", "") or
+                label_replace(sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"} offset 5d)), "day", "5", "", "") or
+                label_replace(sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"} offset 6d)), "day", "6", "", "") or
+                label_replace(sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"} offset 7d)), "day", "7", "", "")) > 200)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.5], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: derive-country-check, severity: warn}
+        annotations:
+          summary: "The country check in {{ $labels.env }} can judge only {{ $values.A.Value | humanizePercentage }} of its usual number of providers"
+          description: "See which side fell on the extender dashboard. When proven extenders fell with it, extenders left or their pings to each other stopped arriving. When only the providers fell, their pings stopped: compare the ping rows of the last days and the client versions that report. Unmeasured providers keep the country they are listed in, so customers see no change, but false countries go unseen until this is back."
+      # the providers whose pings fit no country, of the measured ones. they are
+      # their own class, never part of those that agree. single providers with
+      # uneven round trips are always among them; at a third of all measured the
+      # round trips or the extenders' places got worse, not the providers.
+      - uid: derive-country-check-unexplained-high
+        title: DeriveCountryCheckUnexplainedHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env) (urnetwork_stats_derive_country_check_providers{verdict="unexplained"}) /
+                (sum by (env) (max by (env, verdict) (urnetwork_stats_derive_country_check_providers{verdict=~"agrees|moved|dropped|unexplained"})) > 200)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.33], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {service: derive-country-check, severity: warn}
+        annotations:
+          summary: "The pings of {{ $values.A.Value | humanizePercentage }} of the measured providers in {{ $labels.env }} fit no country"
+          description: "See on the extender dashboard's country check panels whether the proven extenders fell at the same time: with fewer or worse placed ones, round trips stop fitting any place. If they did not, look for a delay that hit many providers at once. These providers keep the country they are listed in, and are counted neither as agreeing nor as disagreeing."

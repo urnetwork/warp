@@ -144,6 +144,7 @@ func paymentDeliveryFrom(at int, n int) func(snapshot int) int {
 // service's series, and with no snapshot at all; it fires when the newest
 // snapshot, on another process, counts one.
 func TestPaymentUnfulfillableEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/payment-delivery.yml")
 	rule := provisionedAlertRuleByUID(t, groups["payment-delivery"], "payment-unfulfillable")
 	unfulfillable := func(window string) string {
@@ -198,6 +199,7 @@ func TestPaymentUnfulfillableEvaluate(t *testing.T) {
 // snapshot that stopped refreshing, with only the oldest age series, and with
 // no snapshot at all.
 func TestPaymentsUncreditedEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/payment-delivery.yml")
 	rule := provisionedAlertRuleByUID(t, groups["payment-delivery"], "payments-uncredited")
 	uncredited := `urnetwork_subscription_payments_uncredited{rail="usdc_solana"}`
@@ -241,6 +243,7 @@ func TestPaymentsUncreditedEvaluate(t *testing.T) {
 // are failing runs only in the 7-day window, a snapshot that stopped
 // refreshing, and no snapshot at all.
 func TestPaymentReconcileStoreErrorsEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/payment-delivery.yml")
 	rule := provisionedAlertRuleByUID(t, groups["payment-delivery"], "payment-reconcile-store-errors")
 	errorRuns := func(window string) string {

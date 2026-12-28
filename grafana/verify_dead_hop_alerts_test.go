@@ -66,6 +66,7 @@ func verifyDeadHopSeries(metric string, env string, service string, instance str
 // whichever process takes it, for an hour; or at two refreshes only; or a
 // process starts with the counter at zero; or the release is not there yet.
 func TestVerifyDeadHopCapReachedEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := verifyDeadHopRule(t, "verify-dead-hop-cap-reached")
 	held := func(minutes int, refreshes func(minute int) float64) string {
 		increments := make([]float64, minutes)
@@ -101,6 +102,7 @@ func TestVerifyDeadHopCapReachedEvaluates(t *testing.T) {
 // Every process reads the guard for two hours; or for a minute under it; or one
 // process that no longer draws keeps the reading of an outage that is over.
 func TestVerifyDeadHopOutageGuardEvaluates(t *testing.T) {
+	t.Parallel()
 	rule := verifyDeadHopRule(t, "verify-dead-hop-outage-guard")
 	metric := "urnetwork_verify_dead_hop_outage_guard_active"
 	gauges := func(processes ...[]float64) map[string]string {

@@ -181,6 +181,35 @@ func TestNginxConfigRefusesInternalRoutesOnEveryName(t *testing.T) {
 	}
 }
 
+// Once services.yml lists operator status tokens, an internal route on an lb host's hidden /by/ routes opens with the
+// token check too, as every other location there does: its `^~` location takes the request from the prefix location
+// that has the check. It also hides connect's private status headers as they do.
+func TestNginxConfigOpensHiddenInternalRoutesToOperatorsOnly(t *testing.T) {
+	env, _ := setupTestVaultWithTLS(t, internalRoutesServicesYaml(t, "lb_hidden_prefixes:\n    - control-one\n"+lbStatusTestTokensYaml))
+	nginxConfig, err := NewNginxConfig(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for block, config := range nginxConfig.Generate() {
+		locations := nginxInternalRouteLocations(config, "/control-one/by/service/svc-a")
+		for _, svcABlock := range []string{"beta", "g1"} {
+			locations = append(locations, nginxInternalRouteLocations(config, "/control-one/by/b/svc-a/"+svcABlock)...)
+		}
+		if len(locations) != 6 {
+			t.Fatalf("block %s has %d hidden internal route locations, want 6", block, len(locations))
+		}
+		for _, location := range locations {
+			lines := strings.Split(location, "\n")
+			if strings.TrimSpace(lines[1]) != "if ($lb_status_operator = 0) {" || strings.TrimSpace(lines[2]) != "return 404;" {
+				t.Errorf("block %s opens a hidden internal route without the token check:\n%s", block, location)
+			}
+			if !strings.Contains(location, "proxy_hide_header "+lbAltFrontSocketsHeader+";") {
+				t.Errorf("block %s forwards connect's private headers on a hidden internal route:\n%s", block, location)
+			}
+		}
+	}
+}
+
 // nginx accepts the generated config with internal routes, behind route prefixes and without.
 func TestNginxConfigValidationWithInternalRoutes(t *testing.T) {
 	nginxBinary := nginxConfigValidationBinary(t)

@@ -166,6 +166,7 @@ func TestSettlementV2TimelockCallScheduledPagesByName(t *testing.T) {
 }
 
 func TestSettlementV2TimelockCallScheduledEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/settlement-v2-watcher.yml")
 	rule := provisionedAlertRuleByUID(t, groups["sn-settlement-v2-watcher"], settlementV2TimelockCallScheduledUid)
 	series := func(values string) map[string]string {

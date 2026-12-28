@@ -1,0 +1,422 @@
+# The archive host's disks, pushed by the archive host itself (owner,
+# 2026-12-17: start the archive host disk-health metrics, since its smartd email
+# reaches no one). Backups are isolated: no other host logs in to an archive
+# host, so these rules read only what it pushes. Its smartd checks its disks
+# and runs their self-tests but logs to its journal only; every 30 minutes
+# its backup-archive-smart.timer reads every disk's SMART data through
+# smartctl (xops host_files/planetoid/backup/archive-health.py smart) into a
+# textfile that its Fluent Bit ships with job node.
+#
+# The series carry generic labels only: serial, model, kind (hdd, ssd, nvme),
+# pool and role. role is archive for a disk of the archive's pool, temp for
+# the scratch pool the pulls stage on (a stripe: one lost disk loses the
+# stage), boot for every other disk (the boot volume's SSDs behind its RAID
+# controller), and unknown when the host could not read its pools, which
+# counts as a pool disk.
+#
+# Page when a disk says it is failing, or when an archive or scratch disk's
+# pending, reallocated or offline-uncorrectable sectors grow. Warn when a
+# boot disk's sectors grow, a disk runs hot, a self-test fails, a disk cannot
+# be read, or the push stops while the host's heartbeat is current. A
+# temp-pool SSD at 90% of its rated endurance pages; a temp or boot SSD at
+# 80% warns. A growth rule fires while the count is above its lowest of the
+# last 24 hours, so a replaced disk (a new serial) is quiet. Every rule but
+# the push's holds 40 minutes, two of the timer's runs, so one misread run
+# does not alert. The disks report whether or not the archive is locked, so
+# nothing here holds on the lock.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: backup-archive-disks
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      # A disk says it is failing: its SMART overall health self-assessment
+      # failed, on any disk. A boot SSD behind the RAID controller that cannot
+      # report health has no series.
+      - uid: backup-archive-disk-smart-failed
+        title: BackupArchiveDiskSmartFailed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'min by (serial, model, role, pool) (urnetwork_backup_archive_disk_smart_health_passed{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The archive host's {{ $labels.role }} disk {{ $labels.serial }} ({{ $labels.model }}{{ if $labels.pool }}, pool {{ $labels.pool }}{{ end }}) fails its SMART health self-assessment: plan its replacement now. An archive disk's mirror holds its copy; a temp disk is part of a stripe, so the stage fails with it."
+        isPaused: false
+
+      # An archive or scratch disk's pending (197), reallocated (5) or
+      # offline-uncorrectable (198) sectors grew in the last 24 hours, by
+      # kind of sector. A pending sector that the disk then reallocates moves
+      # from one count to the other; the reallocation still pages.
+      - uid: backup-archive-disk-sectors-grew
+        title: BackupArchiveDiskSectorsGrew
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                label_replace(max by (serial, model, role, pool) (urnetwork_backup_archive_disk_pending_sectors{env="main",role!="boot"})
+                  - min by (serial, model, role, pool) (min_over_time(urnetwork_backup_archive_disk_pending_sectors{env="main",role!="boot"}[24h])), "sectors", "pending", "", "")
+                or label_replace(max by (serial, model, role, pool) (urnetwork_backup_archive_disk_reallocated_sectors{env="main",role!="boot"})
+                  - min by (serial, model, role, pool) (min_over_time(urnetwork_backup_archive_disk_reallocated_sectors{env="main",role!="boot"}[24h])), "sectors", "reallocated", "", "")
+                or label_replace(max by (serial, model, role, pool) (urnetwork_backup_archive_disk_offline_uncorrectable_sectors{env="main",role!="boot"})
+                  - min by (serial, model, role, pool) (min_over_time(urnetwork_backup_archive_disk_offline_uncorrectable_sectors{env="main",role!="boot"}[24h])), "sectors", "offline-uncorrectable", "", "")
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The archive host's {{ $labels.role }} disk {{ $labels.serial }} ({{ $labels.model }}{{ if $labels.pool }}, pool {{ $labels.pool }}{{ end }}) has {{ $values.A }} more {{ $labels.sectors }} sectors than at its lowest in the last 24 hours: the disk is losing sectors. Check zpool status, run a long self-test, and plan its replacement."
+        isPaused: false
+
+      # The same growth on a boot disk only warns: the boot volume is a RAID
+      # mirror and holds no archive copy. A count that stays where it is (one
+      # boot SSD has had a pending sector since 2026-12-03) is quiet.
+      - uid: backup-archive-boot-disk-sectors-grew
+        title: BackupArchiveBootDiskSectorsGrew
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                label_replace(max by (serial, model, role, pool) (urnetwork_backup_archive_disk_pending_sectors{env="main",role="boot"})
+                  - min by (serial, model, role, pool) (min_over_time(urnetwork_backup_archive_disk_pending_sectors{env="main",role="boot"}[24h])), "sectors", "pending", "", "")
+                or label_replace(max by (serial, model, role, pool) (urnetwork_backup_archive_disk_reallocated_sectors{env="main",role="boot"})
+                  - min by (serial, model, role, pool) (min_over_time(urnetwork_backup_archive_disk_reallocated_sectors{env="main",role="boot"}[24h])), "sectors", "reallocated", "", "")
+                or label_replace(max by (serial, model, role, pool) (urnetwork_backup_archive_disk_offline_uncorrectable_sectors{env="main",role="boot"})
+                  - min by (serial, model, role, pool) (min_over_time(urnetwork_backup_archive_disk_offline_uncorrectable_sectors{env="main",role="boot"}[24h])), "sectors", "offline-uncorrectable", "", "")
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive host's boot disk {{ $labels.serial }} ({{ $labels.model }}) has {{ $values.A }} more {{ $labels.sectors }} sectors than at its lowest in the last 24 hours. It is not an archive disk, and its RAID mirror holds the system, but plan its replacement."
+        isPaused: false
+
+      # A disk runs hot: an HDD over 55 C (the archive's 16 TB HDDs are rated
+      # to 60 C and run at about 35 C), any other disk over 65 C (the SSDs are
+      # rated to 70 C).
+      - uid: backup-archive-disk-hot
+        title: BackupArchiveDiskHot
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (serial, model, role, pool, kind) (urnetwork_backup_archive_disk_temperature_celsius{env="main",kind="hdd"}) > 55
+                or max by (serial, model, role, pool, kind) (urnetwork_backup_archive_disk_temperature_celsius{env="main",kind!="hdd"}) > 65
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive host's {{ $labels.role }} disk {{ $labels.serial }} ({{ $labels.model }}, {{ $labels.kind }}) is at {{ $values.A }} C, over its warn line (55 C for an HDD, 65 C for an SSD): check the host's fans and airflow."
+        isPaused: false
+
+      # smartd runs a short self-test on every disk each Sunday; the newest
+      # one in a disk's log failed.
+      - uid: backup-archive-disk-self-test-failed
+        title: BackupArchiveDiskSelfTestFailed
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (serial, model, role, pool) (urnetwork_backup_archive_disk_self_test_failed{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The newest SMART self-test of the archive host's {{ $labels.role }} disk {{ $labels.serial }} ({{ $labels.model }}) failed: it could not read part of the disk. Read smartctl -l selftest for the failing LBA and watch its sectors."
+        isPaused: false
+
+      # smartctl could not read a disk the scan found, or the scan found
+      # none, for two runs in a row.
+      - uid: backup-archive-disk-unreadable
+        title: BackupArchiveDiskSmartUnreadable
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max(urnetwork_backup_archive_disk_smart_read_failures{env="main"})'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive host could not read {{ $values.A }} of its disks' SMART data (or found no disk at all) for two runs in a row, so the disk rules are blind to them. Read journalctl -u backup-archive-smart on the archive host."
+        isPaused: false
+
+      # Fluent Bit stamps the textfile with its own scrape time, so only the
+      # collector's own timestamp tells a stale file from a fresh one (none
+      # counts from 1970). Over an hour, two missed runs, warns, but only while
+      # the host's health heartbeat is current: a host that stopped pushing
+      # altogether pages BackupArchiveHostHeartbeatMissing instead.
+      - uid: backup-archive-disk-smart-stale
+        title: BackupArchiveDiskSmartStale
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                (time() - (max(urnetwork_backup_archive_disk_smart_timestamp_seconds{env="main"}) or vector(0)))
+                and on() ((time() - max(urnetwork_backup_archive_host_heartbeat_timestamp_seconds{env="main"})) < 1800)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [3600], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive host's disk SMART metrics are over an hour old, or missing ({{ $values.A }} s since the last run), while its health heartbeat is current: backup-archive-smart.timer or the collector has stopped, so every disk rule is blind."
+        isPaused: false
+
+      # A temp-pool SSD has used 90% of its rated endurance: a page. The temp
+      # pool is a stripe without redundancy that stages the pg and Redis
+      # pulls, so one worn-out SSD takes the whole stage with it. Replace it
+      # before it wears out (owner's coordinator, 2026-12-17: one temp SSD was
+      # at 73%). The value is the disk's own endurance indicator (NVMe
+      # percentage used, the ATA device statistic, or SCSI); a disk that
+      # reports none has no series.
+      - uid: backup-archive-temp-ssd-worn-out
+        title: BackupArchiveTempSsdWornOut
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (serial, model, role, pool, kind) (urnetwork_backup_archive_disk_percentage_used{env="main",role="temp",kind!="hdd"}) >= 90'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: page}
+        annotations:
+          summary: "The archive host's temp-pool SSD {{ $labels.serial }} ({{ $labels.model }}, pool {{ $labels.pool }}) has used {{ $values.A }}% of its rated endurance. The temp pool is a stripe without redundancy that stages the pg and Redis pulls: replace this SSD now, before it wears out and takes the stage with it."
+        isPaused: false
+
+      # A temp-pool or boot SSD has used 80% of its rated endurance: a warn,
+      # time to order its replacement. The boot SSDs are a RAID mirror, so
+      # they only ever warn.
+      - uid: backup-archive-ssd-endurance-low
+        title: BackupArchiveSsdEnduranceLow
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: 'max by (serial, model, role, pool, kind) (urnetwork_backup_archive_disk_percentage_used{env="main",role=~"temp|boot",kind!="hdd"}) >= 80'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 40m
+        labels: {service: backup-archive, severity: warn}
+        annotations:
+          summary: "The archive host's {{ $labels.role }} SSD {{ $labels.serial }} ({{ $labels.model }}, {{ if $labels.pool }}pool {{ $labels.pool }}{{ else }}no pool: the boot RAID mirror{{ end }}) has used {{ $values.A }}% of its rated endurance: order its replacement."
+        isPaused: false

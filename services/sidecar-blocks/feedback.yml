@@ -1,0 +1,44 @@
+# feedback (DESIGN-COMPUTE §14.2's feedback row, §28.10; FEEDBACK-SYSTEM.md): the support conversation's service, server's
+# feedbackhost built as server/cli/feedback, stateless over Postgres and Redis. The signed compute policy's support line
+# names its host, the one place a device posts a message, a file or a log bundle to support, so the name here and the
+# policy's host must be the same. It holds the platform's Postgres pool for MG-F1 alone (pg.yml) and Redis for its
+# counters, the stream lease and the support topic's hint (redis.yml), and its other secrets are its callers' public
+# JWKS, which verifies their feedback tokens (oauth-jwks-svc.json), never a signing key; its own MinIO user on the
+# attachments' own bucket (file-clusters-feedback.yml, which can hold {}: then uploads are refused and messages still
+# pass); the model that drafts answers (support_model.yml, which can hold {}: then people answer alone); and its
+# push-only metrics credential (QD-249). FEEDBACK_TRIAGE_SHA256 is the hex SHA-256 of the triage key that support staff
+# and the agent loop hold, never the key itself; it is a fill-in- placeholder, which apply-fragment refuses until the
+# owner fills it in (README.md). A page of events ends rather than streams, and a file's 10 MiB fit the lb's default
+# body limit, so no path is streamable. The one browser origin it serves is the page Worker's key origin,
+# https://sidecar.ur.io, whose core posts to support as every app's does. sidecar-blocks/README.md says how a fragment
+# reaches services.yml. The design names none of these files; each name is the plan's (proposed).
+version:
+    services:
+        feedback:
+            expose_aliases:
+                - feedback.bringyour.com
+            cors_origins:
+                - https://sidecar.ur.io
+            mount:
+                vault: no
+                config: yes
+                site: no
+            user: "65532:65532"
+            env_vars:
+                WARP_VAULT_HOME: /srv/warp/secrets
+                FEEDBACK_TRIAGE_SHA256: fill-in-feedback-triage-sha256
+            secret_files:
+                - file-clusters-feedback.yml
+                - grafana-push-feedback.yml
+                - oauth-jwks-svc.json
+                - pg.yml
+                - redis.yml
+                - support_model.yml
+            log_uri: true
+            service_rate_limit:
+                requests_per_minute: 1200
+            ports:
+                - 80
+            blocks:
+                - beta: 1
+                - g1: 99

@@ -23,11 +23,13 @@ which runs the same merge on the real file.
 | `mxedge.yml` | mxedge's router on every lb host, and TCP 25 on every other interface (W4) | M7 |
 | `smtpedge.yml` | smtpedge on the two sending hosts, unexposed, one g1 block, with `cap_net_admin` for its SO_MARK | M9 |
 | `compute.yml` | DESIGN-COMPUTE §14.2's broker and orchestrator, `compute.bringyour.com`, a websocket service for the tunnel, holding Postgres and Redis, the first metadata cluster read-only, the `{cmpa}` instance's credentials and the compute areas' own files | M12 |
-| `searchsigner.yml` | DESIGN-COMPUTE §14.2's search signer, internal, on two hosts of its own with no expose alias and no lb front: `/status` on 80 and its mTLS API on tcp 9443, which only the compute block's client certificate reaches, and secrets of its own alone, its own Postgres role and Redis instance (`pg-searchsigner.yml`, `redis-searchsigner.yml`), its keys, its listener's credentials, its Base sources and its float's credentials | M13 |
+| `searchsigner.yml` | DESIGN-COMPUTE §14.2's search signer for both search engines, Brave and Parallel, internal, on two hosts of its own with no expose alias and no lb front: each host's one interface as a transparent one and its `host_services`, which holds searchsigner alone, `/status` on 80 and its mTLS API on tcp 9443, which only the compute block's client certificate reaches, and secrets of its own alone, its own Postgres role and Redis instance (`pg-searchsigner.yml`, `redis-searchsigner.yml`), its keys, its listener's credentials, its Base sources and its float's credentials | M13 |
+| `feedback.yml` | DESIGN-COMPUTE §28.10's support service, `feedback.bringyour.com`, the host the signed policy's support line names, holding Postgres and Redis, the attachments' own bucket, the model that drafts answers, and the triage key's SHA-256 in its environment | M13 |
 | `mxedge-platform-x-ur-ref.yml` | smtpedge's X-UR-Ref keys, `smtpedge-x-ur-ref.yml`, on the platform listener, for its report intake's attribution and halts | M9 |
 
-The key origin (§18.8) is `https://sidecar.ur.io`. Its page Worker calls api, auth, evs and gkm across origins
-with its own token (§18.9's required hosts), so that origin joins api's, evs's and gkm's `cors_origins`.
+The key origin (§18.8) is `https://sidecar.ur.io`. Its page Worker calls api, auth, evs, gkm and feedback across
+origins with its own token (§18.9's required hosts), so that origin joins api's, evs's, gkm's and feedback's
+`cors_origins`.
 `auth.bringyour.com` is a name the lb routes to api (server/api/api.go), so api's list covers it; routing that name
 to api is the issuer's own rollout (server/IDP.md §12), which no fragment here adds. A service whose
 `cors_origins_from` names api takes the origin too.
@@ -110,7 +112,7 @@ A value only the owner knows, a production host's name, interface, router, route
 is written in a fragment's version as a placeholder beginning `fill-in-`, as a key or as a value.
 `sidecar_blocks_test.go` fills each with a synthetic value before it checks the fragment, and `apply-fragment`
 refuses a fragment that still holds one, naming its line, so the owner fills every one in first. `api.yml`,
-`dns.yml`, `dnssigner.yml`, `mxedge-platform.yml`, `searchsigner.yml` and `smtpedge.yml` hold them. A signer's
+`dns.yml`, `dnssigner.yml`, `feedback.yml`, `mxedge-platform.yml`, `searchsigner.yml` and `smtpedge.yml` hold them. A signer's
 service name, `dnssigner-<host>`, carries its host's name, so it is a placeholder key, filled in as `dnssigner-` and
 the host's short name.
 
@@ -151,6 +153,10 @@ Every new block follows §19.4 and D-OPS-1:
   evs, gkm and dns do (QD-1029).
 
 ## Applying them
+
+`sidecarctl services missing <env> warp/services/sidecar-blocks/*.yml` says which blocks, secret files and config files
+the vault and the config still lack, how each is made and what stays off without it. It reads names alone, opens no
+secret, and ends with the commands that look at the hosts, the ports, the zone and the roles.
 
 Put every required `secret_files` entry in the vault before applying a fragment. tlsedge can start before
 `oauth-jwks-chg.json` is provisioned and refuses charge binds until it loads a key set. Deploy tlsedge after provisioning
@@ -218,10 +224,15 @@ leaves only the interfaces that already name the platform listener to it. Before
   playbook installs it in each edge's signer-only home. If `dnsedge-1` or `dnsedge-2` were ever applied, remove them
   from every version of the file by hand, since a fragment only adds and warp's loader refuses a ZSK file outside a
   signer in any version.
+- **The search signer.** Fill in `searchsigner.yml` with its two hosts, each host's network interface and the name of
+  the docker network on it, `warp` and the interface's name on every other host. The two are hosts of their own, new
+  to the file: never name an edge, whose lb the fragment's `transparent` would turn off. Apply it before
+  `compute.yml`: compute's client file names the port warp gives tcp 9443, which is in the signer's units, after
+  `9443:` in `--portblocks`, the same on both hosts. xops/main/ansible/COMPUTE-OPERATIONS.md has the steps.
 - **The report host.** Fill in `mxedge-platform.yml` with the two hosts that carry `rpt.bringyour.com`'s two
   interfaces (W11, OPS-M5-02) and those interfaces' names.
-- **The vault files.** sockets: `socket-ticket-keys.yml` (§9.8; QD-902's `sidecarctl sockets ticket-keygen`, not
-  built yet, writes it), `internal-gate-sockets.yml`, `oauth-jwks-svc.json` and `file-clusters-sockets.yml` (its
+- **The vault files.** sockets: `socket-ticket-keys.yml` (§9.8; `sidecarctl sockets ticket-keygen` writes
+  it), `internal-gate-sockets.yml`, `oauth-jwks-svc.json` and `file-clusters-sockets.yml` (its
   MinIO user on the first metadata cluster, reading rev/ alone, which xops/main/ansible/FILE-CLUSTERS.md's playbook
   makes); dns: `internal-gate-dns.yml` for signed projection reads, `internal-verify.yml` with the edge class's and monitors' bearer digests, and
   `dns-key-windows-ur.network.json` from the first key ceremony; tlsedge and the router:

@@ -25,7 +25,7 @@ func TestMinerOptionalDiagnosticsPreservesStatusReader(t *testing.T) {
 				t.Error(err)
 			}
 		}))
-		status := sampleStatusVersions(1, []string{server.URL})
+		status := sampleStatusVersions("", 1, []string{server.URL})
 		server.Close()
 		if len(status.errors) != 0 || len(status.versions) != 1 || len(status.configVersions) != 0 {
 			t.Fatal("current status reader rejected the optional miner extension")

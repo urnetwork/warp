@@ -61,6 +61,7 @@ func snMakeupLabels(instance string, extra string) string {
 // including the first in a process (its counter starts at zero); the owner rule
 // reads only the newest plan; three failures in two hours warn.
 func TestSnMakeupEvaluate(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-makeup.yml")
 	topped := provisionedAlertRuleByUID(t, groups["sn-makeup"], "sn-makeup-topped-up")
 	owner := provisionedAlertRuleByUID(t, groups["sn-makeup"], "sn-makeup-needs-owner")
@@ -101,6 +102,7 @@ func TestSnMakeupEvaluate(t *testing.T) {
 
 // Before the server serves any make-up series no rule fires.
 func TestSnMakeupRulesQuietBeforeTheServerShips(t *testing.T) {
+	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/sn-makeup.yml")
 	other := map[string]string{`urnetwork_st_publish_step_sample_timestamp_seconds{` + snMakeupLabels("t1", "") + `}`: "0+300x100"}
 	for _, rule := range groups["sn-makeup"].Rules {
