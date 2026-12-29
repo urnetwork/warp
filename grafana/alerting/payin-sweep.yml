@@ -1,0 +1,123 @@
+# The weekly pay-in sweep's rules (server controller/payin_sweep.go,
+# taskworker/work/payin_sweep_work.go), file provisioned into grafana unified
+# alerting (written to <runDir>/provisioning/alerting by main.go at container
+# start).
+#
+# One taskworker at a time runs work.PayinSweep: every 5 minutes, or every 30
+# seconds while an order is open. Each process counts the runs it finished in
+# urnetwork_taskworker_executions_total{task,outcome}, and a series appears
+# only with the process's first run of that outcome, at 1. increase() reads
+# nothing from such a first sample, and the runs move between the processes,
+# so both rules compare each series with its own value earlier and count one
+# that is new in the window with its whole value.
+#
+#   - PayinSweepStalled (warn): no run succeeded anywhere for 30 minutes, held
+#     for 5 minutes. The task is gone from the queue, or every run fails.
+#     Until it runs again an open order stays at the exchange and no sale or
+#     send starts.
+#   - PayinSweepFailing (warn): more than 2 runs failed in the last hour, held
+#     for 5 minutes. It also sees some hosts failing while others succeed, for
+#     example one whose address the exchange key does not allow.
+#
+# Neither sees a run that ends without an error but does nothing: an
+# unapproved config, a pause, a held amount or a failed key check.
+# `bringyourctl payins status` shows those. If every taskworker stops, the
+# series end and both rules go quiet; the monitor's task health covers that.
+# Both are quiet on absent series (noDataState OK).
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+# file provisioned rules are read only in the ui; edit this file and redeploy.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: payin-sweep
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      - uid: payin-sweep-stalled
+        title: PayinSweepStalled
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              # how many processes count successful runs, when none of them
+              # counted one in the last 30 minutes
+              expr: >-
+                count by (env) (urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="succeeded"})
+                unless count by (env) (
+                (urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="succeeded"} unless urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="succeeded"} offset 30m)
+                or (urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="succeeded"} > urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="succeeded"} offset 30m))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {severity: warn, service: taskworker}
+        annotations:
+          summary: 'No run of the weekly pay-in sweep (work.PayinSweep) succeeded in {{ $labels.env }} for 30 minutes: no sale or send starts, and an open order stays at the exchange. Read the taskworker logs for the failing run and look for the task in pending_task; `bringyourctl payins status` shows what is still open.'
+        isPaused: false
+      - uid: payin-sweep-failing
+        title: PayinSweepFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              # the runs that failed in the last hour, a new series' first one
+              # included
+              expr: >-
+                sum by (env) (
+                (urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="failed"} - urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="failed"} offset 1h) > 0
+                or (urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="failed"} unless urnetwork_taskworker_executions_total{task="work.PayinSweep",outcome="failed"} offset 1h))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {severity: warn, service: taskworker}
+        annotations:
+          summary: '{{ $values.A }} runs of the weekly pay-in sweep (work.PayinSweep) failed in {{ $labels.env }} in the last hour. Read the taskworker logs for the cause and compare the hosts: if only some of them fail, check that the exchange key allows their outgoing addresses.'
+        isPaused: false

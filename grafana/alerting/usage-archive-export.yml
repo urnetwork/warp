@@ -25,9 +25,9 @@
 # The textfile exists from the first run of the unit that writes it. A
 # missing last success counts from 2026-12-14 01:00 UTC (1797210000), when
 # the export is meant to run again (the first of the nights that follow the
-# fix), so missing data cannot page before 2026-12-15 07:00 UTC, and pages
+# fix), so missing data cannot page before 2026-12-15 10:00 UTC, and pages
 # like a stale success after it. A hold of the export on purpose (the timer
-# off, a night skipped) pages 30 hours after the last success: give it a
+# off, a night skipped) pages 33 hours after the last success: give it a
 # silence with an end and a reason, and the page comes back if the hold
 # outlives it. No rule here selects a job.
 apiVersion: 1
@@ -37,11 +37,12 @@ groups:
     folder: urnetwork alerts
     interval: 5m
     rules:
-      # A daily run starts at 01:00 and ends by 04:50 UTC (systemd's stop), so
-      # 30 hours after the last success is 05:00 to 09:00 UTC the day after a
-      # run that failed or did not start, and a stopped or disabled timer pages
-      # 30 hours after its last success. A run in progress excuses nothing:
-      # one lasts at most 230 minutes.
+      # A daily run starts at 01:00 and ends by 09:00 UTC (systemd's stop), so
+      # two good runs may end 32 hours apart: one with nothing to do just after
+      # 01:00 and the next at its stop. 33 hours after the last success is
+      # 10:00 to 18:00 UTC on the day of a run that failed or did not start,
+      # and a stopped or disabled timer pages 33 hours after its last success.
+      # A run in progress excuses nothing: one lasts at most 8 hours.
       - uid: usage-archive-export-stale
         title: UsageArchiveExportStale
         condition: B
@@ -67,7 +68,7 @@ groups:
               datasource: {type: __expr__, uid: __expr__}
               expression: A
               conditions:
-                - evaluator: {params: [108000], type: gt}
+                - evaluator: {params: [118800], type: gt}
                   operator: {type: and}
                   query: {params: [B]}
                   reducer: {params: [], type: last}
@@ -77,7 +78,7 @@ groups:
         for: 5m
         labels: {service: usage-archive-export, severity: page, archive: usage}
         annotations:
-          summary: 'by-us-fmt-5-edge-6 has finished no successful usage archive export for over 30 hours ({{ $values.A }} s since the last success, or since 2026-12-14 01:00 UTC while none is recorded): runs fail, usage-archive-export.timer is stopped or disabled, or the textfile or fluent-bit stopped. Until a run succeeds no week of st_provider_usage_archive leaves the Main primary early. Read `journalctl -u usage-archive-export.service` and `systemctl list-timers usage-archive-export.timer` on edge-6. A hold on purpose gets a silence with an end and a reason.'
+          summary: 'by-us-fmt-5-edge-6 has finished no successful usage archive export for over 33 hours ({{ $values.A }} s since the last success, or since 2026-12-14 01:00 UTC while none is recorded): runs fail, usage-archive-export.timer is stopped or disabled, or the textfile or fluent-bit stopped. Until a run succeeds no week of st_provider_usage_archive leaves the Main primary early. Read `journalctl -u usage-archive-export.service` and `systemctl list-timers usage-archive-export.timer` on edge-6. A hold on purpose gets a silence with an end and a reason.'
         isPaused: false
 
       # The last run ended after the last success, so it failed (systemd's
@@ -125,5 +126,5 @@ groups:
         for: 10m
         labels: {service: usage-archive-export, severity: warn, archive: usage}
         annotations:
-          summary: 'The last usage archive export run on by-us-fmt-5-edge-6 failed or was stopped ({{ $values.A }} s ago) and none is in progress. The parts of a week it verified are kept and the next run resumes after them, unless the run set the export of that week aside as unreadable and started the week again (the journal says which). A run that stops at its deadline having kept a part exits 0 and does not warn. Read `journalctl -u usage-archive-export.service` on edge-6; UsageArchiveExportStale pages if no run succeeds within 30 hours of the last success.'
+          summary: 'The last usage archive export run on by-us-fmt-5-edge-6 failed or was stopped ({{ $values.A }} s ago) and none is in progress. The parts of a week it verified are kept and the next run resumes after them, unless the run set the export of that week aside as unreadable and started the week again (the journal says which). A run that stops at its deadline having kept a part exits 0 and does not warn. Read `journalctl -u usage-archive-export.service` on edge-6; UsageArchiveExportStale pages if no run succeeds within 33 hours of the last success.'
         isPaused: false

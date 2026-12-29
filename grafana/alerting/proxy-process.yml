@@ -1,0 +1,161 @@
+# The hosted proxy's processes and the memory of the two hosts that run little
+# besides them, file provisioned into grafana unified alerting (written to
+# <runDir>/provisioning/alerting by main.go at container start).
+#
+# A proxy process that runs out of memory or keeps restarting drops every proxy
+# it holds, and its clients start again elsewhere. These rules see it from
+# grafana alone: they need no program that watches a roll or a trial.
+#
+# Neighbours: HostedProxiesLiveHigh (proxy-load.yml) sees more load. A process
+# that is gone and does not come back is not seen here.
+#
+# The limits are set so that a roll of the proxy, on one block or on all of them,
+# stays quiet.
+#
+# All quiet on missing data (noDataState OK): a grafana roll leaves recent data
+# unreadable for minutes.
+#
+# only rules are provisioned here. the slack contact point that
+# `bringyourctl grafana reconcile-alerting` (server grafana/alert_routing.go)
+# makes the root receiver gets these, as every alert no child route matches.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: proxy-process
+    folder: urnetwork alerts
+    interval: 1m
+    rules:
+      # a proxy process holds more memory than its own go memory limit
+      # (GOMEMLIMIT), for ten minutes. every host sets the limit that fits it, so
+      # one ratio fits all of them. the go runtime keeps its own memory below the
+      # limit by collecting more often, so a process above it for long either
+      # holds more than it can free or spends its time collecting. in a roll the
+      # old and the new process run side by side; each is judged alone.
+      - uid: proxy-process-memory-high
+        title: ProxyProcessMemoryHigh
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                max by (env, host, block) (last_over_time(process_resident_memory_bytes{job="proxy"}[45s]) / last_over_time(go_gc_gomemlimit_bytes{job="proxy"}[45s]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [1.05], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: proxy, severity: page}
+        annotations:
+          summary: "A proxy process on {{ $labels.host }} (block {{ $labels.block }}) in {{ $labels.env }} has held {{ $values.A.Value | humanizePercentage }} of its Go memory limit for 10 minutes."
+          description: "Look first at process_resident_memory_bytes of that block on its other hosts, and of the host's other blocks. Only this block, on every host: its version or its trial; roll the block back to the version the other blocks run. Every block on this host: more proxies here than usual (urnetwork_proxy_devices_live), or their memory each rose. One process alone: read its goroutines and heap (go_goroutines, go_memstats_heap_inuse_bytes) before it is restarted, because a restart drops its proxies and the evidence with them."
+        isPaused: false
+
+      # three starts of one version on one host and block within 15 minutes, for
+      # five: it keeps restarting. a process counts as started when nothing was
+      # seen of it before those 15 minutes, so an old one that still drains doesn't
+      # count, and a roll or a restart with a new configuration is one start. a
+      # process that reports for less than 15 to 30 seconds can go unseen.
+      - uid: proxy-process-restarting
+        title: ProxyProcessRestarting
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                count by (env, host, block, version) (count by (env, host, block, version, instance) (count_over_time(urnetwork_build_info{job="proxy"}[15m])) unless on (env, host, block, version, instance) last_over_time(urnetwork_build_info{job="proxy"}[45m] offset 15m))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: {service: proxy, severity: page}
+        annotations:
+          summary: "The proxy on {{ $labels.host }} (block {{ $labels.block }}, version {{ $labels.version }}) in {{ $labels.env }} keeps restarting: {{ $values.A }} starts in 15 minutes."
+          description: "Look first at the log of that container just before each start: a panic, or a kill for lack of memory (ProxyProcessMemoryHigh, ProxyHostMemoryLow, the host's kernel log). The block on its other hosts restarts too: its version or its configuration; roll it back to the version the other blocks run. Every block on this host: the host itself. Each restart drops the proxies the process held."
+        isPaused: false
+
+      # less than 12 GiB of memory left on a host that runs little besides the
+      # proxy's processes, for ten minutes. what is left counts the caches that the
+      # kernel can give back (MemAvailable). the other hosts have many times this
+      # memory and share it with other services.
+      - uid: proxy-host-memory-low
+        title: ProxyHostMemoryLow
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                min by (env, host) (last_over_time(node_memory_MemAvailable_bytes{job="node",host=~"crisp|fireside"}[2m])) / 2^30
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [12], type: lt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels: {service: proxy, severity: page}
+        annotations:
+          summary: "{{ $labels.host }} in {{ $labels.env }} has had less than 12 GiB of memory left for 10 minutes ({{ $values.A }} GiB)."
+          description: "Look first at process_resident_memory_bytes by block on this host. One block above the others: its version or its trial; roll the block back to the version the other blocks run. All of them: more proxies on this host than usual (urnetwork_proxy_devices_live). If the processes hold no more than before, something else on the host does. When it runs out, the kernel kills one of the processes, and that one's proxies drop. Start no roll on this host before there is room: in a roll the old and the new process hold memory side by side."
+        isPaused: false

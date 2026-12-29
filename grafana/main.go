@@ -73,6 +73,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/urnetwork/warp"
+	"github.com/urnetwork/warp/yamlerror"
 )
 
 // alert rules for grafana unified alerting, written to the
@@ -419,27 +420,21 @@ func loadYaml(path string, out any) {
 }
 
 // loadSecretYaml reads a secret document like loadYaml, but a decode error
-// names only its line numbers: YAML errors quote the document's values, such
+// names only the file and its line numbers: YAML errors quote the document's values, such
 // as a password written where a number belongs.
 func loadSecretYaml(path string, out any) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		panic(err)
 	}
-	if err := unmarshalSecretYaml(data, out); err != nil {
-		panic(fmt.Errorf("%s: %w", path, err))
+	if err := unmarshalSecretYaml(path, data, out); err != nil {
+		panic(err)
 	}
 }
 
-var yamlErrorLinePattern = regexp.MustCompile(`line \d+`)
-
-func unmarshalSecretYaml(data []byte, out any) error {
+func unmarshalSecretYaml(path string, data []byte, out any) error {
 	if err := yaml.Unmarshal(data, out); err != nil {
-		lines := yamlErrorLinePattern.FindAllString(err.Error(), 8)
-		if len(lines) == 0 {
-			return errors.New("invalid YAML")
-		}
-		return fmt.Errorf("invalid YAML (%s)", strings.Join(lines, ", "))
+		return yamlerror.Decode(path, data, out, err)
 	}
 	return nil
 }
