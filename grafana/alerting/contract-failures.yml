@@ -139,26 +139,16 @@ groups:
           summary: Missing companion-origin contract failures in {{ $labels.env }} companion={{ $labels.companion }} exceed 40000/min ({{ $values.A }}).
         isPaused: false
       # A requested companion's origin is any open or lingering contract in
-      # the reverse direction, so this partition moves with the contracts the
-      # platform creates, and with clients that ask for a companion where the
-      # other side has no contract open. Measured as evaluated (the 5-minute
-      # rate, 1-minute steps) over 2026-09-27..12-10, by period:
-      # - 09-27..10-28: p99 158/min, 0.20% of the api's create_contract
-      #   frames (about 200,000/min).
-      # - 10-29..11-19: p99 2,075/min, 1.10% (about 300,000/min).
-      # - 11-20..12-09 01:00Z: p99 3,176/min, 3.75% (about 100,000/min).
-      # - since 12-09 01:00Z: p50 3,542/min, 3.64%; p99 5,469/min, 6.36%.
-      #   One provider fleet's update left fewer return contracts open, and
-      #   idle window clients' network-quality hints asked for companions
-      #   with no origin (connect fixes the hints). The highest 5-minute
-      #   holds are 5,635/min (12-09 02:30Z) and 6.44% (12-09 02:32Z).
-      # The fixed 4000/min fired 21 times from 12-03, 19 of them since 12-09.
-      # The rule now compares each job's share of its own create_contract
-      # frames with 10%, about 1.6 times the highest hold, the margin the
-      # fixed rule kept over its maximum, and fires only above 6000/min as
-      # well: a share raised by fewer frames alone cannot fire it, and
-      # neither can a rate that grows with the frames. Replayed over the 74
-      # days, it never fires.
+      # the reverse direction. A client also asks for a companion for its side
+      # messages (a network quality hint, a subprotocol answer, a passive p2p
+      # signal), where the other side need not have a contract open. These
+      # requests follow the clients and not the contracts they pay for, so
+      # fewer contracts alone raise their share.
+      #
+      # The rule compares each job's share of its own create_contract frames
+      # with 25%, which leaves room for such a change, and fires only above
+      # 6000/min as well: a high share of few frames cannot fire it, and
+      # neither can a rate that grows with the frames.
       - uid: contract-missing-origin-requested-spike
         title: ContractMissingCompanionOriginRequestedSpike
         condition: B
@@ -192,7 +182,7 @@ groups:
               conditions:
                 - evaluator:
                     params:
-                      - 10
+                      - 25
                     type: gt
                   operator:
                     type: and
@@ -209,5 +199,5 @@ groups:
         labels:
           severity: warn
         annotations:
-          summary: Missing companion-origin contract failures in {{ $labels.env }} {{ $labels.job }} companion=true are {{ $values.A }}% of its create_contract frames, over 10% and 6000/min.
+          summary: Missing companion-origin contract failures in {{ $labels.env }} {{ $labels.job }} companion=true are {{ $values.A }}% of its create_contract frames, over 25% and 6000/min.
         isPaused: false
