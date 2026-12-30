@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/urnetwork/connect"
+	"github.com/urnetwork/connect/v2026"
 )
 
 const testingLogIdKey = "synthetic-log-id-key-for-tests-only-0123456789"
