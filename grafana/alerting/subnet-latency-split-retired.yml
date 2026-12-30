@@ -1,0 +1,13 @@
+# The test of the latency split on half the subnets is over, and every subnet
+# follows the split since, so the three rules that compared the halves have
+# nothing to compare. Grafana keeps a file-provisioned rule whose file goes
+# away (competition-retired.yml), so these deleteRules entries remove them at
+# the next start. A uid that is already gone is no error.
+apiVersion: 1
+deleteRules:
+  - orgId: 1
+    uid: subnet-latency-split-success
+  - orgId: 1
+    uid: subnet-latency-split-latency
+  - orgId: 1
+    uid: subnet-latency-split-capacity

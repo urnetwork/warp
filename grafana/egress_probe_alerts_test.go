@@ -210,6 +210,14 @@ func TestEgressProbeRulesShape(t *testing.T) {
 					`> 259200)`,
 				},
 			},
+			{
+				uid: "provider-download-sites-at-rest", title: "ProviderDownloadSitesAtRest", service: "egress-probe", severity: "warn",
+				forPeriod: "1h", comparison: "gt", threshold: 0.25,
+				exprParts: []string{
+					// a site rests when most taskworkers say so, and each site weighs the same
+					`avg by (env) (avg by (env, site_host) (urnetwork_provider_download_site_at_rest{job="taskworker"}) > bool 0.5)`,
+				},
+			},
 		},
 		"extender-probe": {
 			{
@@ -1256,4 +1264,37 @@ func TestProviderFullTestBehindEvaluate(t *testing.T) {
 	} {
 		evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main", "stage": stage}, cases)
 	}
+}
+
+// More than a quarter of the download sites at rest for an hour warns; a
+// quarter, a shorter time, and one taskworker with an old pool do not.
+func TestProviderDownloadSitesAtRestEvaluate(t *testing.T) {
+	t.Parallel()
+	rule := egressProbeRule(t, "egress-probe", "provider-download-sites-at-rest")
+	// eight sites, the first count of them at rest for the last hours of six
+	history := func(count int, hours float64) map[string]string {
+		series := map[string]string{}
+		for i := range 8 {
+			stretches := []egressStretch{{6, 0}}
+			if i < count {
+				stretches = []egressStretch{{6 - hours, 0}, {hours, 1}}
+			}
+			series = egressMerge(series, egressStatsGauge("urnetwork_provider_download_site_at_rest", fmt.Sprintf(`,site_host="site%d.example"`, i), stretches...))
+		}
+		return series
+	}
+	oneOldPool := map[string]string{}
+	for series, values := range history(0, 0) {
+		if strings.Contains(series, `instance="192.0.2.11"`) {
+			values = egressGauge(egressStretch{6, 1})
+		}
+		oneOldPool[series] = values
+	}
+	evaluateAlertRuleWithPromtool(t, rule, egressProbeAlertInterval, map[string]string{"env": "main"}, []promtoolAlertCase{
+		{name: "a quarter of the sites", series: history(2, 5), evalTime: "6h"},
+		{name: "three of eight for 45 minutes", series: history(3, 0.75), evalTime: "6h"},
+		{name: "one taskworker with an old pool", series: oneOldPool, evalTime: "6h"},
+		{name: "three of eight for two hours", series: history(3, 2), evalTime: "6h", fires: true},
+		{name: "every site", series: history(8, 2), evalTime: "6h", fires: true},
+	})
 }

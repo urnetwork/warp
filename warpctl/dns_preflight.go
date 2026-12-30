@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/urnetwork/warp/yamlerror"
 )
 
 // The preflight of `warpctl dns plan|sync`: a sync publishes an lb address
@@ -92,7 +94,7 @@ func dnsServicesLbAddresses(data []byte) (map[string]bool, error) {
 		} `yaml:"versions"`
 	}
 	if err := yaml.Unmarshal(data, &document); err != nil {
-		return nil, err
+		return nil, yamlerror.Decode("services.yml", data, &document, err)
 	}
 	if len(document.Versions) == 0 {
 		return nil, fmt.Errorf("no versions")

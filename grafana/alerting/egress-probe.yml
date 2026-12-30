@@ -522,7 +522,55 @@ groups:
         labels: {service: egress-probe, severity: warn}
         annotations:
           summary: "Only {{ $values.A }} of the providers in {{ $labels.env }} (as a share, 0.9 is the floor) had a full test in the last 8 hours, in stage {{ $labels.stage }}. Provider speeds are getting old; nobody loses a place through this."
-          description: "Look at the full test row of the provider quality probes dashboard. If it names a stop: overdue means the web checks themselves are behind (EgressProbeTurnsStalled), failures that over 40 % of the downloads of the last half hour failed (urnetwork_url_probe_downloads_by_site_total by host and outcome: one host or all?), day_limit that the day's downloads are used up until 00:00 UTC, offer that no complete score export has published the providers on offer. With no stop and a share that falls, the web checks don't reach the providers often enough or most of them fail before the download. A share of 0 in a stage other than offer_8h and all_8h means that this stage has not ended in three days: it was stopped for longer than it ran, its downloads kept failing, or its providers were not all tested. A share of 0 with no change in the panels means the schedule has not been advanced for an hour: the taskworker with url probe shard 0."
+          description: "Look at the full test row of the provider quality probes dashboard. If it names a stop: overdue means the web checks themselves are behind (EgressProbeTurnsStalled), failures that over 40 % of the downloads of the last half hour failed (urnetwork_url_probe_downloads_by_site_total by site_host and outcome: one site or all?), day_limit that the day's downloads are used up until 00:00 UTC, offer that no complete score export has published the providers on offer. With no stop and a share that falls, the web checks don't reach the providers often enough or most of them fail before the download. A share of 0 in a stage other than offer_8h and all_8h means that this stage has not ended in three days: it was stopped for longer than it ran, its downloads kept failing, or its providers were not all tested. A share of 0 with no change in the panels means the schedule has not been advanced for an hour: the taskworker with url probe shard 0."
+        isPaused: false
+
+      # the sites whose files the full tests download (server config
+      # qualityprobe.yml downloads). one that refuses or fails too many
+      # networks rests for a day, one that carried its day's bytes until 00:00
+      # UTC (server model/provider_download_sites.go), and the others take its
+      # share. one or two at rest are normal; with many, the rest reach their
+      # own day's limit and the tests end without a download. each taskworker
+      # reports the pool it built last, so a site rests here when most of them
+      # say so. until the server exports the series the rule stays quiet.
+      - uid: provider-download-sites-at-rest
+        title: ProviderDownloadSitesAtRest
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                avg by (env) (avg by (env, site_host) (urnetwork_provider_download_site_at_rest{job="taskworker"}) > bool 0.5)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.25], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: egress-probe, severity: warn}
+        annotations:
+          summary: "A share of {{ $values.A }} of the download sites of the provider full tests in {{ $labels.env }} is at rest (more than 0.25 for an hour). Full tests may end without a download; nobody loses a place through this."
+          description: "The panel of downloads not measured by site (provider quality probes dashboard, full test row) names the sites that rest, and the taskworker log line 'download site ... rests until' says why: refused or failed for networks that asked it, day_bytes for its day's bytes. Many refused at once: the sites turn the probe's downloads away, look at qualityprobe.yml downloads. Many failed at once: compare the providers whose downloads failed, by country and network, in provider_egress_health_history. Many on day_bytes: too few sites for the stage, add some."
         isPaused: false
 
   - orgId: 1
