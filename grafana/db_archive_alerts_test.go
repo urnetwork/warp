@@ -60,11 +60,13 @@ func readDbArchiveRules(t *testing.T) map[string]dbArchiveRule {
 // more than 6 days old (4.5 until 2026-11-15) that no run in progress and
 // moving explains, up to 10 days (owner, 2026-11-16), warn on a Redis copy more than
 // 2 days old that no PostgreSQL run explains (owner, 2026-11-16), the
-// /mnt/archive runway to its 3 TB floor, a stale heartbeat, page on a run in
-// progress more than 168 hours (owner, 2026-11-16; 120 from 2026-11-15, when
-// runs of 40 to 75 hours began, 30 before), and page on a full copy refused
-// for want of room beside the base (owner, 2026-11-16). The series are those
-// Mimir holds from edge-6's textfiles and node_exporter.
+// /mnt/archive runway to its 3 TB floor while no PostgreSQL run is in progress
+// and the room a run in progress has left (2026-12-23), a stale heartbeat, page
+// on a run in progress more than 21 days (2026-12-23; 168 hours from
+// 2026-11-16, 120 from 2026-11-15, when runs of 40 to 75 hours began, 30
+// before), and page on a full copy refused for want of room beside the base
+// (owner, 2026-11-16). The series are those Mimir holds from edge-6's textfiles
+// and node_exporter.
 func TestDbArchiveAlertsWatchTheEdge6Archive(t *testing.T) {
 	const (
 		selector     = `env="main",host="by-us-fmt-5-edge-6"`
@@ -75,6 +77,7 @@ func TestDbArchiveAlertsWatchTheEdge6Archive(t *testing.T) {
 		roomShort    = "urnetwork_backup_onsite_full_copy_room_short_bytes"
 		pool         = `node_filesystem_avail_bytes{` + selector + `,mountpoint="/mnt/archive"}`
 		floorBytes   = 3e12
+		runRoomBytes = 5.2e12
 		hour         = 3600
 		day          = 24 * hour
 		firstDumpDue = "2026-11-04T06:00:00Z"
@@ -119,7 +122,7 @@ func TestDbArchiveAlertsWatchTheEdge6Archive(t *testing.T) {
 		},
 		// the uid keeps its 30h so the provisioned rule updates in place
 		"db-archive-run-over-30h": {
-			expr: fmt.Sprintf(`min_over_time(max by (archive) (%[1]s{%[2]s})[168h:5m]) and count_over_time(max by (archive) (%[1]s{%[2]s})[168h:5m]) > 1728`,
+			expr: fmt.Sprintf(`min_over_time(max by (archive) (%[1]s{%[2]s})[504h:10m]) and count_over_time(max by (archive) (%[1]s{%[2]s})[504h:10m]) > 2592`,
 				inProgress, selector),
 			evaluator: "gt", threshold: 0, severity: "page", noData: "OK",
 		},
@@ -132,8 +135,13 @@ func TestDbArchiveAlertsWatchTheEdge6Archive(t *testing.T) {
 			evaluator: "lt", threshold: floorBytes, severity: "page", noData: "OK",
 		},
 		"db-archive-runway-short": {
-			expr:      "predict_linear(max_over_time(" + pool + "[1d])[7d:1h], 14 * 86400)",
+			expr: fmt.Sprintf(`predict_linear(max_over_time(%s[1d])[7d:1h], 14 * 86400) unless on() (max(%s{%s,archive="pg"}) == 1)`,
+				pool, inProgress, selector),
 			evaluator: "lt", threshold: floorBytes, severity: "warn", noData: "OK",
+		},
+		"db-archive-run-room-short": {
+			expr:      fmt.Sprintf(`max(%s) and on() (max(%s{%s,archive="pg"}) == 1)`, pool, inProgress, selector),
+			evaluator: "lt", threshold: runRoomBytes, severity: "warn", noData: "OK",
 		},
 		"db-archive-telemetry-missing": {
 			expr:      "absent(" + pool + ")",
@@ -208,19 +216,19 @@ func TestDbArchiveAlertsSelectNoJob(t *testing.T) {
 }
 
 // The run rule on synthetic in-progress series at 5-minute samples. It pages
-// a run in progress for more than 168 hours, systemd's bound, and none of the
-// normal ones: an incremental run of 75 hours, the 28-day full copy, in
-// progress 104.5 hours from 2026-11-10 21:20Z to 11-15 05:50Z, or a full
-// copy's run of 128 hours, which the 120-hour rule of 2026-11-15 paged (owner,
-// 2026-11-16). A series that begins during a run with less than 144 of the 168
-// hours is not judged. The title says 168h; the uid keeps the 30h it was
-// provisioned with, so the rule updates in place.
-func TestDbArchiveRunOver168hEvaluate(t *testing.T) {
+// a run in progress for more than 21 days, the bound systemd stops it at
+// (TimeoutStartSec of xops bringyour-pg-backup.service), and none that may
+// still be healthy: an incremental run of 75 hours, a full copy's of 200, which
+// the 168-hour rule of 2026-11-16 paged, or one whose replay is slow and lasts
+// to a day before that bound. A series that begins during a run with less than
+// 18 of the 21 days is not judged. The title says 21d; the uid keeps the 30h it
+// was provisioned with, so the rule updates in place.
+func TestDbArchiveRunOver21dEvaluate(t *testing.T) {
 	t.Parallel()
 	groups := loadProvisionedAlertGroups(t, "alerting/db-archive.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-db-archive"], "db-archive-run-over-30h")
-	if rule.Title != "DbArchiveRunOver168h" {
-		t.Errorf("run rule title = %s, want DbArchiveRunOver168h", rule.Title)
+	if rule.Title != "DbArchiveRunOver21d" {
+		t.Errorf("run rule title = %s, want DbArchiveRunOver21d", rule.Title)
 	}
 	const (
 		pg    = `urnetwork_backup_onsite_in_progress{archive="pg",env="main",host="by-us-fmt-5-edge-6",job="node"}`
@@ -230,23 +238,28 @@ func TestDbArchiveRunOver168hEvaluate(t *testing.T) {
 	samples := func(value int, hours float64) string {
 		return fmt.Sprintf("%dx%d", value, int(hours*12)-1)
 	}
-	// 5 days idle, so the 168-hour window is full of samples, a run of hours
-	// from 120h, a day idle
+	// 5 days idle, a run of hours from 120h, a day idle
 	run := func(hours float64) string {
 		return samples(0, 120) + " " + samples(1, hours) + " " + samples(0, 24)
 	}
-	idle := samples(0, 330)
+	idle := samples(0, 700)
 	cases := []promtoolAlertCase{
 		{name: "an incremental run of 75 hours, at its end", series: map[string]string{pg: run(75), redis: idle}, evalTime: "194h55m"},
-		{name: "the full copy of 104.5 hours, at its end", series: map[string]string{pg: run(104.5), redis: idle}, evalTime: "224h25m"},
-		{name: "a full copy's run of 128 hours, at its end", series: map[string]string{pg: run(128), redis: idle}, evalTime: "247h55m"},
-		{name: "a run 167 hours in progress", series: map[string]string{pg: run(200), redis: idle}, evalTime: "287h"},
-		{name: "a run 169 hours in progress", series: map[string]string{pg: run(200), redis: idle}, evalTime: "289h", fires: true},
-		{name: "a series that begins during a run, 140 hours of samples", series: map[string]string{pg: samples(1, 200), redis: idle}, evalTime: "139h55m"},
-		{name: "a series that begins during a run, 150 hours of samples", series: map[string]string{pg: samples(1, 200), redis: idle}, evalTime: "149h55m", fires: true},
+		{name: "a full copy's run of 200 hours, in its 8th day", series: map[string]string{pg: run(200), redis: idle}, evalTime: "289h"},
+		{name: "a full copy's run of 200 hours, at its end", series: map[string]string{pg: run(200), redis: idle}, evalTime: "319h55m"},
+		{name: "a run with a slow replay, 20 days in progress", series: map[string]string{pg: run(530), redis: idle}, evalTime: "600h"},
+		{name: "a run 503 hours in progress", series: map[string]string{pg: run(530), redis: idle}, evalTime: "623h"},
+		{name: "a run 505 hours in progress", series: map[string]string{pg: run(530), redis: idle}, evalTime: "625h", fires: true},
+		{name: "two runs of 300 hours, 20 minutes apart", series: map[string]string{pg: samples(1, 300) + " 0x3 " + samples(1, 300), redis: idle}, evalTime: "600h"},
+		{name: "a series that begins during a run, 17 days of samples", series: map[string]string{pg: samples(1, 530), redis: idle}, evalTime: "408h"},
+		{name: "a series that begins during a run, 19 days of samples", series: map[string]string{pg: samples(1, 530), redis: idle}, evalTime: "456h", fires: true},
 		{name: "a Redis copy of 6 hours", series: map[string]string{pg: idle, redis: run(6)}, evalTime: "125h55m"},
 	}
-	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{"archive": "pg"}, cases)
+	// evaluated each hour: each evaluation reads 21 days of 5-minute samples
+	for index := range cases {
+		cases[index].seriesInterval = "5m"
+	}
+	evaluateAlertRuleWithPromtool(t, rule, "1h", map[string]string{"archive": "pg"}, cases)
 }
 
 // edge-6's archive textfiles at 5-minute samples, as Mimir holds them: the
@@ -392,22 +405,24 @@ func TestDbArchiveRedisCopyStaleEvaluate(t *testing.T) {
 }
 
 // The run rule's words (owner, 2026-11-16). A run that copies the primary in
-// full takes about 95 to 130 hours (the 11-10 one 104.5), so a healthy one
-// paged at the 120 hours of 2026-11-15. Until then the rule's words said to
-// stop a run past its bound, which would throw away a healthy full copy's
-// replay and dump: they say to read the journal and let a moving run finish.
-func TestDbArchiveRunOver168hDoesNotSayToStopAHealthyFullCopy(t *testing.T) {
+// full may take 200 hours, and one whose replay is slow two weeks more, so
+// healthy ones paged at the 120 hours of 2026-11-15 and the 168 of 2026-11-16.
+// The words once said to stop a run past its bound, which would throw away a
+// healthy run's replay and dump: they say to read the journal and let a moving
+// run finish, and name the bound systemd stops it at.
+func TestDbArchiveRunOver21dDoesNotSayToStopAHealthyRun(t *testing.T) {
 	groups := loadProvisionedAlertGroups(t, "alerting/db-archive.yml")
 	rule := provisionedAlertRuleByUID(t, groups["edge6-db-archive"], "db-archive-run-over-30h")
 	summary := rule.Annotations["summary"]
 	for _, words := range []string{"in full", "every 28 days", "the first after a PostgreSQL minor release",
-		"about 95 to 130", "Read its journal first", "stopping it throws that work away"} {
+		"about 95 to 200", "over 21 days", "systemd stops any run at 21 days", "Read its journal first",
+		"stopping it throws that work away"} {
 		if !strings.Contains(summary, words) {
 			t.Errorf("run rule summary lacks %q: %s", words, summary)
 		}
 	}
 	lower := strings.ToLower(summary)
-	for _, words := range []string{"stop it", "systemctl stop", "past the dump's"} {
+	for _, words := range []string{"stop it", "systemctl stop", "past the dump's", "168 hours", "7 days"} {
 		if strings.Contains(lower, words) {
 			t.Errorf("run rule summary says %q: %s", words, summary)
 		}
@@ -570,4 +585,102 @@ func TestDbArchivePostgresStaleEvaluate(t *testing.T) {
 		{name: "the pool does not report its free space", series: noPool.series(), evalTime: "156h", fires: true},
 	}
 	evaluateAlertRuleWithPromtool(t, rule, "5m", map[string]string{}, cases)
+}
+
+// edge-6's archive pool as Mimir holds it: its free space, in TB, at each hour,
+// and the PostgreSQL archive's in-progress gauge.
+type archivePoolHistory struct {
+	hours  int
+	freeTb func(hour int) float64
+	// PostgreSQL runs in progress over [start, end) hours
+	pgRuns [][2]int
+	// no PostgreSQL in-progress series at all
+	noPgSeries bool
+}
+
+func (self archivePoolHistory) series() map[string]string {
+	const labels = `env="main",host="by-us-fmt-5-edge-6",job="node"`
+	frees, progress := make([]string, self.hours+1), make([]string, self.hours+1)
+	for hour := range frees {
+		frees[hour] = strconv.FormatInt(int64(self.freeTb(hour)*1e12), 10)
+		progress[hour] = "0"
+		for _, run := range self.pgRuns {
+			if run[0] <= hour && hour < run[1] {
+				progress[hour] = "1"
+			}
+		}
+	}
+	series := map[string]string{
+		`node_filesystem_avail_bytes{` + labels + `,mountpoint="/mnt/archive"}`: promtoolValues(frees),
+	}
+	if !self.noPgSeries {
+		series[`urnetwork_backup_onsite_in_progress{archive="pg",`+labels+`}`] = promtoolValues(progress)
+	}
+	return series
+}
+
+// The runway rule and the run's room rule on synthetic pools (2026-12-23). A
+// run's copy of the primary takes 12 of the pool's 20 TB over a day, once, and
+// its replay a little an hour after: the week's line through that step reached
+// the floor within 14 days, so the runway rule warned through every such run.
+// While a run is in progress only its room is judged, against 5.2 TB, and
+// without one only the runway is. A missing in-progress series leaves the
+// runway judged.
+func TestDbArchiveRunwayAndRunRoomEvaluate(t *testing.T) {
+	t.Parallel()
+	groups := loadProvisionedAlertGroups(t, "alerting/db-archive.yml")
+	runway := provisionedAlertRuleByUID(t, groups["edge6-db-archive"], "db-archive-runway-short")
+	room := provisionedAlertRuleByUID(t, groups["edge6-db-archive"], "db-archive-run-room-short")
+	if runway.Title != "DbArchiveRunwayShort" || room.Title != "DbArchiveRunRoomShort" {
+		t.Errorf("runway and room rule titles = %s, %s, want DbArchiveRunwayShort, DbArchiveRunRoomShort", runway.Title, room.Title)
+	}
+	const copyStart = 192
+	// 20 TB free until the run at 192h, 8 TB after its day of copying, then
+	// perHour TB less each hour
+	copied := func(perHour float64) func(hour int) float64 {
+		return func(hour int) float64 {
+			switch {
+			case hour < copyStart:
+				return 20
+			case hour < copyStart+24:
+				return 20 - 0.5*float64(hour-copyStart)
+			}
+			return 8 - perHour*float64(hour-copyStart-24)
+		}
+	}
+	falling := func(from float64, perHour float64) func(hour int) float64 {
+		return func(hour int) float64 { return from - perHour*float64(hour) }
+	}
+	run := [][2]int{{copyStart, 480}}
+	healthyRun := archivePoolHistory{hours: 480, freeTb: copied(0.005), pgRuns: run}
+	hungryRun := archivePoolHistory{hours: 480, freeTb: copied(0.02), pgRuns: run}
+	noSeries := archivePoolHistory{hours: 480, freeTb: copied(0.005), noPgSeries: true}
+	idleFalling := archivePoolHistory{hours: 480, freeTb: falling(15, 0.02)}
+	idleSteady := archivePoolHistory{hours: 480, freeTb: falling(5, 0)}
+	cases := []struct {
+		name     string
+		pool     archivePoolHistory
+		evalTime string
+		runway   bool
+		room     bool
+	}{
+		{name: "a run two days on, its copy done", pool: healthyRun, evalTime: "240h"},
+		{name: "a run five days on", pool: healthyRun, evalTime: "312h"},
+		{name: "a run ten days on, 6.9 TB free", pool: healthyRun, evalTime: "432h"},
+		{name: "a run whose writes leave 5.3 TB", pool: hungryRun, evalTime: "350h"},
+		{name: "a run whose writes leave 5.1 TB", pool: hungryRun, evalTime: "360h", room: true},
+		{name: "a run's step with no in-progress series", pool: noSeries, evalTime: "264h", runway: true},
+		{name: "no run, the pool falling 0.5 TB a day to 9 TB", pool: idleFalling, evalTime: "300h", runway: true},
+		{name: "no run, a steady 5 TB", pool: idleSteady, evalTime: "300h"},
+	}
+	runwayCases, roomCases := []promtoolAlertCase{}, []promtoolAlertCase{}
+	for _, testCase := range cases {
+		series := testCase.pool.series()
+		runwayCases = append(runwayCases, promtoolAlertCase{name: testCase.name, series: series, evalTime: testCase.evalTime, fires: testCase.runway})
+		roomCases = append(roomCases, promtoolAlertCase{name: testCase.name, series: series, evalTime: testCase.evalTime, fires: testCase.room})
+	}
+	// the runway's query keeps the pool series' labels
+	pool := map[string]string{"env": "main", "host": "by-us-fmt-5-edge-6", "job": "node", "mountpoint": "/mnt/archive"}
+	evaluateAlertRuleWithPromtool(t, runway, "1h", pool, runwayCases)
+	evaluateAlertRuleWithPromtool(t, room, "1h", map[string]string{}, roomCases)
 }
