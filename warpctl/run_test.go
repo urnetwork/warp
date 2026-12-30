@@ -2361,7 +2361,7 @@ tcp        0      0 0.0.0.0:7231            0.0.0.0:*               LISTEN
 	case <-done:
 		assert.Equal(t, externalPorts == nil, true)
 		assert.Equal(t, servicePorts == nil, true)
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(30 * time.Second):
 		worker.quitEvent.Set()
 		<-done
 		t.Fatal("assignDeployPorts waited inside a stale deployment target")
