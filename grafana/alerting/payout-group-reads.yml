@@ -1,0 +1,62 @@
+# Provider discovery answers a window at most a small number of exits that one
+# party is paid for. It reads who is paid for each exit from the database, in a
+# short time of its own (server model/provider_payout_diversity.go). A read
+# that fails or runs out of that time doesn't fail the request: the exits are
+# grouped by what the process read before, or by their network alone, and the
+# read is counted as unavailable in
+# urnetwork_findproviders2_payout_group_reads{outcome}. The end of the read's
+# time leaves no error in the log, so this rule is what tells when the reads
+# fail again and again and the groups grow old.
+#
+# PayoutGroupReadsFailing (warn): more than a quarter of the reads of the api or
+# of the hosted proxies failed over 30 minutes, held for 15 minutes. A short
+# stall of the database fails the reads of a few seconds or minutes and stays
+# quiet. Reads a client's own departure ended (canceled) and answers from fresh
+# groups (fresh) are not counted. The rule is quiet on absent series.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: payout-group-reads
+    folder: urnetwork alerts
+    interval: 5m
+    rules:
+      - uid: payout-group-reads-failing
+        title: PayoutGroupReadsFailing
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 1800, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, service) (rate(urnetwork_findproviders2_payout_group_reads{service=~"api|proxy",outcome=~"unavailable|budget"}[30m]))
+                / sum by (env, service) (rate(urnetwork_findproviders2_payout_group_reads{service=~"api|proxy",outcome=~"ok|unavailable|budget"}[30m]))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [0.25], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        labels: {severity: warn}
+        annotations:
+          summary: '{{ $labels.service }} processes in {{ $labels.env }} could not read who is paid for the exits in more than a quarter of their reads over 30 minutes (share {{ $values.A }}): provider discovery groups the exits by older reads or by their network alone.'
+          description: 'The reads fail when the database or the wait for a connection is slow: read PgBouncer clients waiting and the DB acquire wait on the services overview, and the reads by outcome on the api dashboard.'
+        isPaused: false
