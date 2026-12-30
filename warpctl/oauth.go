@@ -326,7 +326,7 @@ func writeOauthPublicJwks(vaultHome string, env string, set oauthSignerKeySet) e
 	}
 	var config oauthAuthYml
 	if err := yaml.Unmarshal(authYml, &config); err != nil {
-		return err
+		return yamlerror.Decode("auth.yml", authYml, &config, err)
 	}
 	if config.Oauth == nil || config.Oauth.Issuer == "" {
 		return fmt.Errorf("auth.yml names no oauth issuer; %s", oauthConfigGuidance())

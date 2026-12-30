@@ -46,6 +46,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/urnetwork/warp/yamlerror"
 	"golang.org/x/exp/maps"
 	"gopkg.in/yaml.v3"
 )
@@ -286,7 +287,7 @@ func ApplyServicesFragments(servicesYaml []byte, servicesConfigPath string, env 
 
 	var document yaml.Node
 	if err := yaml.Unmarshal(servicesYaml, &document); err != nil {
-		return nil, err
+		return nil, yamlerror.Decode(servicesConfigPath, servicesYaml, &document, err)
 	}
 	if document.Kind != yaml.DocumentNode || len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("%w: %s is not one yaml mapping", ErrServicesFragment, servicesConfigPath)
@@ -775,10 +776,10 @@ func spliceServicesFragmentLines(lines []string, insertions []servicesFragmentIn
 func checkServicesFragmentSplice(original []byte, spliced []byte, newTop *yaml.Node, additions *servicesFragmentAdditions) error {
 	var originalConfig, splicedConfig ServicesConfig
 	if err := yaml.Unmarshal(original, &originalConfig); err != nil {
-		return err
+		return yamlerror.Decode("services.yml", original, &originalConfig, err)
 	}
 	if err := yaml.Unmarshal(spliced, &splicedConfig); err != nil {
-		return err
+		return yamlerror.Decode("the merged services.yml", spliced, &splicedConfig, err)
 	}
 	added := 0
 	if newTop != nil {

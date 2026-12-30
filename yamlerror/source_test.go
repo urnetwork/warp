@@ -26,14 +26,19 @@ var yamlDecodeSources = map[string]struct {
 	count  int
 	reason string
 }{
-	"grafana/main.go":          {3, namesTheLine},
-	"log_id_key.go":            {1, ownText},
-	"services/load.go":         {3, namesTheLine},
+	"grafana/main.go": {3, namesTheLine},
+	"lbmap.go":        {1, ownText},
+	"log_id_key.go":   {1, ownText},
+	// a fragment's three, which anyone may read; those of services.yml are this package's
+	"services/fragment.go": {6, publicFile},
+	// the vault's two; the config's grafana.yml, sidecar.yml and smtpedge.yml are public
+	"services/load.go":         {5, namesTheLine},
 	"services/settings.go":     {3, publicFile},
+	"switches/switches.go":     {2, publicFile},
 	"warpctl/dns_ech.go":       {1, ownText},
 	"warpctl/dns_preflight.go": {1, namesTheLine},
 	"warpctl/main.go":          {1, namesTheLine},
-	"warpctl/oauth.go":         {2, namesTheLine},
+	"warpctl/oauth.go":         {3, namesTheLine},
 	"warpctl/run.go":           {1, publicFile},
 	"yamlerror/yamlerror.go":   {1, namesTheLine},
 }
