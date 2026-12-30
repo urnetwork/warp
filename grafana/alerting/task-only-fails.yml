@@ -1,0 +1,86 @@
+# Tasks that only fail. Every taskworker counts each run of a task by its
+# outcome, urnetwork_taskworker_executions_total{task,outcome} (server
+# task/metrics.go). A failed run is retried after a growing wait of at most
+# about an hour (server task/task.go, RescheduleBackoffMaxTimeout), without
+# end, so a task that can't succeed keeps failing, and what depends on it goes
+# stale.
+#
+# TaskOnlyFails (warn) is the one rule for every task: more than 2 failed runs
+# and no succeeded run in the last 24 hours, held for an hour. A task that
+# fails for a while and then gets through is quiet, however often it failed.
+#
+# The query counts a process's runs of the last 24 hours as its counter now
+# less its counter 24 hours ago, or the whole counter if the process hadn't
+# exported it yet. increase() would not do: it misses the run that creates a
+# series, and a daily task that succeeds once in each process would look as if
+# it never did. Every process has its own instance label, so a counter never
+# goes back within a series, and a process that ended within the 24 hours
+# still counts.
+#
+# Runs cut off by a drain (outcome drained) are no failures. Runs whose task
+# the process doesn't know (target_not_found, all under the task name
+# unregistered) are normal while a new version rolls out, and are left out.
+#
+# A task that is retired while it fails leaves the rule up to 24 hours after
+# its last failures. The rule is quiet on absent series.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: task-only-fails
+    folder: urnetwork alerts
+    interval: 10m
+    rules:
+      - uid: task-only-fails
+        title: TaskOnlyFails
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 86400, to: 0}
+            datasourceUid: warp-mimir
+            model:
+              editorMode: code
+              expr: >-
+                sum by (env, task) (
+                  (
+                    last_over_time(urnetwork_taskworker_executions_total{service="taskworker",outcome="failed"}[24h])
+                    - urnetwork_taskworker_executions_total{service="taskworker",outcome="failed"} offset 24h
+                  )
+                  or last_over_time(urnetwork_taskworker_executions_total{service="taskworker",outcome="failed"}[24h])
+                )
+                unless on (env, task)
+                (
+                  sum by (env, task) (
+                    (
+                      last_over_time(urnetwork_taskworker_executions_total{service="taskworker",outcome="succeeded"}[24h])
+                      - urnetwork_taskworker_executions_total{service="taskworker",outcome="succeeded"} offset 24h
+                    )
+                    or last_over_time(urnetwork_taskworker_executions_total{service="taskworker",outcome="succeeded"}[24h])
+                  ) > 0
+                )
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              legendFormat: __auto
+              refId: A
+          - refId: B
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              conditions:
+                - evaluator: {params: [2], type: gt}
+                  operator: {type: and}
+                  query: {params: [B]}
+                  reducer: {params: [], type: last}
+                  type: query
+        noDataState: OK
+        execErrState: Error
+        for: 1h
+        labels: {service: taskworker, severity: warn}
+        annotations:
+          summary: 'Task {{ $labels.task }} has not succeeded once in 24 hours and failed {{ $values.A }} times: whatever depends on it is stale. The taskworker logs and its reschedule_error in pending_task name the cause.'
+        isPaused: false

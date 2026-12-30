@@ -14,6 +14,7 @@ import (
 
 	"github.com/coreos/go-semver/semver"
 	"github.com/urnetwork/warp"
+	"github.com/urnetwork/warp/yamlerror"
 	"golang.org/x/exp/maps"
 	"gopkg.in/yaml.v3"
 )
@@ -126,7 +127,7 @@ func LoadServicesConfigFrom(vaultDir string, env string) (*ServicesConfig, error
 func ParseServicesConfig(data []byte, servicesConfigPath string, env string) (*ServicesConfig, error) {
 	var servicesConfig ServicesConfig
 	if err := yaml.Unmarshal(data, &servicesConfig); err != nil {
-		return nil, err
+		return nil, yamlerror.Decode(servicesConfigPath, data, &servicesConfig, err)
 	}
 
 	if len(servicesConfig.Versions) == 0 {
@@ -1167,7 +1168,7 @@ func LoadGrafanaConfigFrom(configDir string, vaultDir string, env string) (*Graf
 	}
 	var secretConfig GrafanaConfig
 	if err := yaml.Unmarshal(secretData, &secretConfig); err != nil {
-		return nil, err
+		return nil, yamlerror.Decode(secretPath, secretData, &secretConfig, err)
 	}
 
 	configUsers := map[string]*GrafanaServiceUser{}
